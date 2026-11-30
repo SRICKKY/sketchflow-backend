@@ -140,6 +140,8 @@ change that may be destructive or incompatible.
   backend.
 - Retain the previous release until the new one has been verified. Do not
   remove old release directories as part of the deployment itself.
+- Track the Grafana Cloud and Loki monitoring rollout in
+  [`grafana-cloud-monitoring-plan.md`](./grafana-cloud-monitoring-plan.md).
 - The OIDC/SSM setup in
   [`ec2-systemd-deployment.md`](./ec2-systemd-deployment.md) describes a future
   automated deployment path; it is not required for this manual procedure.

@@ -145,6 +145,10 @@ async fn main() {
         cache,
     };
 
+    if state.config.paddle_api_key.is_some() {
+        billing::paddle_webhooks::spawn_worker(state.clone());
+    }
+
     let cleanup_db = state.db.clone();
     let cleanup_config = state.config.clone();
     tokio::spawn(async move {

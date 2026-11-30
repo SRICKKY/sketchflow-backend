@@ -724,7 +724,7 @@ pub async fn paddle_webhook(
     headers: HeaderMap,
     raw_body: Bytes,
 ) -> AppResult<Json<PaddleWebhookResponse>> {
-    let mut attempt = PaymentAttempt::new("paddle", "webhook_processing");
+    let mut attempt = PaymentAttempt::new("paddle", "webhook_enqueued");
     let signature = headers
         .get("Paddle-Signature")
         .and_then(|value| value.to_str().ok())
@@ -749,64 +749,29 @@ pub async fn paddle_webhook(
     } else if event_type.is_some() {
         attempt.set_event_type("other");
     }
-    if event_type == Some("transaction.completed") {
-        let transaction_id = event
-            .get("data")
-            .and_then(|data| data.get("id"))
-            .and_then(Value::as_str)
-            .filter(|id| !id.trim().is_empty())
-            .ok_or_else(|| {
-                AppError::BadRequest("Paddle webhook transaction ID is missing.".into())
-            })?;
-        billing::paddle::complete_transaction(&state.db, &state.config, transaction_id, None)
-            .await?;
-        invalidate_paddle_payment_caches(&state, transaction_id).await?;
-    } else if matches!(
-        event_type,
-        Some("adjustment.created") | Some("adjustment.updated")
-    ) {
-        let data = event.get("data");
-        let action = data
-            .and_then(|data| data.get("action"))
-            .and_then(Value::as_str);
-        let status = data
-            .and_then(|data| data.get("status"))
-            .and_then(Value::as_str);
-        let transaction_id = data
-            .and_then(|data| data.get("transaction_id"))
-            .and_then(Value::as_str)
-            .filter(|id| !id.trim().is_empty());
-        if let (Some(action), Some(transaction_id)) = (action, transaction_id) {
-            let revoke_status = if action == "chargeback" {
-                Some("chargeback")
-            } else if action == "refund" && status == Some("approved") {
-                Some("refunded")
+    if let Some(event) = billing::paddle_webhooks::parse_event(&event)? {
+        let inserted = billing::paddle_webhooks::enqueue(&state.db, &event).await?;
+        tracing::info!(
+            subsystem = "payments",
+            event = if inserted {
+                "payment_webhook_event_enqueued"
             } else {
-                None
-            };
-            if let Some(revoke_status) = revoke_status {
-                billing::revoke_lifetime_purchase(&state.db, transaction_id, revoke_status).await?;
-                invalidate_paddle_payment_caches(&state, transaction_id).await?;
-            }
-        }
+                "payment_webhook_duplicate_ignored"
+            },
+            provider_event_type = %event.event_type,
+            "Paddle webhook durably recorded"
+        );
+    } else {
+        tracing::info!(
+            subsystem = "payments",
+            event = "payment_webhook_event_ignored",
+            provider_event_type = event_type.unwrap_or("unknown"),
+            "Ignoring unsupported Paddle webhook event"
+        );
     }
 
     attempt.succeed();
     Ok(Json(PaddleWebhookResponse { received: true }))
-}
-
-async fn invalidate_paddle_payment_caches(state: &AppState, transaction_id: &str) -> AppResult<()> {
-    let user_id = billing::user_id_for_gateway_payment(&state.db, transaction_id).await?;
-    if let Some(user_id) = user_id {
-        invalidate_user_billing_caches(&state.cache, &user_id).await;
-    } else {
-        tracing::warn!(
-            subsystem = "cache",
-            event = "billing_cache_owner_not_found",
-            "Unable to identify Paddle transaction owner for cache invalidation"
-        );
-    }
-    Ok(())
 }
 
 /// Verify a Razorpay payment signature and activate the Pro subscription.

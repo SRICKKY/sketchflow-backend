@@ -6,6 +6,7 @@ use crate::{config::AppConfig, error::AppError};
 pub mod invoice_pdf;
 pub mod limits;
 pub mod paddle;
+pub mod paddle_webhooks;
 pub mod razorpay;
 
 pub const RAZORPAY_MIN_AMOUNT: i64 = 100;
@@ -515,17 +516,34 @@ pub async fn activate_pro_subscription(
 ) -> Result<ActivatedSubscription, AppError> {
     #[derive(sqlx::FromRow)]
     struct ExistingRow {
+        user_id: String,
         interval: String,
         expires_at: DateTime<Utc>,
     }
+    let mut tx = db.begin().await?;
+    let user_exists =
+        sqlx::query_scalar::<_, String>("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_some();
+    if !user_exists {
+        return Err(AppError::NotFound("User not found.".into()));
+    }
     let existing = sqlx::query_as::<_, ExistingRow>(
-        r#"SELECT interval, expires_at FROM subscriptions WHERE payment_id = $1"#,
+        r#"SELECT user_id, interval, expires_at FROM subscriptions WHERE payment_id = $1"#,
     )
     .bind(payment_id)
-    .fetch_optional(db)
+    .fetch_optional(&mut *tx)
     .await?;
 
     if let Some(existing) = existing {
+        if existing.user_id != user_id {
+            return Err(AppError::Forbidden(
+                "Payment belongs to a different user.".into(),
+            ));
+        }
+        tx.commit().await?;
         return Ok(ActivatedSubscription {
             interval: BillingInterval::parse(&existing.interval),
             expires_at: existing.expires_at,
@@ -547,8 +565,6 @@ pub async fn activate_pro_subscription(
     } else {
         50_000
     };
-
-    let mut tx = db.begin().await?;
 
     sqlx::query(
         r#"UPDATE subscriptions SET status = 'superseded', updated_at = now()

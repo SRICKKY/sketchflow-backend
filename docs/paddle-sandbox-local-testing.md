@@ -58,7 +58,10 @@ In Paddle Sandbox, create a notification destination with this URL:
 https://<ngrok-host>/api/paddle/webhook
 ```
 
-Subscribe to the `transaction.completed` event. Copy the signing secret
+Subscribe to the `transaction.completed` event. The API verifies the
+signature, stores the event in the local Postgres inbox, and acknowledges it.
+The background worker then verifies the transaction with Paddle and applies
+the purchase. Copy the signing secret
 generated for this destination into `PADDLE_WEBHOOK_SECRET` in the local
 `.env`, then restart the backend. The secret must match this Sandbox
 destination; do not use the live-mode secret.
@@ -68,7 +71,31 @@ destination; do not use the live-mode secret.
 Run the local React app with its `/api` proxy pointed at
 `http://localhost:8080`, then complete a checkout using Paddle Sandbox. The
 backend's local database should reflect the resulting purchase after the
-`transaction.completed` webhook is accepted.
+worker processes the `transaction.completed` event. Check backend logs for
+`payment_webhook_event_enqueued` followed by
+`payment_webhook_event_processed`. If processing repeatedly fails, the event
+is retained with status `failed` for investigation and manual replay.
+
+Inspect failed sandbox events with:
+
+```sql
+SELECT provider_event_id, event_type, attempts, last_error, received_at
+FROM payment_webhook_events
+WHERE provider = 'paddle' AND status = 'failed'
+ORDER BY received_at DESC;
+```
+
+After correcting the cause, an operator can replay one event by resetting its
+status and retry schedule:
+
+```sql
+UPDATE payment_webhook_events
+SET status = 'pending', attempts = 0, next_attempt_at = now(),
+    lease_until = NULL, last_error = NULL
+WHERE provider = 'paddle'
+  AND provider_event_id = '<event-id>'
+  AND status = 'failed';
+```
 
 Keep both the backend and ngrok running while testing. The ngrok URL can change
 after it restarts; if it does, update the Sandbox notification destination.
