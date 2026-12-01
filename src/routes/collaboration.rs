@@ -72,6 +72,38 @@ pub struct CollaborationHub {
 struct ActivePresence {
     joined: String,
     updated: Option<String>,
+    user_id: String,
+    following_user_id: Option<String>,
+    bounds: Option<Value>,
+    bounds_updated_at: Option<Instant>,
+}
+
+fn clear_bounds_if_unfollowed(
+    participants: &mut HashMap<String, ActivePresence>,
+    leader_user_id: &str,
+) {
+    if participants
+        .values()
+        .any(|participant| participant.following_user_id.as_deref() == Some(leader_user_id))
+    {
+        return;
+    }
+    for participant in participants
+        .values_mut()
+        .filter(|participant| participant.user_id == leader_user_id)
+    {
+        participant.bounds = None;
+        participant.bounds_updated_at = None;
+    }
+}
+
+fn message_is_for_user(message: &Value, user_id: &str) -> bool {
+    match message.get("targetUserIds").and_then(Value::as_array) {
+        Some(targets) => targets
+            .iter()
+            .any(|target| target.as_str() == Some(user_id)),
+        None => true,
+    }
 }
 
 // Redis envelopes carry the board routing key separately from the client protocol event.
@@ -183,10 +215,19 @@ impl CollaborationHub {
                     ActivePresence {
                         joined: message.to_string(),
                         updated: None,
+                        user_id: event
+                            .get("userId")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        following_user_id: None,
+                        bounds: None,
+                        bounds_updated_at: None,
                     },
                 );
             }
             "presence_updated" => {
+                let mut previous_follow_target = None;
                 let joined = serde_json::to_string(&json!({
                     "type": "presence_joined",
                     "protocolVersion": event.get("protocolVersion"),
@@ -202,14 +243,57 @@ impl CollaborationHub {
                     .or_insert_with(|| ActivePresence {
                         joined,
                         updated: None,
+                        user_id: event
+                            .get("userId")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        following_user_id: None,
+                        bounds: None,
+                        bounds_updated_at: None,
                     });
-                participant.updated = Some(message.to_string());
+                if let Some(bounds) = event.get("bounds").filter(|bounds| !bounds.is_null()) {
+                    participant.bounds = Some(bounds.clone());
+                    participant.bounds_updated_at = Some(Instant::now());
+                }
+                if !event
+                    .get("targetUserIds")
+                    .is_some_and(|targets| !targets.is_null())
+                {
+                    if let Some(following_user_id) =
+                        event.get("followingUserId").and_then(Value::as_str)
+                    {
+                        if participant.following_user_id.as_deref() != Some(following_user_id) {
+                            previous_follow_target = participant.following_user_id.clone();
+                        }
+                        participant.following_user_id = Some(following_user_id.to_string());
+                    } else if event.get("followingUserId").is_some() {
+                        previous_follow_target = participant.following_user_id.clone();
+                        participant.following_user_id = None;
+                    }
+                    let mut public_event = event.clone();
+                    if let Some(object) = public_event.as_object_mut() {
+                        object.remove("bounds");
+                        object.remove("targetUserIds");
+                    }
+                    participant.updated = Some(public_event.to_string());
+                }
+                if let Some(previous_target) = previous_follow_target {
+                    if let Some(participants) = presence.get_mut(board_id) {
+                        clear_bounds_if_unfollowed(participants, &previous_target);
+                    }
+                }
             }
             "presence_left" => {
                 if let Some(board_presence) = presence.get_mut(board_id) {
+                    let previous_follow_target = board_presence
+                        .get(connection_id)
+                        .and_then(|participant| participant.following_user_id.clone());
                     board_presence.remove(connection_id);
                     if board_presence.is_empty() {
                         presence.remove(board_id);
+                    } else if let Some(previous_target) = previous_follow_target {
+                        clear_bounds_if_unfollowed(board_presence, &previous_target);
                     }
                 }
             }
@@ -232,6 +316,98 @@ impl CollaborationHub {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    async fn followers_of(&self, board_id: &str, leader_user_id: &str) -> Vec<String> {
+        let presence = self.presence.lock().await;
+        let mut followers = HashSet::new();
+        if let Some(participants) = presence.get(board_id) {
+            for participant in participants.values() {
+                if participant.following_user_id.as_deref() == Some(leader_user_id)
+                    && participant.user_id != leader_user_id
+                {
+                    followers.insert(participant.user_id.clone());
+                }
+            }
+        }
+        followers.into_iter().collect()
+    }
+
+    async fn set_follow_target_if_acyclic(
+        &self,
+        board_id: &str,
+        connection_id: &str,
+        follower_user_id: &str,
+        leader_user_id: Option<&str>,
+    ) -> bool {
+        let mut presence = self.presence.lock().await;
+        let Some(participants) = presence.get_mut(board_id) else {
+            return leader_user_id.is_none();
+        };
+        let Some(current) = participants.get_mut(connection_id) else {
+            return false;
+        };
+        let previous = current.following_user_id.clone();
+        current.following_user_id = leader_user_id.map(str::to_string);
+        let Some(leader_user_id) = leader_user_id else {
+            if let Some(previous_target) = previous {
+                clear_bounds_if_unfollowed(participants, &previous_target);
+            }
+            return true;
+        };
+
+        let mut following_by_user = HashMap::<String, Vec<String>>::new();
+        for participant in participants.values() {
+            if let Some(target) = &participant.following_user_id {
+                following_by_user
+                    .entry(participant.user_id.clone())
+                    .or_default()
+                    .push(target.clone());
+            }
+        }
+        let mut pending = vec![leader_user_id.to_string()];
+        let mut visited = HashSet::new();
+        while let Some(user_id) = pending.pop() {
+            if user_id == follower_user_id {
+                if let Some(current) = participants.get_mut(connection_id) {
+                    current.following_user_id = previous;
+                }
+                return false;
+            }
+            if !visited.insert(user_id.clone()) {
+                continue;
+            }
+            if let Some(targets) = following_by_user.get(&user_id) {
+                pending.extend(targets.iter().cloned());
+            }
+        }
+        if let Some(previous_target) = previous {
+            if previous_target != leader_user_id {
+                clear_bounds_if_unfollowed(participants, &previous_target);
+            }
+        }
+        true
+    }
+
+    async fn latest_bounds_message(
+        &self,
+        board_id: &str,
+        leader_user_id: &str,
+        follower_user_id: &str,
+    ) -> Option<String> {
+        let presence = self.presence.lock().await;
+        let participant = presence
+            .get(board_id)?
+            .values()
+            .filter(|participant| {
+                participant.user_id == leader_user_id && participant.bounds.is_some()
+            })
+            .max_by_key(|participant| participant.bounds_updated_at)?;
+        let mut event: Value = serde_json::from_str(participant.updated.as_deref()?).ok()?;
+        let object = event.as_object_mut()?;
+        object.insert("bounds".to_string(), participant.bounds.clone()?);
+        object.insert("targetUserIds".to_string(), json!([follower_user_id]));
+        Some(event.to_string())
     }
 
     /// Notifies connected clients on every instance that a user's board access was revoked.
@@ -365,6 +541,10 @@ enum ClientMessage {
         cursor: Option<Point>,
         #[serde(default, rename = "selectedIds")]
         selected_ids: Vec<String>,
+        #[serde(default, rename = "followingUserId")]
+        following_user_id: Option<String>,
+        #[serde(default)]
+        bounds: Option<SceneBounds>,
     },
     /// Broadcasts a temporary canvas state without persisting it.
     Preview { sequence: u64, batch: ElementBatch },
@@ -378,6 +558,15 @@ enum ClientMessage {
 struct Point {
     x: f64,
     y: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct SceneBounds {
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
 }
 
 #[derive(Debug, Serialize)]
@@ -429,6 +618,9 @@ enum ServerMessage {
         image: Option<String>,
         cursor: Option<Point>,
         selected_ids: Vec<String>,
+        following_user_id: Option<String>,
+        bounds: Option<SceneBounds>,
+        target_user_ids: Option<Vec<String>>,
     },
     /// Removes a participant from the live presence list.
     PresenceLeft {
@@ -1010,21 +1202,107 @@ async fn handle_socket(
                                     }
                                 }
                             }
-                            ClientMessage::Presence { cursor, selected_ids } => {
-                                match validate_presence(cursor, selected_ids) {
-                                    Ok((cursor, selected_ids)) => publish_message(
-                                        &state.collaboration,
-                                        &board_id,
-                                        &room_tx,
-                                        &ServerMessage::PresenceUpdated {
-                                            connection_id: connection_id.clone(),
-                                            user_id: user.id.clone(),
-                                            name: Some(presence_name.clone()),
-                                            image: user.image.clone(),
-                                            cursor,
-                                            selected_ids,
-                                        },
-                                    ).await,
+                            ClientMessage::Presence {
+                                cursor,
+                                selected_ids,
+                                following_user_id,
+                                bounds,
+                            } => {
+                                match validate_presence(
+                                    cursor,
+                                    selected_ids,
+                                    following_user_id,
+                                    bounds,
+                                ) {
+                                    Ok((cursor, selected_ids, following_user_id, bounds)) => {
+                                        if following_user_id.as_deref() == Some(user.id.as_str()) {
+                                            if !queue_message(&outgoing_tx, &ServerMessage::Error {
+                                                message: "You cannot follow yourself.".to_string(),
+                                            }) {
+                                                break;
+                                            }
+                                            continue;
+                                        }
+                                        if !state
+                                            .collaboration
+                                            .set_follow_target_if_acyclic(
+                                                &board_id,
+                                                &connection_id,
+                                                &user.id,
+                                                following_user_id.as_deref(),
+                                            )
+                                            .await
+                                        {
+                                            if !queue_message(&outgoing_tx, &ServerMessage::Error {
+                                                message: "Can't follow: that would create a follow loop.".to_string(),
+                                            }) {
+                                                break;
+                                            }
+                                            continue;
+                                        }
+                                        publish_message(
+                                            &state.collaboration,
+                                            &board_id,
+                                            &room_tx,
+                                            &ServerMessage::PresenceUpdated {
+                                                connection_id: connection_id.clone(),
+                                                user_id: user.id.clone(),
+                                                name: Some(presence_name.clone()),
+                                                image: user.image.clone(),
+                                                cursor: cursor.clone(),
+                                                selected_ids: selected_ids.clone(),
+                                                following_user_id: following_user_id.clone(),
+                                                bounds: None,
+                                                target_user_ids: None,
+                                            },
+                                        ).await;
+
+                                        if let Some(leader_user_id) = following_user_id.as_deref() {
+                                            if let Some(cached) = state
+                                                .collaboration
+                                                .latest_bounds_message(
+                                                    &board_id,
+                                                    leader_user_id,
+                                                    &user.id,
+                                                )
+                                                .await
+                                            {
+                                                publish_serialized_message(
+                                                    &state.collaboration,
+                                                    &board_id,
+                                                    &room_tx,
+                                                    cached,
+                                                )
+                                                .await;
+                                            }
+                                        }
+
+                                        if let Some(bounds) = bounds {
+                                            let followers = state
+                                                .collaboration
+                                                .followers_of(&board_id, &user.id)
+                                                .await;
+                                            if !followers.is_empty() {
+                                                publish_message(
+                                                    &state.collaboration,
+                                                    &board_id,
+                                                    &room_tx,
+                                                    &ServerMessage::PresenceUpdated {
+                                                        connection_id: connection_id.clone(),
+                                                        user_id: user.id.clone(),
+                                                        name: Some(presence_name.clone()),
+                                                        image: user.image.clone(),
+                                                        cursor,
+                                                        selected_ids,
+                                                        following_user_id,
+                                                        bounds: Some(bounds),
+                                                        target_user_ids: Some(followers),
+                                                    },
+                                                )
+                                                .await;
+                                            }
+                                        }
+                                    }
                                     Err(error) => {
                                         if !queue_message(&outgoing_tx, &ServerMessage::Error {
                                             message: error.to_string(),
@@ -1113,6 +1391,11 @@ async fn handle_socket(
             outgoing = room_rx.recv() => {
                 match outgoing {
                     Ok(text) => {
+                        if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                            if !message_is_for_user(&value, &user.id) {
+                                continue;
+                            }
+                        }
                         if outgoing_tx
                             .try_send(Message::Text(text.into()))
                             .is_err()
@@ -1261,7 +1544,14 @@ fn validate_preview_with_svg_limit(
 fn validate_presence(
     cursor: Option<Point>,
     selected_ids: Vec<String>,
-) -> AppResult<(Option<Point>, Vec<String>)> {
+    following_user_id: Option<String>,
+    bounds: Option<SceneBounds>,
+) -> AppResult<(
+    Option<Point>,
+    Vec<String>,
+    Option<String>,
+    Option<SceneBounds>,
+)> {
     // Presence is ephemeral, but still bounded and checked before being fanned out.
     if selected_ids.len() > MAX_SELECTION_SIZE
         || selected_ids
@@ -1278,7 +1568,23 @@ fn validate_presence(
     {
         return Err(AppError::BadRequest("Invalid cursor position.".to_string()));
     }
-    Ok((cursor, selected_ids))
+    if following_user_id
+        .as_ref()
+        .is_some_and(|user_id| user_id.is_empty() || user_id.len() > 128)
+    {
+        return Err(AppError::BadRequest("Invalid follow target.".to_string()));
+    }
+    if bounds.as_ref().is_some_and(|bounds| {
+        !bounds.x1.is_finite()
+            || !bounds.y1.is_finite()
+            || !bounds.x2.is_finite()
+            || !bounds.y2.is_finite()
+            || bounds.x1 >= bounds.x2
+            || bounds.y1 >= bounds.y2
+    }) {
+        return Err(AppError::BadRequest("Invalid viewport bounds.".to_string()));
+    }
+    Ok((cursor, selected_ids, following_user_id, bounds))
 }
 
 fn display_presence_name(name: Option<&str>, email: &str) -> String {
@@ -1405,9 +1711,18 @@ async fn publish_message(
     message: &ServerMessage,
 ) {
     let json = serialize_server_message(message);
+    publish_serialized_message(hub, board_id, local_sender, json).await;
+}
+
+async fn publish_serialized_message(
+    hub: &CollaborationHub,
+    board_id: &str,
+    local_sender: &broadcast::Sender<String>,
+    json: String,
+) {
+    hub.record_presence(board_id, &json).await;
     if hub.redis_publisher.is_none() {
         // Without Redis, this process is the complete collaboration cluster.
-        hub.record_presence(board_id, &json).await;
         let _ = local_sender.send(json);
         return;
     }
@@ -1547,10 +1862,14 @@ mod tests {
             x: f64::INFINITY,
             y: 10.0,
         };
-        assert!(validate_presence(Some(point), vec![]).is_err());
-        assert!(
-            validate_presence(None, vec!["element".to_string(); MAX_SELECTION_SIZE + 1]).is_err()
-        );
+        assert!(validate_presence(Some(point), vec![], None, None).is_err());
+        assert!(validate_presence(
+            None,
+            vec!["element".to_string(); MAX_SELECTION_SIZE + 1],
+            None,
+            None,
+        )
+        .is_err());
     }
 
     #[test]
@@ -1582,6 +1901,17 @@ mod tests {
         let envelope: Value = serde_json::from_str(&message).unwrap();
         assert_eq!(envelope["type"], "pong");
         assert_eq!(envelope["protocolVersion"], PROTOCOL_VERSION);
+    }
+
+    #[test]
+    fn targeted_presence_is_delivered_only_to_current_followers() {
+        let targeted = json!({"targetUserIds": ["follower"]});
+        assert!(message_is_for_user(&targeted, "follower"));
+        assert!(!message_is_for_user(&targeted, "other"));
+        assert!(message_is_for_user(
+            &json!({"targetUserIds": null}),
+            "other"
+        ));
     }
 
     #[test]
@@ -1627,6 +1957,9 @@ mod tests {
             image: Some("https://example.com/avatar.png".to_string()),
             cursor: Some(Point { x: 12.0, y: 34.0 }),
             selected_ids: vec![],
+            following_user_id: None,
+            bounds: None,
+            target_user_ids: None,
         });
         hub.record_presence("board-1", &updated).await;
 
@@ -1646,6 +1979,124 @@ mod tests {
         });
         hub.record_presence("board-1", &left).await;
         assert!(hub.presence_snapshot("board-1").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn routes_cached_bounds_only_to_followers_and_keeps_bounds_out_of_snapshots() {
+        let hub = CollaborationHub::default();
+        for (connection_id, user_id, following_user_id) in [
+            ("leader-connection", "leader", None),
+            ("follower-connection", "follower", Some("leader")),
+        ] {
+            let joined = serialize_server_message(&ServerMessage::PresenceJoined {
+                connection_id: connection_id.to_string(),
+                user_id: user_id.to_string(),
+                name: Some(user_id.to_string()),
+                image: None,
+            });
+            hub.record_presence("board-1", &joined).await;
+            if user_id == "leader" {
+                let general_update = serialize_server_message(&ServerMessage::PresenceUpdated {
+                    connection_id: connection_id.to_string(),
+                    user_id: user_id.to_string(),
+                    name: Some(user_id.to_string()),
+                    image: None,
+                    cursor: None,
+                    selected_ids: vec![],
+                    following_user_id: None,
+                    bounds: None,
+                    target_user_ids: None,
+                });
+                hub.record_presence("board-1", &general_update).await;
+            }
+            let updated = serialize_server_message(&ServerMessage::PresenceUpdated {
+                connection_id: connection_id.to_string(),
+                user_id: user_id.to_string(),
+                name: Some(user_id.to_string()),
+                image: None,
+                cursor: None,
+                selected_ids: vec![],
+                following_user_id: following_user_id.map(str::to_string),
+                bounds: if user_id == "leader" {
+                    Some(SceneBounds {
+                        x1: 0.0,
+                        y1: 10.0,
+                        x2: 100.0,
+                        y2: 110.0,
+                    })
+                } else {
+                    None
+                },
+                target_user_ids: if user_id == "leader" {
+                    Some(vec!["follower".to_string()])
+                } else {
+                    None
+                },
+            });
+            hub.record_presence("board-1", &updated).await;
+        }
+
+        assert_eq!(
+            hub.followers_of("board-1", "leader").await,
+            vec!["follower".to_string()]
+        );
+        let cached = hub
+            .latest_bounds_message("board-1", "leader", "follower")
+            .await
+            .unwrap();
+        let cached: Value = serde_json::from_str(&cached).unwrap();
+        assert_eq!(cached["bounds"]["x2"], 100.0);
+        assert_eq!(cached["targetUserIds"][0], "follower");
+
+        for message in hub.presence_snapshot("board-1").await {
+            let message: Value = serde_json::from_str(&message).unwrap();
+            assert!(message.get("bounds").is_none());
+            assert!(message.get("targetUserIds").is_none());
+        }
+        assert!(
+            hub.set_follow_target_if_acyclic("board-1", "follower-connection", "follower", None,)
+                .await
+        );
+        assert!(hub
+            .latest_bounds_message("board-1", "leader", "follower")
+            .await
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn follow_registry_rejects_cycles_and_clears_unfollowed_edges() {
+        let hub = CollaborationHub::default();
+        for user_id in ["a", "b", "c"] {
+            let joined = serialize_server_message(&ServerMessage::PresenceJoined {
+                connection_id: format!("connection-{user_id}"),
+                user_id: user_id.to_string(),
+                name: Some(user_id.to_string()),
+                image: None,
+            });
+            hub.record_presence("board-1", &joined).await;
+        }
+
+        assert!(
+            hub.set_follow_target_if_acyclic("board-1", "connection-b", "b", Some("c"))
+                .await
+        );
+        assert!(
+            hub.set_follow_target_if_acyclic("board-1", "connection-a", "a", Some("b"))
+                .await
+        );
+        assert!(
+            !hub.set_follow_target_if_acyclic("board-1", "connection-c", "c", Some("a"))
+                .await
+        );
+        assert_eq!(
+            hub.followers_of("board-1", "c").await,
+            vec!["b".to_string()]
+        );
+        assert!(
+            hub.set_follow_target_if_acyclic("board-1", "connection-a", "a", None)
+                .await
+        );
+        assert!(hub.followers_of("board-1", "b").await.is_empty());
     }
 
     #[tokio::test]
