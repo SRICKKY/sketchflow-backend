@@ -165,6 +165,17 @@ For end-to-end local payment testing, see
 | MCP | `POST /api/mcp`, OAuth discovery, registration, authorization, token, and grant routes |
 | Invoices | `GET /billing/{invoiceId}/pdf` |
 
+### Collaboration Follow mode
+
+The versioned collaboration presence message carries `followingUserId` and
+optional scene-space `bounds` (`x1`, `y1`, `x2`, `y2`). The backend retains the
+latest bounds per active presence, but relays bounds only to current followers;
+new followers receive the cached bounds immediately. Bounds are throttled by
+the UI to about 15 updates per second and never include raw camera pan/zoom.
+Follow relationships are ephemeral, cycles are rejected, and disconnects or
+leader departures remove the relationship without changing the follower's
+current viewport.
+
 ### MCP canvas agents
 
 The backend exposes a remote MCP Streamable HTTP endpoint at
