@@ -176,6 +176,22 @@ Follow relationships are ephemeral, cycles are rejected, and disconnects or
 leader departures remove the relationship without changing the follower's
 current viewport.
 
+### Built-in templates
+
+Built-in canvas templates are defined in
+[`src/data/builtin-templates.json`](src/data/builtin-templates.json). Add a
+unique template ID, name, category, description, `thumbnail: "generated"`, and
+an `elements` array using the SketchFlow element schema. Keep shapes and labels
+as separate editable elements, and use arrow elements for connectors. Built-in
+previews are rendered from those elements by the UI; update the catalog count
+assertions in `src/routes/dashboard_tests.rs` when adding templates, then run
+`cargo test actual_builtins_remint_ids_and_bindings`.
+
+Saving a board as a template keeps it private for personal boards and shares it
+with workspace members when the source board belongs to a workspace. Workspace
+owners and admins can delete shared templates; workspace membership and plan
+eligibility are checked by the API.
+
 ### MCP canvas agents
 
 The backend exposes a remote MCP Streamable HTTP endpoint at

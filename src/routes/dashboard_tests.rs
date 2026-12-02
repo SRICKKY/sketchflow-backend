@@ -93,11 +93,18 @@ fn dashboard_counts_cache_is_user_scoped_and_serializable() {
 #[test]
 fn actual_builtins_remint_ids_and_bindings() {
     let templates = builtin_templates();
-    assert_eq!(templates.len(), 7);
+    assert_eq!(templates.len(), 14);
     for template in templates {
         assert!(template.builtin);
         assert!(template.element_count > 0);
         assert!(template.id.starts_with("builtin:"));
+        assert_eq!(template.thumbnail.as_deref(), Some("generated"));
+        let response = serde_json::to_value(&template).unwrap();
+        assert!(response.get("elements").is_none());
+        assert_eq!(
+            response["previewElements"].as_array().unwrap().len(),
+            template.element_count
+        );
         let old_ids: Vec<_> = template.elements.iter().map(|e| e["id"].clone()).collect();
         let new_elements = remint_elements(template.elements).unwrap();
         for element in new_elements {
@@ -696,7 +703,15 @@ async fn dashboard_http_flows_and_authorization() {
     .await;
 
     let templates = request(&app, Some(&pro), "GET", "/api/templates", None, 200).await;
-    assert_eq!(templates["items"].as_array().unwrap().len(), 7);
+    assert_eq!(templates["items"].as_array().unwrap().len(), 14);
+    let system_design_count = templates["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|template| template["id"] == "builtin:system-design")
+        .unwrap()["elementCount"]
+        .as_u64()
+        .unwrap() as usize;
     let from_template = request(
         &app,
         Some(&pro),
@@ -717,7 +732,10 @@ async fn dashboard_http_flows_and_authorization() {
     )
     .await;
     assert_eq!(snapshot["revision"], 0);
-    assert_eq!(snapshot["elements"].as_array().unwrap().len(), 21);
+    assert_eq!(
+        snapshot["elements"].as_array().unwrap().len(),
+        system_design_count
+    );
     let duplicate = request(
         &app,
         Some(&pro),
@@ -727,7 +745,7 @@ async fn dashboard_http_flows_and_authorization() {
         201,
     )
     .await;
-    assert_eq!(duplicate["elementCount"], 21);
+    assert_eq!(duplicate["elementCount"], system_design_count);
     let duplicate_snapshot = request(
         &app,
         Some(&pro),
@@ -952,6 +970,51 @@ async fn dashboard_http_flows_and_authorization() {
     .await;
     let team_board=request(&app,Some(&member_token),"POST","/api/boards",Some(json!({"name":"Team board","workspaceId":workspace_id,"templateId":"builtin:flowchart"})),201).await;
     let team_board_id = team_board["id"].as_str().unwrap();
+    let shared_template = request(
+        &app,
+        Some(&member_token),
+        "POST",
+        &format!("/api/boards/{team_board_id}/template"),
+        Some(json!({"name":"Team flow"})),
+        201,
+    )
+    .await;
+    let shared_template_id = shared_template["id"].as_str().unwrap();
+    assert_eq!(shared_template["workspaceId"], workspace_id);
+    let templates = request(&app, Some(&pro), "GET", "/api/templates", None, 200).await;
+    let visible_template = templates["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|template| template["id"] == shared_template_id)
+        .unwrap();
+    assert_eq!(visible_template["category"], "Workspace: Renamed Team");
+    assert_eq!(visible_template["workspaceName"], "Renamed Team");
+    assert_eq!(visible_template["canDelete"], true);
+    let guest_templates = request(&app, Some(&guest), "GET", "/api/templates", None, 200).await;
+    assert!(guest_templates["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|template| template["id"] != shared_template_id));
+    request(
+        &app,
+        Some(&pro),
+        "POST",
+        "/api/boards",
+        Some(json!({"templateId":shared_template_id})),
+        201,
+    )
+    .await;
+    request(
+        &app,
+        Some(&pro),
+        "DELETE",
+        &format!("/api/templates/{shared_template_id}"),
+        None,
+        200,
+    )
+    .await;
     let workspace_access_board = request(
         &app,
         Some(&pro),
@@ -962,7 +1025,7 @@ async fn dashboard_http_flows_and_authorization() {
     )
     .await;
     let workspace_access_board_id = workspace_access_board["id"].as_str().unwrap();
-    request(
+    let workspace_access_detail = request(
         &app,
         Some(&member_token),
         "GET",
@@ -971,6 +1034,7 @@ async fn dashboard_http_flows_and_authorization() {
         200,
     )
     .await;
+    assert_eq!(workspace_access_detail["workspaceId"], workspace_id);
     request(
         &app,
         Some(&admin_token),
