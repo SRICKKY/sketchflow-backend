@@ -180,11 +180,21 @@ struct Template {
     description: Option<String>,
     category: String,
     #[serde(default)]
+    thumbnail: Option<String>,
+    #[serde(default)]
     builtin: bool,
     #[serde(default, skip_serializing)]
     elements: Vec<Value>,
     #[serde(default)]
+    preview_elements: Vec<Value>,
+    #[serde(default)]
     element_count: usize,
+    #[serde(default)]
+    workspace_id: Option<String>,
+    #[serde(default)]
+    workspace_name: Option<String>,
+    #[serde(default)]
+    can_delete: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -798,6 +808,8 @@ fn builtin_templates() -> Vec<Template> {
         template.id = format!("builtin:{}", template.id);
         template.builtin = true;
         template.element_count = template.elements.len();
+        template.thumbnail.get_or_insert_with(|| "generated".into());
+        template.preview_elements = template.elements.clone();
     }
     templates
 }
@@ -809,23 +821,52 @@ async fn template(db: &PgPool, template_id: &str, user_id: &str) -> AppResult<Te
             .find(|t| t.id == template_id)
             .ok_or_else(|| AppError::NotFound("Template not found".into()));
     }
-    let row: Option<(String,String,Option<String>,String,Value)> = sqlx::query_as(
-        "SELECT id,name,description,category,elements FROM board_templates WHERE id=$1 AND created_by_id=$2"
-    ).bind(template_id).bind(user_id).fetch_optional(db).await?;
-    let (id, name, description, category, elements) =
+    let active_workspace_access =
+        billing::get_billing_state(db, user_id).await?.status == BillingStatus::Active;
+    let row: Option<(
+        String,
+        String,
+        Option<String>,
+        String,
+        Value,
+        Option<String>,
+        Option<String>,
+    )> = sqlx::query_as(
+        "SELECT bt.id,bt.name,bt.description,bt.category,bt.elements,bt.workspace_id,w.name
+         FROM board_templates bt
+         LEFT JOIN workspaces w ON w.id=bt.workspace_id
+         WHERE bt.id=$1 AND (
+             bt.created_by_id=$2 OR ($3 AND EXISTS (
+                 SELECT 1 FROM workspace_members wm
+                 WHERE wm.workspace_id=bt.workspace_id AND wm.user_id=$2
+             ))
+         )",
+    )
+    .bind(template_id)
+    .bind(user_id)
+    .bind(active_workspace_access)
+    .fetch_optional(db)
+    .await?;
+    let (id, name, description, category, elements, workspace_id, workspace_name) =
         row.ok_or_else(|| AppError::NotFound("Template not found".into()))?;
     let elements = elements
         .as_array()
         .cloned()
         .ok_or_else(|| AppError::BadRequest("Invalid template data.".into()))?;
+    let preview_elements = elements.iter().take(50).cloned().collect();
     Ok(Template {
         id,
         name,
         description,
         category,
+        thumbnail: Some("generated".into()),
         builtin: false,
         element_count: elements.len(),
         elements,
+        preview_elements,
+        workspace_id,
+        workspace_name,
+        can_delete: false,
     })
 }
 
@@ -1266,52 +1307,122 @@ async fn list_templates(
     cookies: Cookies,
 ) -> AppResult<Json<Items<Template>>> {
     let user = session::require_current_user(&cookies, &state).await?;
+    let active_workspace_access = billing::get_billing_state(&state.db, &user.id)
+        .await?
+        .status
+        == BillingStatus::Active;
+    let memberships: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT w.id,w.name,m.role::text
+         FROM workspaces w
+         JOIN workspace_members m ON m.workspace_id=w.id
+         WHERE m.user_id=$1
+         ORDER BY w.id",
+    )
+    .bind(&user.id)
+    .fetch_all(&state.db)
+    .await?;
+    let workspaces = if active_workspace_access {
+        &memberships[..]
+    } else {
+        &[]
+    };
+    let workspace_context = workspaces
+        .iter()
+        .map(|(id, name, role)| format!("{id}:{name}:{role}"))
+        .collect::<Vec<_>>()
+        .join("|");
+    let cacheable = memberships.is_empty();
     let cache_key = format!(
-        "sketchflow:api-cache:v1:{}:templates:{}",
+        "sketchflow:api-cache:v1:{}:templates:{}:{}",
         crate::request_logging::app_environment(),
-        user.id
+        user.id,
+        workspace_context
     );
-    match state.cache.get_json::<Items<Template>>(&cache_key).await {
-        Ok(Some(items)) => return Ok(Json(items)),
-        Ok(None) => {}
-        Err(error) => tracing::warn!(
-            subsystem = "cache",
-            event = "redis_cache_read_failed",
-            cache = "user_templates",
-            %error,
-            "Falling back to PostgreSQL for templates"
-        ),
+    if cacheable {
+        match state.cache.get_json::<Items<Template>>(&cache_key).await {
+            Ok(Some(items)) => return Ok(Json(items)),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(
+                subsystem = "cache",
+                event = "redis_cache_read_failed",
+                cache = "user_templates",
+                %error,
+                "Falling back to PostgreSQL for templates"
+            ),
+        }
     }
 
     let mut items = builtin_templates();
-    let rows: Vec<(String,String,Option<String>,String,i32)> = sqlx::query_as(
-        "SELECT id,name,description,category,jsonb_array_length(elements) FROM board_templates WHERE created_by_id=$1 ORDER BY created_at DESC,id"
-    ).bind(&user.id).fetch_all(&state.db).await?;
-    items.extend(
-        rows.into_iter()
-            .map(|(id, name, description, category, count)| Template {
-                id,
-                name,
-                description,
-                category,
-                builtin: false,
-                elements: vec![],
-                element_count: count as usize,
-            }),
-    );
-    let items = Items { items };
-    if let Err(error) = state
-        .cache
-        .set_json(&cache_key, &items, std::time::Duration::from_secs(60))
-        .await
+    let rows: Vec<(
+        String,
+        String,
+        Option<String>,
+        String,
+        Value,
+        Option<String>,
+        Option<String>,
+        bool,
+    )> = sqlx::query_as(
+        "SELECT bt.id,bt.name,bt.description,
+                CASE WHEN bt.workspace_id IS NULL THEN bt.category
+                     ELSE 'Workspace: ' || w.name END,
+                bt.elements,bt.workspace_id,w.name,
+                bt.created_by_id=$1 OR EXISTS (
+                    SELECT 1 FROM workspace_members wm
+                    WHERE wm.workspace_id=bt.workspace_id AND wm.user_id=$1
+                      AND wm.role::text IN ('OWNER','ADMIN')
+                )
+         FROM board_templates bt
+         LEFT JOIN workspaces w ON w.id=bt.workspace_id
+         WHERE bt.created_by_id=$1 OR ($2 AND EXISTS (
+             SELECT 1 FROM workspace_members wm
+             WHERE wm.workspace_id=bt.workspace_id AND wm.user_id=$1
+         ))
+         ORDER BY bt.created_at DESC,bt.id",
+    )
+    .bind(&user.id)
+    .bind(active_workspace_access)
+    .fetch_all(&state.db)
+    .await?;
+    for (id, name, description, category, elements, workspace_id, workspace_name, can_delete) in
+        rows
     {
-        tracing::warn!(
-            subsystem = "cache",
-            event = "redis_cache_write_failed",
-            cache = "user_templates",
-            %error,
-            "Templates were not cached"
-        );
+        let elements = elements.as_array().cloned().ok_or_else(|| {
+            AppError::Internal(anyhow::anyhow!(
+                "persisted template elements are not an array"
+            ))
+        })?;
+        let preview_elements = elements.iter().take(50).cloned().collect();
+        items.push(Template {
+            id,
+            name,
+            description,
+            category,
+            thumbnail: Some("generated".into()),
+            builtin: false,
+            element_count: elements.len(),
+            elements,
+            preview_elements,
+            workspace_id,
+            workspace_name,
+            can_delete,
+        });
+    }
+    let items = Items { items };
+    if cacheable {
+        if let Err(error) = state
+            .cache
+            .set_json(&cache_key, &items, std::time::Duration::from_secs(60))
+            .await
+        {
+            tracing::warn!(
+                subsystem = "cache",
+                event = "redis_cache_write_failed",
+                cache = "user_templates",
+                %error,
+                "Templates were not cached"
+            );
+        }
     }
     Ok(Json(items))
 }
@@ -1336,24 +1447,39 @@ async fn save_template(
     let elements: Vec<Value> = sqlx::query_scalar(
         "SELECT data FROM board_elements WHERE board_id=$1 ORDER BY created_at,id",
     )
-    .bind(board_id)
+    .bind(&board_id)
     .fetch_all(&mut *tx)
     .await?;
+    let workspace_id: Option<String> =
+        sqlx::query_scalar("SELECT workspace_id FROM boards WHERE id=$1")
+            .bind(&board_id)
+            .fetch_one(&mut *tx)
+            .await?;
     let template_id = id();
-    sqlx::query("INSERT INTO board_templates(id,name,description,created_by_id,elements) VALUES($1,$2,$3,$4,$5)")
-        .bind(&template_id).bind(&name).bind(&description).bind(&user.id).bind(json!(elements)).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO board_templates(id,name,description,created_by_id,elements,workspace_id) VALUES($1,$2,$3,$4,$5,$6)")
+        .bind(&template_id).bind(&name).bind(&description).bind(&user.id).bind(json!(elements)).bind(&workspace_id).execute(&mut *tx).await?;
     tx.commit().await?;
     invalidate_template_cache(&state.cache, &user.id).await;
+    let preview_elements = elements.iter().take(50).cloned().collect();
     Ok((
         StatusCode::CREATED,
         Json(Template {
             id: template_id,
             name,
             description,
-            category: "Yours".into(),
+            category: if workspace_id.is_some() {
+                "Workspace".into()
+            } else {
+                "Yours".into()
+            },
+            thumbnail: Some("generated".into()),
             builtin: false,
             element_count: elements.len(),
-            elements: vec![],
+            elements,
+            preview_elements,
+            workspace_id,
+            workspace_name: None,
+            can_delete: true,
         }),
     ))
 }
@@ -1370,11 +1496,20 @@ async fn delete_template(
         ));
     }
 
-    let result = sqlx::query("DELETE FROM board_templates WHERE id=$1 AND created_by_id=$2")
-        .bind(template_id)
-        .bind(&user.id)
-        .execute(&state.db)
-        .await?;
+    let result = sqlx::query(
+        "DELETE FROM board_templates bt
+         WHERE bt.id=$1 AND (
+             bt.created_by_id=$2 OR EXISTS (
+                 SELECT 1 FROM workspace_members wm
+                 WHERE wm.workspace_id=bt.workspace_id AND wm.user_id=$2
+                   AND wm.role::text IN ('OWNER','ADMIN')
+             )
+         )",
+    )
+    .bind(template_id)
+    .bind(&user.id)
+    .execute(&state.db)
+    .await?;
     if result.rows_affected() == 0 {
         return Err(AppError::NotFound("Template not found".into()));
     }
@@ -1420,6 +1555,11 @@ async fn import_template(
             builtin: false,
             element_count: input.elements.len(),
             elements: vec![],
+            preview_elements: input.elements.iter().take(50).cloned().collect(),
+            thumbnail: Some("generated".into()),
+            workspace_id: None,
+            workspace_name: None,
+            can_delete: true,
         }),
     ))
 }
