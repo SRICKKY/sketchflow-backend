@@ -40,13 +40,22 @@ fn validates_opaque_board_cursor() {
     let timestamp = "2026-10-24T09:00:00.123456Z";
     let encode = |value: Value| URL_SAFE_NO_PAD.encode(value.to_string());
     let cursor = encode(json!({"updatedAt":timestamp,"id":"board-123"}));
-    assert_eq!(BoardCursor::decode(&cursor).unwrap().id, "board-123");
+    let decoded = BoardCursor::decode(&cursor).unwrap();
+    assert_eq!(decoded.id, "board-123");
+    assert_eq!(decoded.sort_by, "updated");
+    let name_cursor = encode(json!({"sortBy":"name","name":"Board X","id":"board-123"}));
+    assert_eq!(
+        BoardCursor::decode(&name_cursor).unwrap().name.as_deref(),
+        Some("Board X")
+    );
     for value in [
         "",
         "not-a-cursor",
         &"x".repeat(1025),
         &encode(json!({"updatedAt":timestamp,"id":""})),
         &encode(json!({"updatedAt":"not-a-date","id":"x"})),
+        &encode(json!({"sortBy":"unknown","updatedAt":timestamp,"id":"x"})),
+        &encode(json!({"sortBy":"name","id":"x"})),
         &encode(json!({"updatedAt":timestamp,"id":"x","extra":1})),
         &encode(json!({"updatedAt":timestamp,"id":"x\n"})),
         &encode(json!({"updatedAt":"1969-01-01T00:00:00Z","id":"x"})),
@@ -285,6 +294,7 @@ async fn dashboard_http_flows_and_authorization() {
         "limit=-1",
         "limit=abc",
         "limit=1.5",
+        "sortBy=invalid",
         "cursor=invalid",
         "cursor=",
     ] {
@@ -346,6 +356,54 @@ async fn dashboard_http_flows_and_authorization() {
         }
     }
     assert_eq!(seen.len(), 25);
+    let sort_owner = "sortowner";
+    user(&db, sort_owner, "pro", false).await;
+    let sort_token = token(sort_owner);
+    sqlx::query(
+        "INSERT INTO boards(id,name,owner_id) VALUES
+         ('sort-alpha','alpha',$1),('sort-beta','Beta',$1),('sort-zulu','Zulu',$1)",
+    )
+    .bind(sort_owner)
+    .execute(&db)
+    .await
+    .unwrap();
+    let name_first = request(
+        &app,
+        Some(&sort_token),
+        "GET",
+        "/api/boards?sortBy=name&limit=2",
+        None,
+        200,
+    )
+    .await;
+    assert_eq!(name_first["items"][0]["id"], "sort-alpha");
+    assert_eq!(name_first["items"][1]["id"], "sort-beta");
+    let name_second = request(
+        &app,
+        Some(&sort_token),
+        "GET",
+        &format!(
+            "/api/boards?sortBy=name&limit=2&cursor={}",
+            name_first["nextCursor"].as_str().unwrap()
+        ),
+        None,
+        200,
+    )
+    .await;
+    assert_eq!(name_second["items"][0]["id"], "sort-zulu");
+    assert!(name_second["nextCursor"].is_null());
+    request(
+        &app,
+        Some(&sort_token),
+        "GET",
+        &format!(
+            "/api/boards?sortBy=updated&cursor={}",
+            name_first["nextCursor"].as_str().unwrap()
+        ),
+        None,
+        400,
+    )
+    .await;
     let filtered = request(
         &app,
         Some(&page_token),
