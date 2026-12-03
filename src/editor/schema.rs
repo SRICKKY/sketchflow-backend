@@ -10,6 +10,7 @@ pub const EMBED_URL_MAX: usize = 2048;
 const MERMAID_SOURCE_MAX: usize = 200_000;
 pub const SVG_ELEMENT_FREE_MAX: usize = 250_000;
 pub const SVG_ELEMENT_PRO_MAX: usize = 1_000_000;
+#[cfg(test)]
 const SVG_ELEMENT_MAX: usize = SVG_ELEMENT_PRO_MAX;
 
 const FILL_STYLES: &[&str] = &["solid", "hachure", "cross-hatch", "none"];
@@ -301,6 +302,7 @@ fn validate_svg(svg: &str, path: &str) -> Check<()> {
 }
 
 /// Validates one `SketchElement`, returning it without unknown keys.
+#[cfg(test)]
 pub fn element(value: &Value, path: &str) -> Check<Value> {
     element_with_svg_limit(value, path, SVG_ELEMENT_MAX)
 }

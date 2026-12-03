@@ -1,4 +1,3 @@
-use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sqlx::FromRow;
 
@@ -7,15 +6,9 @@ pub struct User {
     pub id: String,
     pub name: Option<String>,
     pub email: String,
-    pub email_verified: Option<DateTime<Utc>>,
     pub image: Option<String>,
     pub password_hash: Option<String>,
     pub plan: String,
-    pub plan_expires_at: Option<DateTime<Utc>>,
-    pub avatar_change_count: i32,
-    pub avatar_change_month: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
 }
 
 /// Public-facing user representation (never includes `password_hash`).

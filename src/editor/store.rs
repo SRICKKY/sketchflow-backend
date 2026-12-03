@@ -21,8 +21,6 @@ pub const OPERATION_RETENTION: i64 = 1_000;
 pub const AUTO_VERSION_INTERVAL_SECS: i64 = 10 * 60;
 pub const FREE_MAX_VERSIONS: i64 = 10;
 pub const PRO_MAX_VERSIONS: i64 = 50;
-pub const VERSIONS_LIMIT_MESSAGE: &str =
-    "Free plan can restore the last 10 snapshots. Upgrade to Pro for full history.";
 
 pub type Tx<'a> = Transaction<'a, Postgres>;
 

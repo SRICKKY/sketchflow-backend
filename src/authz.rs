@@ -28,13 +28,11 @@ impl BoardRole {
 
 #[derive(Debug, Clone, FromRow)]
 struct BoardRow {
-    id: String,
     owner_id: String,
     workspace_id: Option<String>,
 }
 
 pub struct BoardAccess {
-    pub board_id: String,
     pub owner_id: String,
     pub role: BoardRole,
 }
@@ -47,7 +45,7 @@ pub async fn get_board_access(
     user_id: &str,
 ) -> Result<Option<BoardAccess>, AppError> {
     let Some(board) = sqlx::query_as::<_, BoardRow>(
-        "SELECT id, owner_id, workspace_id FROM boards
+        "SELECT owner_id, workspace_id FROM boards
          WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(board_id)
@@ -75,7 +73,6 @@ pub async fn get_board_access(
     };
 
     Ok(role.map(|role| BoardAccess {
-        board_id: board.id,
         owner_id: board.owner_id,
         role,
     }))

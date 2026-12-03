@@ -110,7 +110,7 @@ impl IntoResponse for AppError {
                 .into_response();
         }
         let (status, message) = self.status_and_message();
-        (status, Json(json!({ "error": message }))).into_response()
+        (status, Json(ErrorBody { error: message })).into_response()
     }
 }
 
