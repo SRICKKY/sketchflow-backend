@@ -1526,6 +1526,7 @@ pub(super) fn validate_operation_with_svg_limit(
     Ok(batch)
 }
 
+#[cfg(test)]
 fn validate_preview(batch: ElementBatch) -> AppResult<ElementBatch> {
     validate_preview_with_svg_limit(batch, crate::editor::schema::SVG_ELEMENT_PRO_MAX)
 }

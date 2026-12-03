@@ -37,7 +37,6 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 # OpenAPI / Swagger
 utoipa = { version = "6", features = ["axum_extras", "chrono", "uuid"] }
 utoipa-swagger-ui = { version = "10", features = ["axum"] }
-utoipa-axum = "0.3"
 
 # Auth
 jsonwebtoken = { version = "11", default-features = false, features = ["rust_crypto", "use_pem"] }
