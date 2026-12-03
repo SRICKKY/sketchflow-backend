@@ -204,8 +204,8 @@ async fn get_public_board(
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         .execute(&mut *snapshot)
         .await?;
-    let link = sqlx::query_as::<_, (String, String, String)>(
-        "SELECT b.id, b.name, link.token_nonce
+    let link = sqlx::query_as::<_, (String, String, String, String)>(
+        "SELECT b.id, b.name, link.token_nonce, b.owner_id
          FROM board_public_links link
          JOIN boards b ON b.id = link.board_id
          WHERE link.board_id = $1 AND b.deleted_at IS NULL",
@@ -216,6 +216,9 @@ async fn get_public_board(
     .ok_or_else(|| AppError::NotFound("Public board not found.".into()))?;
 
     if !verify_public_token(&state, &board_id, &link.2, &token) {
+        return Err(AppError::NotFound("Public board not found.".into()));
+    }
+    if authz::is_expired_owner_board_locked(&state.db, &board_id, &link.3).await? {
         return Err(AppError::NotFound("Public board not found.".into()));
     }
 
@@ -302,8 +305,8 @@ async fn get_public_asset(
     State(state): State<AppState>,
     Path((board_id, token, asset_id)): Path<(String, String, String)>,
 ) -> AppResult<Response> {
-    let nonce = sqlx::query_scalar::<_, String>(
-        "SELECT link.token_nonce
+    let link = sqlx::query_as::<_, (String, String)>(
+        "SELECT link.token_nonce, b.owner_id
          FROM board_public_links link
          JOIN boards b ON b.id = link.board_id
          WHERE link.board_id = $1 AND b.deleted_at IS NULL",
@@ -312,7 +315,10 @@ async fn get_public_asset(
     .fetch_optional(&state.db)
     .await?
     .ok_or_else(|| AppError::NotFound("Public board not found.".into()))?;
-    if !verify_public_token(&state, &board_id, &nonce, &token) {
+    if !verify_public_token(&state, &board_id, &link.0, &token) {
+        return Err(AppError::NotFound("Public board not found.".into()));
+    }
+    if authz::is_expired_owner_board_locked(&state.db, &board_id, &link.1).await? {
         return Err(AppError::NotFound("Public board not found.".into()));
     }
     let referenced = sqlx::query_scalar::<_, bool>(

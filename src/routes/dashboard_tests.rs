@@ -227,6 +227,58 @@ async fn dashboard_http_flows_and_authorization() {
     let admin_token = token("admin");
     let member_token = token("member");
     let expired = token("expired");
+    sqlx::query(
+        "INSERT INTO boards(id,name,owner_id,created_at)
+         SELECT 'expired-board-'||n,'Expired board','expired',
+                '2020-01-01T00:00:00Z'::timestamptz+n*interval '1 minute'
+         FROM generate_series(1,6) n",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let expired_boards = request(
+        &app,
+        Some(&expired),
+        "GET",
+        "/api/boards?scope=owned",
+        None,
+        200,
+    )
+    .await;
+    for (number, locked) in [(1, false), (5, false), (6, true)] {
+        let board = expired_boards["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|board| board["id"] == format!("expired-board-{number}"))
+            .unwrap();
+        assert_eq!(board["locked"], locked);
+    }
+    request(
+        &app,
+        Some(&expired),
+        "GET",
+        "/api/boards/expired-board-6",
+        None,
+        403,
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO board_members(id,board_id,user_id,role)
+         VALUES('expired-board-collaborator','expired-board-6','member','VIEWER')",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    request(
+        &app,
+        Some(&member_token),
+        "GET",
+        "/api/boards/expired-board-6",
+        None,
+        200,
+    )
+    .await;
     for query in [
         "limit=0",
         "limit=101",

@@ -1345,7 +1345,7 @@ async fn handle_socket(
             }
             _ = authorization_check.tick() => {
                 match authz::get_board_access(&state.db, &board_id, &user.id).await {
-                    Ok(Some(access)) if access.role >= BoardRole::Viewer => {
+                    Ok(Some(access)) if access.role >= BoardRole::Viewer && !access.locked => {
                         match crate::editor::store::user_is_pro(&state.db, &user.id).await {
                             Ok(current_plan) => is_pro = current_plan,
                             Err(error) => {
