@@ -488,7 +488,7 @@ pub async fn get_asset(
         let mut authorized = false;
         for board_id in board_ids {
             if let Some(access) = authz::get_board_access(&state.db, &board_id, &user.id).await? {
-                if access.role >= BoardRole::Viewer {
+                if access.role >= BoardRole::Viewer && !access.locked {
                     authorized = true;
                     break;
                 }

@@ -564,6 +564,9 @@ async fn list_accessible_boards(
         else {
             continue;
         };
+        if access.locked {
+            continue;
+        }
         let entry = sqlx::query_as::<_, BoardListEntry>(
             "SELECT b.id, b.name, $2::text AS role,
                     COALESCE(s.revision, 0) AS revision, b.updated_at

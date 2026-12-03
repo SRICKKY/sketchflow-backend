@@ -6,7 +6,10 @@
 
 use sqlx::{FromRow, PgPool};
 
-use crate::error::AppError;
+use crate::{
+    billing::{self, limits::FREE_MAX_OWNED_BOARDS, BillingStatus},
+    error::AppError,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum BoardRole {
@@ -30,11 +33,13 @@ impl BoardRole {
 struct BoardRow {
     owner_id: String,
     workspace_id: Option<String>,
+    within_free_limit: bool,
 }
 
 pub struct BoardAccess {
     pub owner_id: String,
     pub role: BoardRole,
+    pub locked: bool,
 }
 
 /// Resolves the signed-in user's role from board ownership, direct membership,
@@ -45,10 +50,20 @@ pub async fn get_board_access(
     user_id: &str,
 ) -> Result<Option<BoardAccess>, AppError> {
     let Some(board) = sqlx::query_as::<_, BoardRow>(
-        "SELECT owner_id, workspace_id FROM boards
-         WHERE id = $1 AND deleted_at IS NULL",
+        "SELECT b.owner_id, b.workspace_id,
+                b.workspace_id IS NOT NULL OR b.id IN (
+                    SELECT eligible.id FROM boards eligible
+                    WHERE eligible.owner_id = b.owner_id
+                      AND eligible.workspace_id IS NULL
+                      AND eligible.deleted_at IS NULL
+                    ORDER BY eligible.created_at ASC, eligible.id ASC
+                    LIMIT $2
+                ) AS within_free_limit
+         FROM boards b
+         WHERE b.id = $1 AND b.deleted_at IS NULL",
     )
     .bind(board_id)
+    .bind(FREE_MAX_OWNED_BOARDS)
     .fetch_optional(db)
     .await?
     else {
@@ -72,10 +87,53 @@ pub async fn get_board_access(
         }
     };
 
-    Ok(role.map(|role| BoardAccess {
+    let Some(role) = role else {
+        return Ok(None);
+    };
+    let locked =
+        if board.owner_id == user_id && role == BoardRole::Owner && !board.within_free_limit {
+            billing::get_billing_state(db, user_id).await?.status != BillingStatus::Active
+        } else {
+            false
+        };
+
+    Ok(Some(BoardAccess {
         owner_id: board.owner_id,
         role,
+        locked,
     }))
+}
+
+pub async fn is_expired_owner_board_locked(
+    db: &PgPool,
+    board_id: &str,
+    owner_id: &str,
+) -> Result<bool, AppError> {
+    let within_free_limit = sqlx::query_scalar::<_, bool>(
+        "SELECT b.workspace_id IS NOT NULL OR b.id IN (
+             SELECT eligible.id FROM boards eligible
+             WHERE eligible.owner_id = b.owner_id
+               AND eligible.workspace_id IS NULL
+               AND eligible.deleted_at IS NULL
+             ORDER BY eligible.created_at ASC, eligible.id ASC
+             LIMIT $3
+         )
+         FROM boards b
+         WHERE b.id = $1 AND b.owner_id = $2 AND b.deleted_at IS NULL",
+    )
+    .bind(board_id)
+    .bind(owner_id)
+    .bind(FREE_MAX_OWNED_BOARDS)
+    .fetch_optional(db)
+    .await?;
+    let Some(within_free_limit) = within_free_limit else {
+        return Ok(false);
+    };
+    if within_free_limit {
+        return Ok(false);
+    }
+
+    Ok(billing::get_billing_state(db, owner_id).await?.status != BillingStatus::Active)
 }
 
 async fn workspace_fallback_role(
@@ -118,6 +176,12 @@ pub async fn require_board_role(
     let access = get_board_access(db, board_id, user_id)
         .await?
         .ok_or_else(|| AppError::NotFound("Board not found".to_string()))?;
+    if access.locked {
+        return Err(AppError::Forbidden(
+            "This board is locked because it exceeds your plan's five-board limit. Subscribe to restore access."
+                .to_string(),
+        ));
+    }
     if access.role < min_role {
         return Err(AppError::Forbidden(
             "You do not have permission to do that.".to_string(),

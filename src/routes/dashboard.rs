@@ -106,6 +106,8 @@ pub struct BoardSummary {
     updated_at: DateTime<Utc>,
     element_count: i64,
     is_favorite: bool,
+    #[serde(default)]
+    locked: bool,
 }
 
 #[derive(Debug, Serialize, FromRow)]
@@ -645,7 +647,8 @@ async fn dashboard(
 const BOARD_SELECT: &str = "SELECT b.id,b.name,b.owner_id,owner.name AS owner_name,b.workspace_id,b.created_at,b.updated_at,
     CASE WHEN b.owner_id=$1 THEN 'OWNER' ELSE COALESCE(m.role::text,CASE WHEN wm.role::text IN ('OWNER','ADMIN') THEN 'EDITOR' ELSE 'VIEWER' END) END AS role,
     (SELECT count(*) FROM board_elements e WHERE e.board_id=b.id) AS element_count,
-    (favorite.board_id IS NOT NULL) AS is_favorite
+    (favorite.board_id IS NOT NULL) AS is_favorite,
+    FALSE AS locked
     FROM boards b JOIN users owner ON owner.id=b.owner_id
     LEFT JOIN board_members m ON m.board_id=b.id AND m.user_id=$1
     LEFT JOIN workspace_members wm ON wm.workspace_id=b.workspace_id AND wm.user_id=$1
@@ -710,7 +713,7 @@ async fn list_boards(
         require_private_collections_pro(&state.db, &user.id).await?;
         require_owned_collection(&state.db, collection_id, &user.id).await?;
     }
-    let user_is_pro = if scope == "favorites" || workspace.is_some() {
+    let user_is_pro = if scope == "owned" || scope == "favorites" || workspace.is_some() {
         is_pro(&state.db, &user.id).await?
     } else {
         false
@@ -720,6 +723,7 @@ async fn list_boards(
         && cursor.is_none()
         && workspace.is_none()
         && collection_id.is_none()
+        && user_is_pro
         && query.q.as_deref().map_or(true, |q| q.trim().is_empty())
     {
         Some(owned_boards_first_page_cache_key(&user.id))
@@ -741,6 +745,20 @@ async fn list_boards(
             }
         }
     }
+    let retained_board_ids = if !user_is_pro && (scope == "owned" || scope == "favorites") {
+        sqlx::query_scalar::<_, String>(
+            "SELECT id FROM boards
+             WHERE owner_id=$1 AND workspace_id IS NULL AND deleted_at IS NULL
+             ORDER BY created_at ASC,id ASC
+             LIMIT $2",
+        )
+        .bind(&user.id)
+        .bind(FREE_MAX_OWNED_BOARDS)
+        .fetch_all(&state.db)
+        .await?
+    } else {
+        Vec::new()
+    };
     let condition = if workspace.is_some() {
         "b.deleted_at IS NULL AND b.workspace_id=$2"
     } else if scope == "shared" {
@@ -771,6 +789,13 @@ async fn list_boards(
     .bind(user_is_pro)
     .fetch_all(&state.db)
     .await?;
+    for board in &mut items {
+        board.locked = !user_is_pro
+            && (scope == "owned" || scope == "favorites")
+            && board.owner_id == user.id
+            && board.workspace_id.is_none()
+            && !retained_board_ids.contains(&board.id);
+    }
     let next_cursor = if items.len() > limit as usize {
         items.truncate(limit as usize);
         items.last().map(BoardCursor::encode)
