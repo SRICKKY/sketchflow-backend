@@ -26,6 +26,7 @@ use crate::{
 };
 
 const DASHBOARD_COUNTS_CACHE_TTL_SECONDS: u64 = 60 * 60;
+const TEMPLATES_CACHE_TTL_SECONDS: u64 = 24 * 60 * 60;
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -203,10 +204,7 @@ struct Items<T> {
 }
 
 async fn invalidate_template_cache(cache: &crate::cache::RedisCache, user_id: &str) {
-    let cache_key = format!(
-        "sketchflow:api-cache:v1:{}:templates:{user_id}",
-        crate::request_logging::app_environment()
-    );
+    let cache_key = template_cache_key(user_id, "");
     if let Err(error) = cache.delete(&cache_key).await {
         tracing::warn!(
             subsystem = "cache",
@@ -216,6 +214,13 @@ async fn invalidate_template_cache(cache: &crate::cache::RedisCache, user_id: &s
             "Saved-template cache will expire by TTL"
         );
     }
+}
+
+fn template_cache_key(user_id: &str, workspace_context: &str) -> String {
+    format!(
+        "sketchflow:api-cache:v1:{}:templates:{user_id}:{workspace_context}",
+        crate::request_logging::app_environment()
+    )
 }
 
 fn owned_boards_first_page_cache_key(user_id: &str) -> String {
@@ -1332,12 +1337,7 @@ async fn list_templates(
         .collect::<Vec<_>>()
         .join("|");
     let cacheable = memberships.is_empty();
-    let cache_key = format!(
-        "sketchflow:api-cache:v1:{}:templates:{}:{}",
-        crate::request_logging::app_environment(),
-        user.id,
-        workspace_context
-    );
+    let cache_key = template_cache_key(&user.id, &workspace_context);
     if cacheable {
         match state.cache.get_json::<Items<Template>>(&cache_key).await {
             Ok(Some(items)) => return Ok(Json(items)),
@@ -1412,7 +1412,11 @@ async fn list_templates(
     if cacheable {
         if let Err(error) = state
             .cache
-            .set_json(&cache_key, &items, std::time::Duration::from_secs(60))
+            .set_json(
+                &cache_key,
+                &items,
+                std::time::Duration::from_secs(TEMPLATES_CACHE_TTL_SECONDS),
+            )
             .await
         {
             tracing::warn!(
