@@ -149,7 +149,7 @@ async fn mcp_endpoint(
 fn unauthorized(resource_metadata_url: &str) -> Response {
     let mut response = StatusCode::UNAUTHORIZED.into_response();
     let challenge =
-        format!("Bearer resource_metadata=\"{resource_metadata_url}\", scope=\"{MCP_READ_SCOPE}\"");
+        format!("Bearer resource_metadata=\"{resource_metadata_url}\", scope=\"{MCP_READ_SCOPE} {MCP_WRITE_SCOPE}\"");
     if let Ok(value) = challenge.parse() {
         response
             .headers_mut()
@@ -311,9 +311,141 @@ struct AddTextInput {
     client_operation_id: String,
     x: f64,
     y: f64,
+    #[schemars(description = "Text to show. Use \\n for line breaks; long lines wrap to `width`.")]
     text: String,
+    #[schemars(
+        description = "Wrap width in world units. Omit to size the box to the text without wrapping."
+    )]
     width: Option<f64>,
+    #[schemars(description = "Font size in world units (8-200). Default 20.")]
+    #[serde(default, deserialize_with = "lenient_f64")]
+    font_size: Option<f64>,
+    #[schemars(description = "sans (default), serif, mono or sketch.")]
+    font_family: Option<FontFamily>,
+    #[schemars(description = "normal (default) or bold.")]
+    font_weight: Option<FontWeight>,
+    #[schemars(description = "normal (default) or italic.")]
+    font_style: Option<FontStyle>,
+    #[schemars(description = "left (default), center or right.")]
+    text_align: Option<TextAlign>,
+    #[schemars(description = "Stroke color is the text color.")]
     style: Option<ElementStyle>,
+}
+
+/// Font fields shared by `add_text` and `update_elements`. (Inlined in the
+/// inputs: serde's `flatten` cannot be combined with `deny_unknown_fields`.)
+#[derive(Debug, Default)]
+struct TextFont {
+    font_size: Option<f64>,
+    font_family: Option<FontFamily>,
+    font_weight: Option<FontWeight>,
+    font_style: Option<FontStyle>,
+    text_align: Option<TextAlign>,
+}
+
+impl TextFont {
+    fn is_empty(&self) -> bool {
+        self.font_size.is_none()
+            && self.font_family.is_none()
+            && self.font_weight.is_none()
+            && self.font_style.is_none()
+            && self.text_align.is_none()
+    }
+
+    /// Write the requested font fields onto a text or note element.
+    fn apply(&self, element: &mut Map<String, Value>) -> AppResult<()> {
+        if let Some(size) = self.font_size {
+            if !size.is_finite() || !(MIN_FONT_SIZE..=MAX_FONT_SIZE).contains(&size) {
+                return Err(AppError::BadRequest(format!(
+                    "Font size must be between {MIN_FONT_SIZE} and {MAX_FONT_SIZE}."
+                )));
+            }
+            element.insert("fontSize".into(), json!(size));
+        }
+        if let Some(family) = self.font_family {
+            element.insert("fontFamily".into(), json!(family.as_str()));
+        }
+        if let Some(weight) = self.font_weight {
+            element.insert("fontWeight".into(), json!(weight.as_str()));
+        }
+        if let Some(style) = self.font_style {
+            element.insert("fontStyle".into(), json!(style.as_str()));
+        }
+        if let Some(align) = self.text_align {
+            element.insert("textAlign".into(), json!(align.as_str()));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum FontFamily {
+    Sans,
+    Serif,
+    Mono,
+    Sketch,
+}
+
+impl FontFamily {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Sans => "sans",
+            Self::Serif => "serif",
+            Self::Mono => "mono",
+            Self::Sketch => "sketch",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum FontWeight {
+    Normal,
+    Bold,
+}
+
+impl FontWeight {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Bold => "bold",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum FontStyle {
+    Normal,
+    Italic,
+}
+
+impl FontStyle {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Italic => "italic",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum TextAlign {
+    Left,
+    Center,
+    Right,
+}
+
+impl TextAlign {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Center => "center",
+            Self::Right => "right",
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -329,6 +461,18 @@ struct UpdateElementInput {
     background_color: Option<String>,
     opacity: Option<f64>,
     text: Option<String>,
+    // Font fields apply to text and note elements only.
+    #[schemars(description = "Font size in world units (8-200). Default 20.")]
+    #[serde(default, deserialize_with = "lenient_f64")]
+    font_size: Option<f64>,
+    #[schemars(description = "sans (default), serif, mono or sketch.")]
+    font_family: Option<FontFamily>,
+    #[schemars(description = "normal (default) or bold.")]
+    font_weight: Option<FontWeight>,
+    #[schemars(description = "normal (default) or italic.")]
+    font_style: Option<FontStyle>,
+    #[schemars(description = "left (default), center or right.")]
+    text_align: Option<TextAlign>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -466,7 +610,7 @@ impl McpServer {
 
     #[tool(
         name = "add_text",
-        description = "Add a text element at a canvas world-coordinate position."
+        description = "Add a text element at a canvas world-coordinate position. Set fontSize, fontFamily (sans, serif, mono, sketch), fontWeight, fontStyle and textAlign for headings and styled notes. The box height is computed from the lines; pass width to wrap long text."
     )]
     async fn add_text(
         &self,
@@ -487,7 +631,7 @@ impl McpServer {
 
     #[tool(
         name = "update_elements",
-        description = "Move, resize, rotate, recolor, or edit text on existing elements. Only allowlisted fields can be changed."
+        description = "Move, resize, rotate, recolor, or edit text on existing elements, including font size, family, weight, style and alignment of text and notes. Text boxes are re-fitted to their lines unless height is given. Only allowlisted fields can be changed."
     )]
     async fn update_elements(
         &self,
@@ -806,18 +950,19 @@ async fn add_text(
             "Text must contain 1 to 20000 characters.".into(),
         ));
     }
-    let width = input.width.unwrap_or(160.0);
-    if !width.is_finite() || !(24.0..=100_000.0).contains(&width) {
-        return Err(AppError::BadRequest(
-            "Text width must be between 24 and 100000.".into(),
-        ));
+    if let Some(width) = input.width {
+        if !width.is_finite() || !(24.0..=100_000.0).contains(&width) {
+            return Err(AppError::BadRequest(
+                "Text width must be between 24 and 100000.".into(),
+            ));
+        }
     }
     let snapshot = collaboration::load_snapshot(app, &input.board_id).await?;
     let mut element = base_element(
         "text",
         input.x,
         input.y,
-        width,
+        input.width.unwrap_or(160.0),
         26.0,
         next_z_index(&snapshot.elements),
     );
@@ -832,8 +977,18 @@ async fn add_text(
     element.insert("fontStyle".into(), json!("normal"));
     element.insert("textAlign".into(), json!("left"));
     element.insert("verticalAlign".into(), json!("top"));
-    element.insert("autoResize".into(), json!(false));
+    // A given width wraps the text (fixed box); otherwise the box hugs it.
+    element.insert("autoResize".into(), json!(input.width.is_none()));
+    TextFont {
+        font_size: input.font_size,
+        font_family: input.font_family,
+        font_weight: input.font_weight,
+        font_style: input.font_style,
+        text_align: input.text_align,
+    }
+    .apply(&mut element)?;
     apply_style(&mut element, input.style);
+    fit_text_box(&mut element);
     apply_mcp_batch(
         app,
         principal,
@@ -894,6 +1049,13 @@ async fn update_elements(
         if let Some(rotation) = update.rotation {
             validate_coordinate(rotation)?;
         }
+        let font = TextFont {
+            font_size: update.font_size,
+            font_family: update.font_family,
+            font_weight: update.font_weight,
+            font_style: update.font_style,
+            text_align: update.text_align,
+        };
         let mut element = original
             .as_object()
             .cloned()
@@ -907,6 +1069,7 @@ async fn update_elements(
             && update.background_color.is_none()
             && update.opacity.is_none()
             && update.text.is_none()
+            && font.is_empty()
         {
             return Err(AppError::BadRequest(
                 "Each update must change at least one supported field.".into(),
@@ -920,6 +1083,7 @@ async fn update_elements(
         set_optional_string(&mut element, "strokeColor", update.stroke_color);
         set_optional_string(&mut element, "backgroundColor", update.background_color);
         set_optional(&mut element, "opacity", update.opacity);
+        let text_changed = update.text.is_some();
         if let Some(text) = update.text {
             if !matches!(
                 element.get("type").and_then(Value::as_str),
@@ -935,6 +1099,34 @@ async fn update_elements(
                 ));
             }
             element.insert("text".into(), json!(text));
+        }
+        let is_text = matches!(
+            element.get("type").and_then(Value::as_str),
+            Some("text" | "note")
+        );
+        if !font.is_empty() {
+            if !is_text {
+                return Err(AppError::BadRequest(
+                    "Font fields apply only to text and note elements.".into(),
+                ));
+            }
+            font.apply(&mut element)?;
+        }
+        // Keep free text boxes tall enough for their lines unless the caller
+        // set the height explicitly.
+        let text_layout_changed = text_changed
+            || update.width.is_some()
+            || font.font_size.is_some()
+            || font.font_family.is_some()
+            || font.font_weight.is_some();
+        if element.get("type").and_then(Value::as_str) == Some("text")
+            && update.height.is_none()
+            && text_layout_changed
+        {
+            if update.width.is_some() {
+                element.insert("autoResize".into(), json!(false));
+            }
+            fit_text_box(&mut element);
         }
         updates.push(Value::Object(element));
     }
@@ -1143,6 +1335,108 @@ fn apply_style(element: &mut Map<String, Value>, style: Option<ElementStyle>) {
     set_optional(element, "roughness", style.roughness);
 }
 
+/// Accept a number or a numeric string: some MCP clients stringify
+/// arguments whose schema they have not refreshed.
+fn lenient_f64<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Option::<Value>::deserialize(deserializer)? {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => Ok(number.as_f64()),
+        Some(Value::String(text)) => text
+            .trim()
+            .parse::<f64>()
+            .map(Some)
+            .map_err(|_| serde::de::Error::custom("fontSize must be a number")),
+        Some(_) => Err(serde::de::Error::custom("fontSize must be a number")),
+    }
+}
+
+const MIN_FONT_SIZE: f64 = 8.0;
+const MAX_FONT_SIZE: f64 = 200.0;
+/// Matches the canvas text renderer (`fontSize * 1.3` per line).
+const TEXT_LINE_HEIGHT: f64 = 1.3;
+
+/// Average glyph advance as a fraction of the font size. Deliberately a
+/// little wide, so a server-side estimate errs toward an extra line rather
+/// than text spilling out of its box.
+fn average_char_width(family: &str, weight: &str) -> f64 {
+    let base = match family {
+        "mono" => 0.62,
+        "serif" => 0.54,
+        "sketch" => 0.58,
+        _ => 0.56,
+    };
+    if weight == "bold" {
+        base * 1.07
+    } else {
+        base
+    }
+}
+
+/// Lines the canvas will draw: explicit `\n` breaks, then greedy word wrap
+/// to `wrap_width` (the same algorithm as the UI's `wrapText`).
+fn layout_text_lines(text: &str, char_width: f64, wrap_width: Option<f64>) -> Vec<f64> {
+    let measure = |line: &str| line.chars().count() as f64 * char_width;
+    let mut widths = Vec::new();
+    for paragraph in text.split('\n') {
+        let Some(max) = wrap_width.filter(|w| *w > 0.0) else {
+            widths.push(measure(paragraph));
+            continue;
+        };
+        let mut line = String::new();
+        let mut rest = paragraph;
+        while !rest.is_empty() {
+            let token_len = rest
+                .char_indices()
+                .skip(1)
+                .find(|(_, c)| c.is_whitespace() != rest.starts_with(char::is_whitespace))
+                .map_or(rest.len(), |(i, _)| i);
+            let (token, tail) = rest.split_at(token_len);
+            rest = tail;
+            let next = format!("{line}{token}");
+            if !line.is_empty() && measure(&next) > max {
+                widths.push(measure(line.trim_end()));
+                line = token.trim_start().to_owned();
+            } else {
+                line = next;
+            }
+        }
+        widths.push(measure(line.trim_end()));
+    }
+    widths
+}
+
+/// Size a text element's box to its content, mirroring the canvas layout:
+/// wrapped (`autoResize: false`) boxes keep their width and grow in height;
+/// auto-sized boxes take the width of their longest line.
+fn fit_text_box(element: &mut Map<String, Value>) {
+    let text = element.get("text").and_then(Value::as_str).unwrap_or("");
+    let font_size = element
+        .get("fontSize")
+        .and_then(Value::as_f64)
+        .unwrap_or(20.0);
+    let family = element
+        .get("fontFamily")
+        .and_then(Value::as_str)
+        .unwrap_or("sans");
+    let weight = element
+        .get("fontWeight")
+        .and_then(Value::as_str)
+        .unwrap_or("normal");
+    let wraps = element.get("autoResize").and_then(Value::as_bool) == Some(false);
+    let width = element.get("width").and_then(Value::as_f64).unwrap_or(0.0);
+    let char_width = average_char_width(family, weight) * font_size;
+    let lines = layout_text_lines(text, char_width, wraps.then_some(width));
+    let height = (lines.len() as f64 * font_size * TEXT_LINE_HEIGHT).max(font_size);
+    element.insert("height".into(), json!(height.ceil()));
+    if !wraps {
+        let widest = lines.iter().copied().fold(0.0_f64, f64::max);
+        element.insert("width".into(), json!(widest.max(12.0).ceil()));
+    }
+}
+
 fn set_optional(element: &mut Map<String, Value>, key: &str, value: Option<f64>) {
     if let Some(value) = value {
         element.insert(key.into(), json!(value));
@@ -1226,6 +1520,89 @@ fn role_name(role: BoardRole) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn text_element(text: &str, font_size: f64, wrap_width: Option<f64>) -> Map<String, Value> {
+        let mut element = base_element("text", 0.0, 0.0, wrap_width.unwrap_or(160.0), 26.0, 1);
+        element.insert("text".into(), json!(text));
+        element.insert("fontSize".into(), json!(font_size));
+        element.insert("fontFamily".into(), json!("sans"));
+        element.insert("fontWeight".into(), json!("normal"));
+        element.insert("autoResize".into(), json!(wrap_width.is_none()));
+        element
+    }
+
+    fn height(element: &Map<String, Value>) -> f64 {
+        element.get("height").and_then(Value::as_f64).unwrap()
+    }
+
+    #[test]
+    fn text_box_height_counts_explicit_lines() {
+        let mut one = text_element("Title", 20.0, None);
+        fit_text_box(&mut one);
+        assert_eq!(height(&one), 26.0);
+
+        let mut six = text_element("a\nb\nc\nd\ne\nf", 20.0, None);
+        fit_text_box(&mut six);
+        assert_eq!(height(&six), 156.0);
+
+        let mut big = text_element("Heading", 40.0, None);
+        fit_text_box(&mut big);
+        assert_eq!(height(&big), 52.0);
+    }
+
+    #[test]
+    fn text_box_wraps_long_lines_to_the_given_width() {
+        // ~11.2 units per char at 20px sans: 30 chars fit in 340, 60 do not.
+        let words = "alpha beta gamma delta epsilon zeta eta theta iota kappa";
+        let mut wrapped = text_element(words, 20.0, Some(340.0));
+        fit_text_box(&mut wrapped);
+        assert!(height(&wrapped) >= 52.0, "long line should wrap");
+        assert_eq!(wrapped.get("width").and_then(Value::as_f64), Some(340.0));
+
+        let mut unwrapped = text_element(words, 20.0, None);
+        fit_text_box(&mut unwrapped);
+        assert_eq!(height(&unwrapped), 26.0);
+        assert!(unwrapped.get("width").and_then(Value::as_f64).unwrap() > 340.0);
+    }
+
+    #[test]
+    fn add_text_accepts_font_fields_and_rejects_unknown_ones() {
+        let input: AddTextInput = serde_json::from_value(json!({
+            "boardId": "b", "baseRevision": 1, "clientOperationId": "op",
+            "x": 0, "y": 0, "text": "Hi",
+            "fontSize": 48, "fontFamily": "serif", "fontWeight": "bold",
+            "fontStyle": "italic", "textAlign": "center"
+        }))
+        .unwrap();
+        assert_eq!(input.font_size, Some(48.0));
+        let stringified: AddTextInput = serde_json::from_value(json!({
+            "boardId": "b", "baseRevision": 1, "clientOperationId": "op",
+            "x": 0, "y": 0, "text": "Hi", "fontSize": "32"
+        }))
+        .unwrap();
+        assert_eq!(stringified.font_size, Some(32.0));
+        assert!(matches!(input.font_family, Some(FontFamily::Serif)));
+        assert!(serde_json::from_value::<AddTextInput>(json!({
+            "boardId": "b", "baseRevision": 1, "clientOperationId": "op",
+            "x": 0, "y": 0, "text": "Hi", "fontColor": "red"
+        }))
+        .is_err());
+        assert!(serde_json::from_value::<AddTextInput>(json!({
+            "boardId": "b", "baseRevision": 1, "clientOperationId": "op",
+            "x": 0, "y": 0, "text": "Hi", "fontFamily": "comic"
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn font_size_is_bounded() {
+        let mut element = text_element("x", 20.0, None);
+        let font = TextFont {
+            font_size: Some(500.0),
+            ..TextFont::default()
+        };
+        assert!(font.apply(&mut element).is_err());
+    }
 
     #[test]
     fn generated_shape_has_default_style_and_identity_fields() {

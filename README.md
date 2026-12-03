@@ -221,7 +221,12 @@ the client to reread the board before retrying.
 
 Users can revoke active agent grants through the authenticated
 `GET /api/mcp/oauth/grants` and `DELETE /api/mcp/oauth/grants/{grantId}`
-routes. Access tokens are short-lived and are not browser session cookies.
+routes. Access tokens last one hour and are not browser session cookies; the
+token endpoint also issues 30-day refresh tokens, rotated on every use.
+Presenting an already-used refresh token revokes the whole grant. Clients may
+register `authorization_code` with or without `refresh_token`, and may omit
+`scope` (defaults to both scopes; write still needs explicit consent) and
+`resource` (must name this server when sent).
 
 Notification routes require the signed-in `sketchflow_session` cookie and
 return private, non-cacheable responses. The list endpoint accepts

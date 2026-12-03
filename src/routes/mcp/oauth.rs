@@ -24,6 +24,8 @@ use super::{MCP_READ_SCOPE, MCP_WRITE_SCOPE};
 const AUTHORIZATION_REQUEST_LIFETIME_MINUTES: i64 = 10;
 const AUTHORIZATION_CODE_LIFETIME_SECONDS: i64 = 60;
 const ACCESS_TOKEN_LIFETIME_SECONDS: i64 = 3600;
+const REFRESH_TOKEN_LIFETIME_DAYS: i64 = 30;
+const DEFAULT_CLIENT_NAME: &str = "MCP client";
 
 pub fn router(state: AppState) -> Router {
     Router::new()
@@ -90,7 +92,7 @@ async fn authorization_server_metadata(State(state): State<AppState>) -> Json<Va
         "registration_endpoint": format!("{base}/api/mcp/oauth/register"),
         "revocation_endpoint": format!("{base}/api/mcp/oauth/revoke"),
         "response_types_supported": ["code"],
-        "grant_types_supported": ["authorization_code"],
+        "grant_types_supported": ["authorization_code", "refresh_token"],
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": ["none"],
         "scopes_supported": [MCP_READ_SCOPE, MCP_WRITE_SCOPE],
@@ -99,7 +101,7 @@ async fn authorization_server_metadata(State(state): State<AppState>) -> Json<Va
 
 #[derive(Debug, Deserialize)]
 struct ClientRegistration {
-    client_name: String,
+    client_name: Option<String>,
     redirect_uris: Vec<String>,
     grant_types: Option<Vec<String>>,
     response_types: Option<Vec<String>>,
@@ -121,8 +123,13 @@ async fn register_client(
     State(state): State<AppState>,
     Json(input): Json<ClientRegistration>,
 ) -> AppResult<impl IntoResponse> {
-    let client_name = input.client_name.trim();
-    if client_name.is_empty() || client_name.chars().count() > 120 {
+    let client_name = input
+        .client_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(DEFAULT_CLIENT_NAME);
+    if client_name.chars().count() > 120 {
         return Err(AppError::BadRequest(
             "Client name must contain 1 to 120 characters.".into(),
         ));
@@ -138,23 +145,18 @@ async fn register_client(
             "The client must register 1 to 20 valid redirect URIs.".into(),
         ));
     }
-    if input
-        .grant_types
-        .as_ref()
-        .is_some_and(|values| values != &["authorization_code"])
-        || input
-            .response_types
-            .as_ref()
-            .is_some_and(|values| values != &["code"])
-        || input
-            .token_endpoint_auth_method
-            .as_deref()
-            .is_some_and(|value| value != "none")
-    {
+    if !supported_registration(
+        input.grant_types.as_deref(),
+        input.response_types.as_deref(),
+    ) {
         return Err(AppError::BadRequest(
             "Only public authorization-code clients using PKCE are supported.".into(),
         ));
     }
+    // Every client is registered as public (PKCE, no secret). Per RFC 7591 the
+    // response states the method actually assigned, so a requested
+    // `client_secret_*` method is downgraded rather than rejected.
+    let _ = input.token_endpoint_auth_method;
 
     let client_id = Uuid::new_v4().simple().to_string();
     sqlx::query(
@@ -174,11 +176,29 @@ async fn register_client(
             client_id_issued_at: Utc::now().timestamp(),
             client_name: client_name.to_owned(),
             redirect_uris: input.redirect_uris,
-            grant_types: vec!["authorization_code".into()],
+            grant_types: vec!["authorization_code".into(), "refresh_token".into()],
             response_types: vec!["code".into()],
             token_endpoint_auth_method: "none",
         }),
     ))
+}
+
+/// MCP clients commonly register both `authorization_code` and
+/// `refresh_token`; anything beyond those (or a non-`code` response type) is
+/// unsupported. Omitted values default to the authorization-code flow.
+fn supported_registration(
+    grant_types: Option<&[String]>,
+    response_types: Option<&[String]>,
+) -> bool {
+    let grants_ok = grant_types.is_none_or(|values| {
+        values.iter().any(|value| value == "authorization_code")
+            && values
+                .iter()
+                .all(|value| value == "authorization_code" || value == "refresh_token")
+    });
+    let responses_ok = response_types
+        .is_none_or(|values| !values.is_empty() && values.iter().all(|value| value == "code"));
+    grants_ok && responses_ok
 }
 
 fn valid_redirect_uri(value: &str) -> bool {
@@ -206,8 +226,27 @@ struct AuthorizationQuery {
     state: String,
     code_challenge: String,
     code_challenge_method: String,
-    scope: String,
-    resource: String,
+    /// Optional per OAuth 2.1; defaults to every supported scope, and the
+    /// consent screen still gates write access.
+    scope: Option<String>,
+    /// RFC 8707 resource indicator; optional, but must name this server.
+    resource: Option<String>,
+}
+
+impl AuthorizationQuery {
+    fn scope(&self) -> String {
+        self.scope
+            .as_deref()
+            .map(str::trim)
+            .filter(|scope| !scope.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{MCP_READ_SCOPE} {MCP_WRITE_SCOPE}"))
+    }
+}
+
+/// Accept the resource with or without a trailing slash; reject any other.
+fn resource_matches(state: &AppState, resource: Option<&str>) -> bool {
+    resource.is_none_or(|value| value.trim_end_matches('/') == mcp_resource(state))
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -268,8 +307,10 @@ fn authorize_url(state: &AppState, query: &AuthorizationQuery) -> AppResult<Stri
             .append_pair("state", &query.state)
             .append_pair("code_challenge", &query.code_challenge)
             .append_pair("code_challenge_method", &query.code_challenge_method)
-            .append_pair("scope", &query.scope)
-            .append_pair("resource", &query.resource);
+            .append_pair("scope", &query.scope());
+        if let Some(resource) = &query.resource {
+            pairs.append_pair("resource", resource);
+        }
     }
     Ok(url.into())
 }
@@ -296,16 +337,16 @@ async fn authorize(
         || query.code_challenge_method != "S256"
         || query.state.is_empty()
         || query.state.len() > 256
-        || query.scope.len() > 128
+        || query.scope().len() > 128
         || query.redirect_uri.len() > 256
         || !valid_pkce_challenge(&query.code_challenge)
-        || query.resource != mcp_resource(&state)
+        || !resource_matches(&state, query.resource.as_deref())
     {
         return Err(AppError::BadRequest(
             "Invalid OAuth authorization request.".into(),
         ));
     }
-    let scopes = requested_scopes(&query.scope)?;
+    let scopes = requested_scopes(&query.scope())?;
     let Some(user) = session::optional_current_user(&cookies, &state).await? else {
         return Ok(redirect_to_login(&state, &authorize_url(&state, &query)?)?.into_response());
     };
@@ -359,13 +400,26 @@ async fn authorize(
         header::CACHE_CONTROL,
         "no-store".parse().expect("static header is valid"),
     );
+    let csp = consent_page_csp(&query.redirect_uri)?;
     response.headers_mut().insert(
         header::CONTENT_SECURITY_POLICY,
-        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
-            .parse()
-            .expect("static header is valid"),
+        csp.parse()
+            .map_err(|error| AppError::Internal(anyhow::anyhow!("invalid CSP header: {error}")))?,
     );
     Ok(response)
+}
+
+/// Browsers apply `form-action` to the redirect that follows a form submit,
+/// so the consent form must also allow the client's (already validated)
+/// callback origin, or the code never reaches the client.
+fn consent_page_csp(redirect_uri: &str) -> AppResult<String> {
+    let callback_origin = reqwest::Url::parse(redirect_uri)
+        .map_err(|error| AppError::BadRequest(format!("Invalid redirect URI: {error}")))?
+        .origin()
+        .ascii_serialization();
+    Ok(format!(
+        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' {callback_origin}; base-uri 'none'; frame-ancestors 'none'"
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -512,11 +566,12 @@ async fn consent(
 #[derive(Debug, Deserialize)]
 struct TokenForm {
     grant_type: String,
-    code: String,
-    redirect_uri: String,
     client_id: String,
-    code_verifier: String,
-    resource: String,
+    code: Option<String>,
+    redirect_uri: Option<String>,
+    code_verifier: Option<String>,
+    refresh_token: Option<String>,
+    resource: Option<String>,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -526,12 +581,41 @@ struct AuthorizationCode {
     scopes: Vec<String>,
 }
 
+#[derive(Debug, sqlx::FromRow)]
+struct RefreshGrant {
+    grant_id: String,
+    scopes: Vec<String>,
+}
+
 #[derive(Debug, Serialize)]
 struct TokenResponse {
     access_token: String,
     token_type: &'static str,
     expires_in: i64,
+    refresh_token: String,
     scope: String,
+}
+
+type TokenError = (StatusCode, &'static str, &'static str);
+
+fn invalid_request(description: &'static str) -> TokenError {
+    (StatusCode::BAD_REQUEST, "invalid_request", description)
+}
+
+fn invalid_grant(description: &'static str) -> TokenError {
+    (StatusCode::BAD_REQUEST, "invalid_grant", description)
+}
+
+/// Log a database failure and hide its details from the client.
+fn unavailable(event: &'static str) -> impl FnOnce(sqlx::Error) -> TokenError {
+    move |error| {
+        tracing::error!(subsystem = "mcp_oauth", event, %error);
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "Token service unavailable.",
+        )
+    }
 }
 
 async fn token(State(state): State<AppState>, Form(form): Form<TokenForm>) -> Response {
@@ -548,30 +632,41 @@ async fn token(State(state): State<AppState>, Form(form): Form<TokenForm>) -> Re
     }
 }
 
-async fn issue_token(
-    state: &AppState,
-    form: TokenForm,
-) -> Result<TokenResponse, (StatusCode, &'static str, &'static str)> {
-    if form.grant_type != "authorization_code"
-        || form.resource != mcp_resource(state)
-        || !valid_pkce_verifier(&form.code_verifier)
-    {
+async fn issue_token(state: &AppState, form: TokenForm) -> Result<TokenResponse, TokenError> {
+    if !resource_matches(state, form.resource.as_deref()) {
         return Err((
             StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "Invalid authorization-code token request.",
+            "invalid_target",
+            "The requested resource is not this MCP server.",
         ));
     }
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(form.code_verifier.as_bytes()));
-    let code_hash = hash_secret(&form.code);
-    let mut tx = state.db.begin().await.map_err(|error| {
-        tracing::error!(subsystem = "mcp_oauth", event = "token_transaction_failed", %error);
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "server_error",
-            "Token service unavailable.",
-        )
-    })?;
+    match form.grant_type.as_str() {
+        "authorization_code" => exchange_code(state, form).await,
+        "refresh_token" => exchange_refresh_token(state, form).await,
+        _ => Err((
+            StatusCode::BAD_REQUEST,
+            "unsupported_grant_type",
+            "Supported grant types are authorization_code and refresh_token.",
+        )),
+    }
+}
+
+async fn exchange_code(state: &AppState, form: TokenForm) -> Result<TokenResponse, TokenError> {
+    let (Some(code), Some(redirect_uri), Some(verifier)) =
+        (&form.code, &form.redirect_uri, &form.code_verifier)
+    else {
+        return Err(invalid_request("Invalid authorization-code token request."));
+    };
+    if !valid_pkce_verifier(verifier) {
+        return Err(invalid_request("Invalid authorization-code token request."));
+    }
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    let code_hash = hash_secret(code);
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(unavailable("token_transaction_failed"))?;
     let code = sqlx::query_as::<_, AuthorizationCode>(
         "SELECT c.grant_id, c.code_challenge, g.scopes
          FROM mcp_oauth_codes c
@@ -582,73 +677,144 @@ async fn issue_token(
     )
     .bind(&code_hash)
     .bind(&form.client_id)
-    .bind(&form.redirect_uri)
+    .bind(redirect_uri)
     .fetch_optional(&mut *tx)
     .await
-    .map_err(|error| {
-        tracing::error!(subsystem = "mcp_oauth", event = "code_lookup_failed", %error);
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "server_error",
-            "Token service unavailable.",
-        )
-    })?
-    .ok_or((
-        StatusCode::BAD_REQUEST,
-        "invalid_grant",
-        "Authorization code is invalid or expired.",
-    ))?;
+    .map_err(unavailable("code_lookup_failed"))?
+    .ok_or(invalid_grant("Authorization code is invalid or expired."))?;
     if code.code_challenge != challenge {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "invalid_grant",
-            "PKCE verification failed.",
-        ));
+        return Err(invalid_grant("PKCE verification failed."));
     }
     sqlx::query("UPDATE mcp_oauth_codes SET consumed_at = now() WHERE code_hash = $1")
         .bind(&code_hash)
         .execute(&mut *tx)
         .await
-        .map_err(|error| {
-            tracing::error!(subsystem = "mcp_oauth", event = "code_consume_failed", %error);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "server_error",
-                "Token service unavailable.",
-            )
-        })?;
+        .map_err(unavailable("code_consume_failed"))?;
 
+    let response = mint_tokens(&mut tx, &code.grant_id, &form.client_id, &code.scopes).await?;
+    tx.commit()
+        .await
+        .map_err(unavailable("token_commit_failed"))?;
+    Ok(response)
+}
+
+/// Rotate a refresh token: the presented token is consumed and a new pair is
+/// issued. Presenting an already-used token revokes the whole grant, since it
+/// means the token was copied (OAuth 2.1 refresh-token reuse detection).
+async fn exchange_refresh_token(
+    state: &AppState,
+    form: TokenForm,
+) -> Result<TokenResponse, TokenError> {
+    let Some(refresh_token) = form.refresh_token.as_deref().filter(|t| !t.is_empty()) else {
+        return Err(invalid_request("refresh_token is required."));
+    };
+    let token_hash = hash_secret(refresh_token);
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(unavailable("token_transaction_failed"))?;
+    let current = sqlx::query_as::<_, RefreshGrant>(
+        "SELECT r.grant_id, g.scopes
+         FROM mcp_oauth_refresh_tokens r
+         JOIN mcp_oauth_grants g ON g.id = r.grant_id
+         WHERE r.token_hash = $1 AND r.client_id = $2
+           AND r.expires_at > now() AND r.consumed_at IS NULL
+           AND r.revoked_at IS NULL AND g.revoked_at IS NULL
+         FOR UPDATE OF r",
+    )
+    .bind(&token_hash)
+    .bind(&form.client_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(unavailable("refresh_lookup_failed"))?;
+
+    let Some(current) = current else {
+        let reused = sqlx::query_scalar::<_, String>(
+            "SELECT grant_id FROM mcp_oauth_refresh_tokens
+             WHERE token_hash = $1 AND client_id = $2 AND consumed_at IS NOT NULL",
+        )
+        .bind(&token_hash)
+        .bind(&form.client_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(unavailable("refresh_lookup_failed"))?;
+        if let Some(grant_id) = reused {
+            sqlx::query(
+                "UPDATE mcp_oauth_grants SET revoked_at = COALESCE(revoked_at, now())
+                 WHERE id = $1",
+            )
+            .bind(&grant_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(unavailable("refresh_reuse_revoke_failed"))?;
+            tx.commit()
+                .await
+                .map_err(unavailable("token_commit_failed"))?;
+            tracing::warn!(
+                subsystem = "mcp_oauth",
+                event = "refresh_token_reused",
+                client_id = %form.client_id,
+                "Refresh token reuse detected; grant revoked"
+            );
+        }
+        return Err(invalid_grant("Refresh token is invalid or expired."));
+    };
+
+    sqlx::query("UPDATE mcp_oauth_refresh_tokens SET consumed_at = now() WHERE token_hash = $1")
+        .bind(&token_hash)
+        .execute(&mut *tx)
+        .await
+        .map_err(unavailable("refresh_consume_failed"))?;
+    let response =
+        mint_tokens(&mut tx, &current.grant_id, &form.client_id, &current.scopes).await?;
+    tx.commit()
+        .await
+        .map_err(unavailable("token_commit_failed"))?;
+    Ok(response)
+}
+
+async fn mint_tokens(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    grant_id: &str,
+    client_id: &str,
+    scopes: &[String],
+) -> Result<TokenResponse, TokenError> {
     let access_token = format!("skf_mcp_{}", Uuid::new_v4().simple());
     sqlx::query(
         "INSERT INTO mcp_oauth_access_tokens (token_hash, grant_id, expires_at)
          VALUES ($1, $2, now() + ($3 * interval '1 second'))",
     )
     .bind(hash_secret(&access_token))
-    .bind(&code.grant_id)
+    .bind(grant_id)
     .bind(ACCESS_TOKEN_LIFETIME_SECONDS)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await
-    .map_err(|error| {
-        tracing::error!(subsystem = "mcp_oauth", event = "token_store_failed", %error);
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "server_error",
-            "Token service unavailable.",
-        )
-    })?;
-    tx.commit().await.map_err(|error| {
-        tracing::error!(subsystem = "mcp_oauth", event = "token_commit_failed", %error);
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "server_error",
-            "Token service unavailable.",
-        )
-    })?;
+    .map_err(unavailable("token_store_failed"))?;
+
+    let refresh_token = format!(
+        "skf_mcpr_{}{}",
+        Uuid::new_v4().simple(),
+        Uuid::new_v4().simple()
+    );
+    sqlx::query(
+        "INSERT INTO mcp_oauth_refresh_tokens (token_hash, grant_id, client_id, expires_at)
+         VALUES ($1, $2, $3, now() + ($4 * interval '1 day'))",
+    )
+    .bind(hash_secret(&refresh_token))
+    .bind(grant_id)
+    .bind(client_id)
+    .bind(REFRESH_TOKEN_LIFETIME_DAYS)
+    .execute(&mut **tx)
+    .await
+    .map_err(unavailable("refresh_store_failed"))?;
+
     Ok(TokenResponse {
         access_token,
         token_type: "Bearer",
         expires_in: ACCESS_TOKEN_LIFETIME_SECONDS,
-        scope: code.scopes.join(" "),
+        refresh_token,
+        scope: scopes.join(" "),
     })
 }
 
@@ -669,10 +835,20 @@ async fn revoke_token(
          WHERE t.grant_id = g.id AND t.token_hash = $1 AND g.client_id = $2",
     )
     .bind(hash_secret(&form.token))
-    .bind(form.client_id)
+    .bind(&form.client_id)
     .execute(&state.db)
     .await
-    {
+    .and(
+        sqlx::query(
+            "UPDATE mcp_oauth_refresh_tokens
+             SET revoked_at = COALESCE(revoked_at, now())
+             WHERE token_hash = $1 AND client_id = $2",
+        )
+        .bind(hash_secret(&form.token))
+        .bind(&form.client_id)
+        .execute(&state.db)
+        .await,
+    ) {
         tracing::error!(subsystem = "mcp_oauth", event = "token_revocation_failed", %error);
         return oauth_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -787,6 +963,38 @@ mod tests {
             "https://agent.example/callback#fragment"
         ));
         assert!(!valid_redirect_uri("javascript:alert(1)"));
+    }
+
+    #[test]
+    fn registration_accepts_common_mcp_client_grant_types() {
+        let strings = |values: &[&str]| values.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        assert!(supported_registration(None, None));
+        assert!(supported_registration(
+            Some(&strings(&["authorization_code", "refresh_token"])),
+            Some(&strings(&["code"])),
+        ));
+        assert!(supported_registration(
+            Some(&strings(&["authorization_code"])),
+            None
+        ));
+        assert!(!supported_registration(
+            Some(&strings(&["refresh_token"])),
+            None
+        ));
+        assert!(!supported_registration(
+            Some(&strings(&["authorization_code", "client_credentials"])),
+            None,
+        ));
+        assert!(!supported_registration(None, Some(&strings(&["token"]))));
+        assert!(!supported_registration(None, Some(&[])));
+    }
+
+    #[test]
+    fn consent_csp_allows_the_client_callback_origin() {
+        let csp = consent_page_csp("http://localhost:55425/callback").unwrap();
+        assert!(csp.contains("form-action 'self' http://localhost:55425;"));
+        let csp = consent_page_csp("https://agent.example/oauth/cb?x=1").unwrap();
+        assert!(csp.contains("form-action 'self' https://agent.example;"));
     }
 
     #[test]
