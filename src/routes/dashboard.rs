@@ -279,8 +279,17 @@ struct BoardPage {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct BoardCursor {
-    updated_at: DateTime<Utc>,
+    #[serde(default = "default_board_cursor_sort")]
+    sort_by: String,
+    #[serde(default)]
+    updated_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    name: Option<String>,
     id: String,
+}
+
+fn default_board_cursor_sort() -> String {
+    "updated".into()
 }
 
 impl BoardCursor {
@@ -291,21 +300,32 @@ impl BoardCursor {
         }
         let bytes = URL_SAFE_NO_PAD.decode(value).map_err(|_| invalid())?;
         let cursor: Self = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        let valid_sort_key = match cursor.sort_by.as_str() {
+            "updated" => cursor.updated_at.is_some_and(|updated_at| {
+                updated_at.timestamp() >= 0 && updated_at.timestamp() <= 253402300799
+            }),
+            "name" => cursor
+                .name
+                .as_deref()
+                .is_some_and(|name| !name.is_empty() && !name.chars().any(char::is_control)),
+            _ => false,
+        };
         if cursor.id.is_empty()
             || cursor.id.len() > 128
             || cursor.id.chars().any(char::is_control)
-            || cursor.updated_at.timestamp() < 0
-            || cursor.updated_at.timestamp() > 253402300799
+            || !valid_sort_key
         {
             return Err(invalid());
         }
         Ok(cursor)
     }
 
-    fn encode(board: &BoardSummary) -> String {
+    fn encode(board: &BoardSummary, sort_by: &str) -> String {
         URL_SAFE_NO_PAD.encode(
             serde_json::to_vec(&Self {
-                updated_at: board.updated_at,
+                sort_by: sort_by.into(),
+                updated_at: (sort_by == "updated").then_some(board.updated_at),
+                name: (sort_by == "name").then(|| board.name.clone()),
                 id: board.id.clone(),
             })
             .expect("board cursor serializes"),
@@ -337,6 +357,7 @@ struct PrivateCollectionInput {
 #[serde(rename_all = "camelCase")]
 struct BoardQuery {
     scope: Option<String>,
+    sort_by: Option<String>,
     workspace_id: Option<String>,
     collection_id: Option<String>,
     q: Option<String>,
@@ -689,6 +710,18 @@ async fn list_boards(
             "scope must be owned, shared, favorites, or trash.".into(),
         ));
     }
+    let sort_by = query.sort_by.as_deref().unwrap_or("updated");
+    if !matches!(sort_by, "updated" | "name") {
+        return Err(AppError::BadRequest(
+            "sortBy must be updated or name.".into(),
+        ));
+    }
+    if cursor
+        .as_ref()
+        .is_some_and(|cursor| cursor.sort_by != sort_by)
+    {
+        return Err(AppError::BadRequest("Invalid board cursor.".into()));
+    }
     if query.q.as_ref().is_some_and(|q| q.chars().count() > 200) {
         return Err(AppError::BadRequest(
             "Search must contain at most 200 characters.".into(),
@@ -724,6 +757,7 @@ async fn list_boards(
         && workspace.is_none()
         && collection_id.is_none()
         && user_is_pro
+        && sort_by == "updated"
         && query.q.as_deref().map_or(true, |q| q.trim().is_empty())
     {
         Some(owned_boards_first_page_cache_key(&user.id))
@@ -771,24 +805,45 @@ async fn list_boards(
     } else {
         "b.deleted_at IS NULL AND b.workspace_id IS NULL AND b.owner_id=$1 AND $2::text IS NULL"
     };
-    let mut items: Vec<BoardSummary> = sqlx::query_as(&format!(
+    let (cursor_filter, order_by) = if sort_by == "name" {
+        (
+            "AND ($4::text IS NULL OR (lower(b.name),b.id)>(lower($4),$5))",
+            "lower(b.name) ASC,b.id ASC",
+        )
+    } else {
+        (
+            "AND ($4::timestamptz IS NULL OR (b.updated_at,b.id)<($4,$5))",
+            "b.updated_at DESC,b.id DESC",
+        )
+    };
+    let statement = format!(
         "{BOARD_SELECT} WHERE {condition}
         AND ($7::text IS NULL OR (b.owner_id=$1 AND cboard.collection_id=$7))
         AND (b.owner_id=$1 OR m.id IS NOT NULL OR ($8::boolean AND wm.user_id=$1))
         AND strpos(lower(b.name),lower($3))>0
-        AND ($4::timestamptz IS NULL OR (b.updated_at,b.id)<($4,$5))
-        ORDER BY b.updated_at DESC,b.id DESC LIMIT $6"
-    ))
-    .bind(&user.id)
-    .bind(workspace)
-    .bind(query.q.unwrap_or_default().trim())
-    .bind(cursor.as_ref().map(|c| c.updated_at))
-    .bind(cursor.as_ref().map(|c| c.id.as_str()))
-    .bind(i64::from(limit) + 1)
-    .bind(collection_id)
-    .bind(user_is_pro)
-    .fetch_all(&state.db)
-    .await?;
+        {cursor_filter}
+        ORDER BY {order_by} LIMIT $6"
+    );
+    let search = query.q.unwrap_or_default();
+    let mut board_query = sqlx::query_as::<_, BoardSummary>(&statement)
+        .bind(&user.id)
+        .bind(workspace)
+        .bind(search.trim());
+    if sort_by == "name" {
+        board_query = board_query
+            .bind(cursor.as_ref().and_then(|c| c.name.as_deref()))
+            .bind(cursor.as_ref().map(|c| c.id.as_str()));
+    } else {
+        board_query = board_query
+            .bind(cursor.as_ref().and_then(|c| c.updated_at))
+            .bind(cursor.as_ref().map(|c| c.id.as_str()));
+    }
+    let mut items: Vec<BoardSummary> = board_query
+        .bind(i64::from(limit) + 1)
+        .bind(collection_id)
+        .bind(user_is_pro)
+        .fetch_all(&state.db)
+        .await?;
     for board in &mut items {
         board.locked = !user_is_pro
             && (scope == "owned" || scope == "favorites")
@@ -798,7 +853,9 @@ async fn list_boards(
     }
     let next_cursor = if items.len() > limit as usize {
         items.truncate(limit as usize);
-        items.last().map(BoardCursor::encode)
+        items
+            .last()
+            .map(|board| BoardCursor::encode(board, sort_by))
     } else {
         None
     };
