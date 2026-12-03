@@ -320,7 +320,9 @@ struct AddTextInput {
     #[schemars(description = "Font size in world units (8-200). Default 20.")]
     #[serde(default, deserialize_with = "lenient_f64")]
     font_size: Option<f64>,
-    #[schemars(description = "sans (default), serif, mono or sketch.")]
+    #[schemars(
+        description = "sans (default), serif, mono, sketch (handwritten), display or script."
+    )]
     font_family: Option<FontFamily>,
     #[schemars(description = "normal (default) or bold.")]
     font_weight: Option<FontWeight>,
@@ -385,6 +387,8 @@ enum FontFamily {
     Serif,
     Mono,
     Sketch,
+    Display,
+    Script,
 }
 
 impl FontFamily {
@@ -394,6 +398,8 @@ impl FontFamily {
             Self::Serif => "serif",
             Self::Mono => "mono",
             Self::Sketch => "sketch",
+            Self::Display => "display",
+            Self::Script => "script",
         }
     }
 }
@@ -465,7 +471,9 @@ struct UpdateElementInput {
     #[schemars(description = "Font size in world units (8-200). Default 20.")]
     #[serde(default, deserialize_with = "lenient_f64")]
     font_size: Option<f64>,
-    #[schemars(description = "sans (default), serif, mono or sketch.")]
+    #[schemars(
+        description = "sans (default), serif, mono, sketch (handwritten), display or script."
+    )]
     font_family: Option<FontFamily>,
     #[schemars(description = "normal (default) or bold.")]
     font_weight: Option<FontWeight>,
@@ -610,7 +618,7 @@ impl McpServer {
 
     #[tool(
         name = "add_text",
-        description = "Add a text element at a canvas world-coordinate position. Set fontSize, fontFamily (sans, serif, mono, sketch), fontWeight, fontStyle and textAlign for headings and styled notes. The box height is computed from the lines; pass width to wrap long text."
+        description = "Add a text element at a canvas world-coordinate position. Set fontSize, fontFamily (sans, serif, mono, sketch, display, script), fontWeight, fontStyle and textAlign for headings and styled notes. The box height is computed from the lines; pass width to wrap long text."
     )]
     async fn add_text(
         &self,

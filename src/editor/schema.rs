@@ -20,7 +20,7 @@ const ARROWHEADS: &[&str] = &["none", "arrow", "dot"];
 const ARROW_TYPES: &[&str] = &["sharp", "round", "elbow"];
 const ROUTING: &[&str] = &["straight", "elbow"];
 const BINDING_SIDES: &[&str] = &["n", "s", "e", "w", "center"];
-const FONT_FAMILIES: &[&str] = &["sans", "serif", "mono", "sketch"];
+const FONT_FAMILIES: &[&str] = &["sans", "serif", "mono", "sketch", "display", "script"];
 const FONT_WEIGHTS: &[&str] = &["normal", "bold"];
 const FONT_STYLES: &[&str] = &["normal", "italic"];
 const TEXT_ALIGN: &[&str] = &["left", "center", "right"];
@@ -632,6 +632,21 @@ mod tests {
             let parsed = element(&sample, "el").unwrap_or_else(|e| panic!("{e}"));
             assert_eq!(parsed, sample);
         }
+    }
+
+    #[test]
+    fn accepts_every_font_family() {
+        for family in ["sans", "serif", "mono", "sketch", "display", "script"] {
+            for element_type in ["text", "note"] {
+                let mut extra = text_extra();
+                extra["fontFamily"] = json!(family);
+                let sample = with(element_type, extra);
+                element(&sample, "el").unwrap_or_else(|e| panic!("{family}: {e}"));
+            }
+        }
+        let mut extra = text_extra();
+        extra["fontFamily"] = json!("comic");
+        assert!(element(&with("text", extra), "el").is_err());
     }
 
     #[test]

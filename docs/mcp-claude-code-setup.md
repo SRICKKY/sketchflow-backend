@@ -98,7 +98,7 @@ its own for up to 30 days. After that, run **Authenticate** again.
 | `draw_shapes` | Adds rectangles, ellipses and diamonds |
 | `draw_connector` | Adds lines and arrows between two points |
 | `draw_freehand` | Adds freehand strokes |
-| `add_text` | Adds text: font size (8–200), family (sans, serif, mono, sketch), bold, italic and alignment; the box fits its lines |
+| `add_text` | Adds text: font size (8–200), family (sans, serif, mono, sketch, display, script), bold, italic and alignment; the box fits its lines |
 | `update_elements` | Changes position, size, colors, text and font of existing elements |
 | `delete_elements` | Deletes elements |
 
