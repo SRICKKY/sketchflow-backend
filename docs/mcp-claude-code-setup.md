@@ -100,6 +100,7 @@ its own for up to 30 days. After that, run **Authenticate** again.
 | Tool | What it does |
 | --- | --- |
 | `list_boards` | Lists the boards you can open |
+| `create_board` | Creates a new, empty board (optionally in a workspace) and returns its link |
 | `get_board` | Reads a board's elements and current revision |
 | `draw_shapes` | Adds rectangles, ellipses and diamonds |
 | `draw_connector` | Adds lines and arrows between two points |
@@ -108,6 +109,14 @@ its own for up to 30 days. After that, run **Authenticate** again.
 | `update_elements` | Changes position, size, colors, text and font of existing elements; moving a frame moves its contents |
 | `delete_elements` | Deletes elements; deleting a frame keeps what was inside it |
 | `create_frame` | Adds a named frame that groups the elements inside it |
+| `add_image` | Places a PNG, JPEG, GIF or WebP image from a public URL or from a local file Claude reads |
+| `get_presentation` | Reads the board's slides, in order, with their settings |
+| `set_presentation` | Adds, reorders, edits and removes slides, and sets auto-play and animation |
+
+A slide is a rectangle on the board: presenting it shows whatever is drawn
+inside it. To build a deck, ask Claude to draw each slide's content and then
+add a slide over it, for example: "Make a 5-slide deck about our Q1 roadmap
+on this board, with speaker notes."
 
 Claude reads the board before every change. If someone else edits the board
 at the same moment, Claude gets a conflict instead of overwriting their work.
