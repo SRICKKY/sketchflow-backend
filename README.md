@@ -207,18 +207,35 @@ For a cross-origin frontend, build the UI with
 `REACT_APP_API_BASE_URL` set to the same backend origin as `PUBLIC_BASE_URL`,
 so login can safely return to the MCP consent screen.
 
-The available tools are `list_boards`, `get_board`, `draw_shapes`,
-`draw_freehand`, `draw_connector`, `add_text`, `update_elements`,
-`delete_elements`, `group_elements`, and `ungroup_elements`. Every call checks
-the user's current board role. Read tools
-require `boards:read`; writes additionally require the user to explicitly
-approve `boards:write` on the consent page and have editor access to that
-board. Mutations are limited to canvas elements and use the same schema,
-revision checks, persistence, and live collaboration broadcast as other
-editor operations. Pass the current `baseRevision` from `get_board` and a
-stable `clientOperationId` per mutation; reuse that ID only when retrying the
-same operation. Conflicting revisions are returned as tool errors and require
+The available tools are `list_boards`, `get_board`, `create_board`,
+`draw_shapes`, `draw_freehand`, `draw_connector`, `add_text`, `add_image`,
+`create_frame`, `update_elements`, `delete_elements`, `group_elements`,
+`ungroup_elements`, `get_presentation`, and `set_presentation`. Every call
+checks the user's current board role; `create_board` requires `boards:write`
+and applies the same workspace membership checks as creating a board from the
+dashboard. Read tools require `boards:read`; writes additionally require the
+user to explicitly approve `boards:write` on the consent page and have editor
+access to that board. Mutations are limited to canvas elements and the board's
+slides, and use the same schema, revision checks, persistence, and live
+collaboration broadcast as other editor operations. Pass the current
+`baseRevision` from `get_board` and a stable `clientOperationId` per mutation;
+reuse that ID only when retrying the same operation. Conflicting revisions are returned as tool errors and require
 the client to reread the board before retrying.
+
+Frames follow the editor's rules: a new frame takes in the unlocked elements
+lying fully inside it, new or moved elements join the innermost frame under
+their centre, moving a frame moves its children, and deleting a frame releases
+its unlocked children. A frame with locked children cannot be moved by an
+agent.
+
+`add_image` takes a public URL or base64 data. The server fetches URLs itself,
+so the fetch only allows http and https on default ports, refuses any host
+that resolves to a loopback, private, link-local, shared or other non-public
+address (including cloud metadata endpoints), pins the connection to the
+checked addresses, re-checks every redirect (at most three), and stops reading
+at the board owner's image size limit. The bytes must be PNG, JPEG, GIF or
+WebP by file signature; SVG is refused. Images count toward the board's image
+limit and are stored like uploaded images.
 
 Users can revoke active agent grants through the authenticated
 `GET /api/mcp/oauth/grants` and `DELETE /api/mcp/oauth/grants/{grantId}`
