@@ -108,6 +108,7 @@ its own for up to 30 days. After that, run **Authenticate** again.
 | `add_text` | Adds text: font size (8–200), family (sans, serif, mono, sketch, display, script), bold, italic and alignment; the box fits its lines |
 | `update_elements` | Changes position, size, colors, text and font of existing elements |
 | `delete_elements` | Deletes elements |
+| `add_image` | Places a PNG, JPEG, GIF or WebP image from a public URL or from a local file Claude reads |
 | `get_presentation` | Reads the board's slides, in order, with their settings |
 | `set_presentation` | Adds, reorders, edits and removes slides, and sets auto-play and animation |
 

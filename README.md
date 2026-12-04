@@ -208,7 +208,7 @@ For a cross-origin frontend, build the UI with
 so login can safely return to the MCP consent screen.
 
 The available tools are `list_boards`, `get_board`, `create_board`,
-`draw_shapes`, `draw_freehand`, `draw_connector`, `add_text`,
+`draw_shapes`, `draw_freehand`, `draw_connector`, `add_text`, `add_image`,
 `update_elements`, `delete_elements`, `get_presentation`, and
 `set_presentation`. Every call checks the user's current board role;
 `create_board` requires `boards:write` and applies the same workspace
@@ -221,6 +221,15 @@ other editor operations. Pass the current `baseRevision` from `get_board` and a
 stable `clientOperationId` per mutation; reuse that ID only when retrying the
 same operation. Conflicting revisions are returned as tool errors and require
 the client to reread the board before retrying.
+
+`add_image` takes a public URL or base64 data. The server fetches URLs itself,
+so the fetch only allows http and https on default ports, refuses any host
+that resolves to a loopback, private, link-local, shared or other non-public
+address (including cloud metadata endpoints), pins the connection to the
+checked addresses, re-checks every redirect (at most three), and stops reading
+at the board owner's image size limit. The bytes must be PNG, JPEG, GIF or
+WebP by file signature; SVG is refused. Images count toward the board's image
+limit and are stored like uploaded images.
 
 Users can revoke active agent grants through the authenticated
 `GET /api/mcp/oauth/grants` and `DELETE /api/mcp/oauth/grants/{grantId}`

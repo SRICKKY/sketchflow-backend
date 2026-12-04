@@ -334,6 +334,14 @@ pub async fn asset_board_ids(db: &PgPool, asset_id: &str) -> Result<Vec<String>,
     .await?)
 }
 
+/// The supported image type the bytes start with, judged by file signature
+/// rather than any claimed content type.
+pub fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    ["image/png", "image/jpeg", "image/gif", "image/webp"]
+        .into_iter()
+        .find(|mime_type| image_signature_matches(bytes, mime_type))
+}
+
 fn image_signature_matches(bytes: &[u8], mime_type: &str) -> bool {
     match mime_type {
         "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),

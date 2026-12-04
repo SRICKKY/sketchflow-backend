@@ -1,3 +1,4 @@
+mod image;
 pub mod oauth;
 mod presentation;
 
@@ -807,6 +808,32 @@ impl McpServer {
             Err(denied) => return Ok(denied),
         };
         match delete_elements(&self.app, &principal, input).await {
+            Ok(result) => Ok(structured_result(result)),
+            Err(error) => Ok(tool_error(error)),
+        }
+    }
+
+    #[tool(
+        name = "add_image",
+        description = "Place a PNG, JPEG, GIF or WebP image on a board, from a public http(s) URL or from base64 data (for local files or generated images). The image is stored with the board. Omit width and height to fit it within 800x800 at its natural aspect ratio, or give one of them to scale it."
+    )]
+    async fn add_image(
+        &self,
+        Parameters(input): Parameters<image::AddImageInput>,
+        McpExtension(parts): McpExtension<Parts>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let principal = match self
+            .authorize_tool(
+                &parts,
+                MCP_WRITE_SCOPE,
+                "Drawing requires the separate boards:write authorization.",
+            )
+            .await?
+        {
+            Ok(principal) => principal,
+            Err(denied) => return Ok(denied),
+        };
+        match image::add_image(&self.app, &principal, input).await {
             Ok(result) => Ok(structured_result(result)),
             Err(error) => Ok(tool_error(error)),
         }
