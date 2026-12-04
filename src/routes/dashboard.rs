@@ -1091,6 +1091,22 @@ async fn create_board(
     ))
 }
 
+/// Creates an empty board owned by `user_id`, with the same name, workspace
+/// and plan checks as the dashboard. Used by the MCP `create_board` tool.
+pub(crate) async fn create_empty_board(
+    state: &AppState,
+    user_id: &str,
+    name: Option<String>,
+    workspace_id: Option<String>,
+) -> AppResult<BoardSummary> {
+    let input = BoardInput {
+        name,
+        workspace_id,
+        template_id: None,
+    };
+    insert_board(state, user_id, input, vec![], "Untitled board").await
+}
+
 async fn duplicate_board(
     State(state): State<AppState>,
     cookies: Cookies,
