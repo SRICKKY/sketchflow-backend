@@ -109,6 +109,8 @@ its own for up to 30 days. After that, run **Authenticate** again.
 | `update_elements` | Changes position, size, colors, text and font of existing elements; moving a frame moves its contents |
 | `delete_elements` | Deletes elements; deleting a frame keeps what was inside it |
 | `create_frame` | Adds a named frame that groups the elements inside it |
+| `group_elements` | Groups elements so they select and move together, such as a box and its label |
+| `ungroup_elements` | Dissolves groups |
 | `add_image` | Places a PNG, JPEG, GIF or WebP image from a public URL or from a local file Claude reads |
 | `get_presentation` | Reads the board's slides, in order, with their settings |
 | `set_presentation` | Adds, reorders, edits and removes slides, and sets auto-play and animation |

@@ -1,4 +1,5 @@
 mod frames;
+mod groups;
 mod image;
 pub mod oauth;
 mod presentation;
@@ -809,6 +810,58 @@ impl McpServer {
             Err(denied) => return Ok(denied),
         };
         match delete_elements(&self.app, &principal, input).await {
+            Ok(result) => Ok(structured_result(result)),
+            Err(error) => Ok(tool_error(error)),
+        }
+    }
+
+    #[tool(
+        name = "group_elements",
+        description = "Group elements so they select and move together in the editor, such as a box and its label. An element already in a group brings its whole group, so groups merge rather than split. Needs at least 2 elements; locked elements cannot be grouped."
+    )]
+    async fn group_elements(
+        &self,
+        Parameters(input): Parameters<groups::GroupElementsInput>,
+        McpExtension(parts): McpExtension<Parts>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let principal = match self
+            .authorize_tool(
+                &parts,
+                MCP_WRITE_SCOPE,
+                "Editing requires the separate boards:write authorization.",
+            )
+            .await?
+        {
+            Ok(principal) => principal,
+            Err(denied) => return Ok(denied),
+        };
+        match groups::group_elements(&self.app, &principal, input).await {
+            Ok(result) => Ok(structured_result(result)),
+            Err(error) => Ok(tool_error(error)),
+        }
+    }
+
+    #[tool(
+        name = "ungroup_elements",
+        description = "Dissolve the groups that the given elements belong to. Pass any one member of each group; every member is ungrouped."
+    )]
+    async fn ungroup_elements(
+        &self,
+        Parameters(input): Parameters<groups::UngroupElementsInput>,
+        McpExtension(parts): McpExtension<Parts>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let principal = match self
+            .authorize_tool(
+                &parts,
+                MCP_WRITE_SCOPE,
+                "Editing requires the separate boards:write authorization.",
+            )
+            .await?
+        {
+            Ok(principal) => principal,
+            Err(denied) => return Ok(denied),
+        };
+        match groups::ungroup_elements(&self.app, &principal, input).await {
             Ok(result) => Ok(structured_result(result)),
             Err(error) => Ok(tool_error(error)),
         }

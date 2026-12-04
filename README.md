@@ -209,17 +209,17 @@ so login can safely return to the MCP consent screen.
 
 The available tools are `list_boards`, `get_board`, `create_board`,
 `draw_shapes`, `draw_freehand`, `draw_connector`, `add_text`, `add_image`,
-`create_frame`, `update_elements`, `delete_elements`, `get_presentation`, and
-`set_presentation`. Every call checks the user's current board role;
-`create_board` requires `boards:write` and applies the same workspace
-membership checks as creating a board from the dashboard. Read tools require
-`boards:read`; writes additionally require the user to explicitly approve
-`boards:write` on the consent page and have editor access to that board.
-Mutations are limited to canvas elements and the board's slides, and use the
-same schema, revision checks, persistence, and live collaboration broadcast as
-other editor operations. Pass the current `baseRevision` from `get_board` and a
-stable `clientOperationId` per mutation; reuse that ID only when retrying the
-same operation. Conflicting revisions are returned as tool errors and require
+`create_frame`, `update_elements`, `delete_elements`, `group_elements`,
+`ungroup_elements`, `get_presentation`, and `set_presentation`. Every call
+checks the user's current board role; `create_board` requires `boards:write`
+and applies the same workspace membership checks as creating a board from the
+dashboard. Read tools require `boards:read`; writes additionally require the
+user to explicitly approve `boards:write` on the consent page and have editor
+access to that board. Mutations are limited to canvas elements and the board's
+slides, and use the same schema, revision checks, persistence, and live
+collaboration broadcast as other editor operations. Pass the current
+`baseRevision` from `get_board` and a stable `clientOperationId` per mutation;
+reuse that ID only when retrying the same operation. Conflicting revisions are returned as tool errors and require
 the client to reread the board before retrying.
 
 Frames follow the editor's rules: a new frame takes in the unlocked elements
