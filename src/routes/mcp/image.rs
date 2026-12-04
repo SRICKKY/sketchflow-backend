@@ -209,6 +209,8 @@ pub(super) async fn add_image(
     element.insert("mimeType".into(), json!(image.mime_type));
     element.insert("naturalWidth".into(), json!(image.width));
     element.insert("naturalHeight".into(), json!(image.height));
+    let mut upserts = vec![Value::Object(element)];
+    super::frames::attach_new(&snapshot.elements, &mut upserts);
     let mut result = apply_mcp_batch(
         app,
         principal,
@@ -216,7 +218,7 @@ pub(super) async fn add_image(
         "add_image",
         &input.client_operation_id,
         input.base_revision,
-        vec![Value::Object(element)],
+        upserts,
         Vec::new(),
     )
     .await?;

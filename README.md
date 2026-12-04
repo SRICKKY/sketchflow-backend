@@ -209,7 +209,7 @@ so login can safely return to the MCP consent screen.
 
 The available tools are `list_boards`, `get_board`, `create_board`,
 `draw_shapes`, `draw_freehand`, `draw_connector`, `add_text`, `add_image`,
-`update_elements`, `delete_elements`, `get_presentation`, and
+`create_frame`, `update_elements`, `delete_elements`, `get_presentation`, and
 `set_presentation`. Every call checks the user's current board role;
 `create_board` requires `boards:write` and applies the same workspace
 membership checks as creating a board from the dashboard. Read tools require
@@ -221,6 +221,12 @@ other editor operations. Pass the current `baseRevision` from `get_board` and a
 stable `clientOperationId` per mutation; reuse that ID only when retrying the
 same operation. Conflicting revisions are returned as tool errors and require
 the client to reread the board before retrying.
+
+Frames follow the editor's rules: a new frame takes in the unlocked elements
+lying fully inside it, new or moved elements join the innermost frame under
+their centre, moving a frame moves its children, and deleting a frame releases
+its unlocked children. A frame with locked children cannot be moved by an
+agent.
 
 `add_image` takes a public URL or base64 data. The server fetches URLs itself,
 so the fetch only allows http and https on default ports, refuses any host

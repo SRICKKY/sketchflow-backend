@@ -106,8 +106,9 @@ its own for up to 30 days. After that, run **Authenticate** again.
 | `draw_connector` | Adds lines and arrows between two points |
 | `draw_freehand` | Adds freehand strokes |
 | `add_text` | Adds text: font size (8–200), family (sans, serif, mono, sketch, display, script), bold, italic and alignment; the box fits its lines |
-| `update_elements` | Changes position, size, colors, text and font of existing elements |
-| `delete_elements` | Deletes elements |
+| `update_elements` | Changes position, size, colors, text and font of existing elements; moving a frame moves its contents |
+| `delete_elements` | Deletes elements; deleting a frame keeps what was inside it |
+| `create_frame` | Adds a named frame that groups the elements inside it |
 | `add_image` | Places a PNG, JPEG, GIF or WebP image from a public URL or from a local file Claude reads |
 | `get_presentation` | Reads the board's slides, in order, with their settings |
 | `set_presentation` | Adds, reorders, edits and removes slides, and sets auto-play and animation |
