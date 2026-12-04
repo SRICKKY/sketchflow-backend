@@ -30,7 +30,10 @@ use crate::{
     authz::{self, BoardRole},
     editor::{schema, store},
     error::{AppError, AppResult},
-    routes::collaboration::{self, ElementBatch},
+    routes::{
+        collaboration::{self, ElementBatch},
+        dashboard,
+    },
     state::AppState,
 };
 
@@ -501,6 +504,17 @@ struct DeleteElementsInput {
     element_ids: Vec<String>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CreateBoardInput {
+    #[schemars(description = "Board name, up to 80 characters. Defaults to \"Untitled board\".")]
+    name: Option<String>,
+    #[schemars(
+        description = "Optional workspace ID to create the board in. Omit to create a personal board."
+    )]
+    workspace_id: Option<String>,
+}
+
 impl McpServer {
     /// Resolves the caller for a tool call. MCP is a Pro feature, so a
     /// caller whose plan is not active gets an upgrade message instead of
@@ -611,6 +625,32 @@ impl McpServer {
                 audit_read(&principal, "get_board", snapshot["boardId"].as_str());
                 Ok(structured_result(snapshot))
             }
+            Err(error) => Ok(tool_error(error)),
+        }
+    }
+
+    #[tool(
+        name = "create_board",
+        description = "Create a new, empty board owned by the user and return its ID, revision 0 and link. Each call creates a separate board, so do not repeat a call that succeeded. Draw on it with the drawing tools, using base_revision from this result."
+    )]
+    async fn create_board(
+        &self,
+        Parameters(input): Parameters<CreateBoardInput>,
+        McpExtension(parts): McpExtension<Parts>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let principal = match self
+            .authorize_tool(
+                &parts,
+                MCP_WRITE_SCOPE,
+                "Creating boards requires the separate boards:write authorization.",
+            )
+            .await?
+        {
+            Ok(principal) => principal,
+            Err(denied) => return Ok(denied),
+        };
+        match create_board(&self.app, &principal, input).await {
+            Ok(result) => Ok(structured_result(result)),
             Err(error) => Ok(tool_error(error)),
         }
     }
@@ -827,6 +867,43 @@ async fn list_accessible_boards(
         }
     }
     Ok(result)
+}
+
+async fn create_board(
+    app: &AppState,
+    principal: &McpPrincipal,
+    input: CreateBoardInput,
+) -> AppResult<Value> {
+    let summary = dashboard::create_empty_board(
+        app,
+        &principal.user_id,
+        input.name,
+        input.workspace_id,
+    )
+    .await?;
+    let summary = serde_json::to_value(summary)
+        .map_err(|error| AppError::Internal(error.into()))?;
+    let board_id = summary["id"].as_str().unwrap_or_default().to_owned();
+    tracing::info!(
+        subsystem = "mcp",
+        event = "board_created",
+        user_id = %principal.user_id,
+        client_id = %principal.client_id,
+        grant_id = %principal.grant_id,
+        board_id = %board_id,
+        "MCP board created"
+    );
+    Ok(json!({
+        "boardId": board_id,
+        "name": summary["name"],
+        "workspaceId": summary["workspaceId"],
+        "revision": 0,
+        "url": format!(
+            "{}/board/{}",
+            app.config.frontend_base_url.trim_end_matches('/'),
+            board_id
+        ),
+    }))
 }
 
 async fn get_board_snapshot(
@@ -1798,6 +1875,24 @@ mod tests {
             "locked": false,
         }));
         assert!(update.is_err());
+    }
+
+    #[test]
+    fn create_board_input_is_optional_and_strict() {
+        let empty = serde_json::from_value::<CreateBoardInput>(json!({})).unwrap();
+        assert!(empty.name.is_none() && empty.workspace_id.is_none());
+        let named = serde_json::from_value::<CreateBoardInput>(json!({
+            "name": "Roadmap",
+            "workspaceId": "ws_1",
+        }))
+        .unwrap();
+        assert_eq!(named.name.as_deref(), Some("Roadmap"));
+        assert_eq!(named.workspace_id.as_deref(), Some("ws_1"));
+        // Templates are a separate tool; an unknown field must not be ignored.
+        assert!(serde_json::from_value::<CreateBoardInput>(json!({
+            "templateId": "tpl_1",
+        }))
+        .is_err());
     }
 
     #[test]

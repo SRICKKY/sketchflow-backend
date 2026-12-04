@@ -207,9 +207,11 @@ For a cross-origin frontend, build the UI with
 `REACT_APP_API_BASE_URL` set to the same backend origin as `PUBLIC_BASE_URL`,
 so login can safely return to the MCP consent screen.
 
-The available tools are `list_boards`, `get_board`, `draw_shapes`,
-`draw_freehand`, `draw_connector`, `add_text`, `update_elements`, and
-`delete_elements`. Every call checks the user's current board role. Read tools
+The available tools are `list_boards`, `get_board`, `create_board`,
+`draw_shapes`, `draw_freehand`, `draw_connector`, `add_text`,
+`update_elements`, and `delete_elements`. Every call checks the user's current
+board role; `create_board` requires `boards:write` and applies the same
+workspace membership checks as creating a board from the dashboard. Read tools
 require `boards:read`; writes additionally require the user to explicitly
 approve `boards:write` on the consent page and have editor access to that
 board. Mutations are limited to canvas elements and use the same schema,
