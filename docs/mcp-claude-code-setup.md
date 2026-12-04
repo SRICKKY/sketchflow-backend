@@ -105,8 +105,9 @@ its own for up to 30 days. After that, run **Authenticate** again.
 | `draw_connector` | Adds lines and arrows between two points |
 | `draw_freehand` | Adds freehand strokes |
 | `add_text` | Adds text: font size (8–200), family (sans, serif, mono, sketch, display, script), bold, italic and alignment; the box fits its lines |
-| `update_elements` | Changes position, size, colors, text and font of existing elements |
-| `delete_elements` | Deletes elements |
+| `update_elements` | Changes position, size, colors, text and font of existing elements; moving a frame moves its contents |
+| `delete_elements` | Deletes elements; deleting a frame keeps what was inside it |
+| `create_frame` | Adds a named frame that groups the elements inside it |
 
 Claude reads the board before every change. If someone else edits the board
 at the same moment, Claude gets a conflict instead of overwriting their work.

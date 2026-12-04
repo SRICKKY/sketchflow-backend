@@ -208,8 +208,9 @@ For a cross-origin frontend, build the UI with
 so login can safely return to the MCP consent screen.
 
 The available tools are `list_boards`, `get_board`, `draw_shapes`,
-`draw_freehand`, `draw_connector`, `add_text`, `update_elements`, and
-`delete_elements`. Every call checks the user's current board role. Read tools
+`draw_freehand`, `draw_connector`, `add_text`, `create_frame`,
+`update_elements`, and `delete_elements`. Every call checks the user's current
+board role. Read tools
 require `boards:read`; writes additionally require the user to explicitly
 approve `boards:write` on the consent page and have editor access to that
 board. Mutations are limited to canvas elements and use the same schema,
@@ -218,6 +219,12 @@ editor operations. Pass the current `baseRevision` from `get_board` and a
 stable `clientOperationId` per mutation; reuse that ID only when retrying the
 same operation. Conflicting revisions are returned as tool errors and require
 the client to reread the board before retrying.
+
+Frames follow the editor's rules: a new frame takes in the unlocked elements
+lying fully inside it, new or moved elements join the innermost frame under
+their centre, moving a frame moves its children, and deleting a frame releases
+its unlocked children. A frame with locked children cannot be moved by an
+agent.
 
 Users can revoke active agent grants through the authenticated
 `GET /api/mcp/oauth/grants` and `DELETE /api/mcp/oauth/grants/{grantId}`

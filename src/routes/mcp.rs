@@ -1,3 +1,4 @@
+mod frames;
 pub mod oauth;
 
 use std::{sync::Arc, time::Duration};
@@ -721,7 +722,7 @@ impl McpServer {
 
     #[tool(
         name = "update_elements",
-        description = "Move, resize, rotate, recolor, or edit text on existing elements, including font size, family, weight, style and alignment of text and notes. Text boxes are re-fitted to their lines unless height is given. Only allowlisted fields can be changed."
+        description = "Move, resize, rotate, recolor, or edit text on existing elements, including font size, family, weight, style and alignment of text and notes. Text boxes are re-fitted to their lines unless height is given. Moving a frame moves the elements inside it; a moved element joins the frame it lands in. Only allowlisted fields can be changed."
     )]
     async fn update_elements(
         &self,
@@ -747,7 +748,7 @@ impl McpServer {
 
     #[tool(
         name = "delete_elements",
-        description = "Delete one or more unlocked elements from a board."
+        description = "Delete one or more unlocked elements from a board. Deleting a frame keeps the elements inside it."
     )]
     async fn delete_elements(
         &self,
@@ -766,6 +767,32 @@ impl McpServer {
             Err(denied) => return Ok(denied),
         };
         match delete_elements(&self.app, &principal, input).await {
+            Ok(result) => Ok(structured_result(result)),
+            Err(error) => Ok(tool_error(error)),
+        }
+    }
+
+    #[tool(
+        name = "create_frame",
+        description = "Add a frame: a named, tinted region that groups the elements inside it, like a section, column or artboard. Unlocked elements lying fully inside it join it, and later drawings join the frame under their centre. Moving the frame with update_elements moves its contents. Draw frames before or after their content."
+    )]
+    async fn create_frame(
+        &self,
+        Parameters(input): Parameters<frames::CreateFrameInput>,
+        McpExtension(parts): McpExtension<Parts>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let principal = match self
+            .authorize_tool(
+                &parts,
+                MCP_WRITE_SCOPE,
+                "Drawing requires the separate boards:write authorization.",
+            )
+            .await?
+        {
+            Ok(principal) => principal,
+            Err(denied) => return Ok(denied),
+        };
+        match frames::create_frame(&self.app, &principal, input).await {
             Ok(result) => Ok(structured_result(result)),
             Err(error) => Ok(tool_error(error)),
         }
@@ -906,6 +933,7 @@ async fn draw_shapes(
         elements.push(Value::Object(element));
         z_index += 1;
     }
+    frames::attach_new(&existing.elements, &mut elements);
     apply_mcp_batch(
         app,
         principal,
@@ -976,6 +1004,8 @@ async fn draw_freehand(
     }
     element.insert("points".into(), Value::Array(points));
     apply_style(&mut element, input.style);
+    let mut upserts = vec![Value::Object(element)];
+    frames::attach_new(&snapshot.elements, &mut upserts);
     apply_mcp_batch(
         app,
         principal,
@@ -983,7 +1013,7 @@ async fn draw_freehand(
         "draw_freehand",
         &input.client_operation_id,
         input.base_revision,
-        vec![Value::Object(element)],
+        upserts,
         Vec::new(),
     )
     .await
@@ -1024,6 +1054,8 @@ async fn draw_connector(
         element.insert("routing".into(), json!("elbow"));
     }
     apply_style(&mut element, input.style);
+    let mut upserts = vec![Value::Object(element)];
+    frames::attach_new(&snapshot.elements, &mut upserts);
     apply_mcp_batch(
         app,
         principal,
@@ -1031,7 +1063,7 @@ async fn draw_connector(
         "draw_connector",
         &input.client_operation_id,
         input.base_revision,
-        vec![Value::Object(element)],
+        upserts,
         Vec::new(),
     )
     .await
@@ -1089,6 +1121,8 @@ async fn add_text(
     .apply(&mut element)?;
     apply_style(&mut element, input.style);
     fit_text_box(&mut element);
+    let mut upserts = vec![Value::Object(element)];
+    frames::attach_new(&snapshot.elements, &mut upserts);
     apply_mcp_batch(
         app,
         principal,
@@ -1096,7 +1130,7 @@ async fn add_text(
         "add_text",
         &input.client_operation_id,
         input.base_revision,
-        vec![Value::Object(element)],
+        upserts,
         Vec::new(),
     )
     .await
@@ -1121,6 +1155,7 @@ async fn update_elements(
         .collect();
     let mut updates = Vec::with_capacity(input.updates.len());
     let mut seen = std::collections::HashSet::new();
+    let mut moved = std::collections::HashSet::new();
     for update in input.updates {
         if !seen.insert(update.id.clone()) {
             return Err(AppError::BadRequest("Duplicate element ID.".into()));
@@ -1174,6 +1209,9 @@ async fn update_elements(
             return Err(AppError::BadRequest(
                 "Each update must change at least one supported field.".into(),
             ));
+        }
+        if update.x.is_some() || update.y.is_some() {
+            moved.insert(update.id.clone());
         }
         set_optional(&mut element, "x", update.x);
         set_optional(&mut element, "y", update.y);
@@ -1230,6 +1268,7 @@ async fn update_elements(
         }
         updates.push(Value::Object(element));
     }
+    frames::apply_moves(&snapshot.elements, &mut updates, &moved)?;
     apply_mcp_batch(
         app,
         principal,
@@ -1274,6 +1313,7 @@ async fn delete_elements(
             ));
         }
     }
+    let released = frames::release_children(&snapshot.elements, &input.element_ids);
     apply_mcp_batch(
         app,
         principal,
@@ -1281,7 +1321,7 @@ async fn delete_elements(
         "delete_elements",
         &input.client_operation_id,
         input.base_revision,
-        Vec::new(),
+        released,
         input.element_ids,
     )
     .await
