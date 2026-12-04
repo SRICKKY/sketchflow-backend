@@ -501,6 +501,58 @@ struct DeleteElementsInput {
     element_ids: Vec<String>,
 }
 
+impl McpServer {
+    /// Resolves the caller for a tool call. MCP is a Pro feature, so a
+    /// caller whose plan is not active gets an upgrade message instead of
+    /// the tool result, even if they connected while on Pro.
+    async fn authorize_tool(
+        &self,
+        parts: &Parts,
+        scope: &str,
+        missing_scope: &str,
+    ) -> Result<Result<McpPrincipal, CallToolResult>, ErrorData> {
+        let principal = principal_from_parts(parts)?;
+        match store::user_is_pro(&self.app.db, &principal.user_id).await {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::info!(
+                    subsystem = "mcp",
+                    event = "mcp_pro_required",
+                    user_id = %principal.user_id,
+                    client_id = %principal.client_id,
+                    "MCP tool call refused: plan is not Pro"
+                );
+                return Ok(Err(tool_error(pro_required_message(
+                    &self.app.config.frontend_base_url,
+                ))));
+            }
+            Err(error) => {
+                tracing::error!(
+                    subsystem = "mcp",
+                    event = "mcp_plan_lookup_failed",
+                    error = %error,
+                    "Could not check the plan for an MCP tool call"
+                );
+                return Ok(Err(tool_error(
+                    "Could not verify your SketchFlow plan. Please try again.",
+                )));
+            }
+        }
+        if !principal.has_scope(scope) {
+            return Ok(Err(tool_error(missing_scope)));
+        }
+        Ok(Ok(principal))
+    }
+}
+
+/// The message a non-Pro caller sees in their AI client.
+pub(crate) fn pro_required_message(frontend_base_url: &str) -> String {
+    format!(
+        "SketchFlow MCP is a Pro feature. Upgrade to Pro (monthly, annual, or lifetime) at {}/payment to let AI agents read and draw on your boards.",
+        frontend_base_url.trim_end_matches('/')
+    )
+}
+
 #[tool_router(server_handler)]
 impl McpServer {
     #[tool(
@@ -512,12 +564,17 @@ impl McpServer {
         Parameters(input): Parameters<ListBoardsInput>,
         McpExtension(parts): McpExtension<Parts>,
     ) -> Result<CallToolResult, ErrorData> {
-        let principal = principal_from_parts(&parts)?;
-        if !principal.has_scope(MCP_READ_SCOPE) {
-            return Ok(tool_error(
+        let principal = match self
+            .authorize_tool(
+                &parts,
+                MCP_READ_SCOPE,
                 "This authorization does not include boards:read.",
-            ));
-        }
+            )
+            .await?
+        {
+            Ok(principal) => principal,
+            Err(denied) => return Ok(denied),
+        };
         let offset = input.offset.unwrap_or(0).clamp(0, 100_000);
         let limit = input.limit.unwrap_or(50).clamp(1, 100);
         match list_accessible_boards(&self.app, &principal, offset, limit).await {
@@ -538,12 +595,17 @@ impl McpServer {
         Parameters(input): Parameters<GetBoardInput>,
         McpExtension(parts): McpExtension<Parts>,
     ) -> Result<CallToolResult, ErrorData> {
-        let principal = principal_from_parts(&parts)?;
-        if !principal.has_scope(MCP_READ_SCOPE) {
-            return Ok(tool_error(
+        let principal = match self
+            .authorize_tool(
+                &parts,
+                MCP_READ_SCOPE,
                 "This authorization does not include boards:read.",
-            ));
-        }
+            )
+            .await?
+        {
+            Ok(principal) => principal,
+            Err(denied) => return Ok(denied),
+        };
         match get_board_snapshot(&self.app, &principal, input).await {
             Ok(snapshot) => {
                 audit_read(&principal, "get_board", snapshot["boardId"].as_str());
@@ -562,12 +624,17 @@ impl McpServer {
         Parameters(input): Parameters<DrawShapesInput>,
         McpExtension(parts): McpExtension<Parts>,
     ) -> Result<CallToolResult, ErrorData> {
-        let principal = principal_from_parts(&parts)?;
-        if !principal.has_scope(MCP_WRITE_SCOPE) {
-            return Ok(tool_error(
+        let principal = match self
+            .authorize_tool(
+                &parts,
+                MCP_WRITE_SCOPE,
                 "Drawing requires the separate boards:write authorization.",
-            ));
-        }
+            )
+            .await?
+        {
+            Ok(principal) => principal,
+            Err(denied) => return Ok(denied),
+        };
         match draw_shapes(&self.app, &principal, input).await {
             Ok(result) => Ok(structured_result(result)),
             Err(error) => Ok(tool_error(error)),
@@ -583,12 +650,17 @@ impl McpServer {
         Parameters(input): Parameters<DrawFreehandInput>,
         McpExtension(parts): McpExtension<Parts>,
     ) -> Result<CallToolResult, ErrorData> {
-        let principal = principal_from_parts(&parts)?;
-        if !principal.has_scope(MCP_WRITE_SCOPE) {
-            return Ok(tool_error(
+        let principal = match self
+            .authorize_tool(
+                &parts,
+                MCP_WRITE_SCOPE,
                 "Drawing requires the separate boards:write authorization.",
-            ));
-        }
+            )
+            .await?
+        {
+            Ok(principal) => principal,
+            Err(denied) => return Ok(denied),
+        };
         match draw_freehand(&self.app, &principal, input).await {
             Ok(result) => Ok(structured_result(result)),
             Err(error) => Ok(tool_error(error)),
@@ -604,12 +676,17 @@ impl McpServer {
         Parameters(input): Parameters<DrawConnectorInput>,
         McpExtension(parts): McpExtension<Parts>,
     ) -> Result<CallToolResult, ErrorData> {
-        let principal = principal_from_parts(&parts)?;
-        if !principal.has_scope(MCP_WRITE_SCOPE) {
-            return Ok(tool_error(
+        let principal = match self
+            .authorize_tool(
+                &parts,
+                MCP_WRITE_SCOPE,
                 "Drawing requires the separate boards:write authorization.",
-            ));
-        }
+            )
+            .await?
+        {
+            Ok(principal) => principal,
+            Err(denied) => return Ok(denied),
+        };
         match draw_connector(&self.app, &principal, input).await {
             Ok(result) => Ok(structured_result(result)),
             Err(error) => Ok(tool_error(error)),
@@ -625,12 +702,17 @@ impl McpServer {
         Parameters(input): Parameters<AddTextInput>,
         McpExtension(parts): McpExtension<Parts>,
     ) -> Result<CallToolResult, ErrorData> {
-        let principal = principal_from_parts(&parts)?;
-        if !principal.has_scope(MCP_WRITE_SCOPE) {
-            return Ok(tool_error(
+        let principal = match self
+            .authorize_tool(
+                &parts,
+                MCP_WRITE_SCOPE,
                 "Drawing requires the separate boards:write authorization.",
-            ));
-        }
+            )
+            .await?
+        {
+            Ok(principal) => principal,
+            Err(denied) => return Ok(denied),
+        };
         match add_text(&self.app, &principal, input).await {
             Ok(result) => Ok(structured_result(result)),
             Err(error) => Ok(tool_error(error)),
@@ -646,12 +728,17 @@ impl McpServer {
         Parameters(input): Parameters<UpdateElementsInput>,
         McpExtension(parts): McpExtension<Parts>,
     ) -> Result<CallToolResult, ErrorData> {
-        let principal = principal_from_parts(&parts)?;
-        if !principal.has_scope(MCP_WRITE_SCOPE) {
-            return Ok(tool_error(
+        let principal = match self
+            .authorize_tool(
+                &parts,
+                MCP_WRITE_SCOPE,
                 "Editing requires the separate boards:write authorization.",
-            ));
-        }
+            )
+            .await?
+        {
+            Ok(principal) => principal,
+            Err(denied) => return Ok(denied),
+        };
         match update_elements(&self.app, &principal, input).await {
             Ok(result) => Ok(structured_result(result)),
             Err(error) => Ok(tool_error(error)),
@@ -667,12 +754,17 @@ impl McpServer {
         Parameters(input): Parameters<DeleteElementsInput>,
         McpExtension(parts): McpExtension<Parts>,
     ) -> Result<CallToolResult, ErrorData> {
-        let principal = principal_from_parts(&parts)?;
-        if !principal.has_scope(MCP_WRITE_SCOPE) {
-            return Ok(tool_error(
+        let principal = match self
+            .authorize_tool(
+                &parts,
+                MCP_WRITE_SCOPE,
                 "Deleting requires the separate boards:write authorization.",
-            ));
-        }
+            )
+            .await?
+        {
+            Ok(principal) => principal,
+            Err(denied) => return Ok(denied),
+        };
         match delete_elements(&self.app, &principal, input).await {
             Ok(result) => Ok(structured_result(result)),
             Err(error) => Ok(tool_error(error)),
@@ -1541,6 +1633,13 @@ mod tests {
 
     fn height(element: &Map<String, Value>) -> f64 {
         element.get("height").and_then(Value::as_f64).unwrap()
+    }
+
+    #[test]
+    fn pro_required_message_links_to_pricing() {
+        let message = pro_required_message("https://sketchflow.online/");
+        assert!(message.contains("Pro feature"));
+        assert!(message.contains("https://sketchflow.online/payment"));
     }
 
     #[test]

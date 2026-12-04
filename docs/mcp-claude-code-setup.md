@@ -5,6 +5,12 @@ shapes, arrows, lines, freehand strokes and text. Claude only sees the boards
 your SketchFlow account can open, and it can only draw on boards where you are
 an editor.
 
+MCP is a Pro feature: the account must have an active Pro plan (monthly,
+annual, or lifetime). Free accounts see an upgrade page instead of the
+consent screen, and every tool call from an account that is not on Pro returns
+an upgrade message. To test locally with a Free account, give it an active
+row in `subscriptions` first.
+
 ## 1. Start SketchFlow locally
 
 The MCP server is part of the backend, and the sign-in page comes from the UI.
