@@ -100,6 +100,7 @@ its own for up to 30 days. After that, run **Authenticate** again.
 | Tool | What it does |
 | --- | --- |
 | `list_boards` | Lists the boards you can open |
+| `create_board` | Creates a new, empty board (optionally in a workspace) and returns its link |
 | `get_board` | Reads a board's elements and current revision |
 | `draw_shapes` | Adds rectangles, ellipses and diamonds |
 | `draw_connector` | Adds lines and arrows between two points |
