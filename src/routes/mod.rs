@@ -7,6 +7,7 @@ pub mod health;
 pub mod invoices;
 pub mod mcp;
 pub mod notifications;
+pub mod password_reset;
 pub mod profile;
 pub mod public_links;
 pub mod uploads;

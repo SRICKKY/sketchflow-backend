@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sqlx::FromRow;
 
@@ -9,6 +10,9 @@ pub struct User {
     pub image: Option<String>,
     pub password_hash: Option<String>,
     pub plan: String,
+    /// Sessions issued before this time are refused (set by a password
+    /// reset).
+    pub sessions_valid_after: Option<DateTime<Utc>>,
 }
 
 /// Public-facing user representation (never includes `password_hash`).
