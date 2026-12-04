@@ -1,4 +1,5 @@
 pub mod oauth;
+mod presentation;
 
 use std::{sync::Arc, time::Duration};
 
@@ -766,6 +767,61 @@ impl McpServer {
             Err(denied) => return Ok(denied),
         };
         match delete_elements(&self.app, &principal, input).await {
+            Ok(result) => Ok(structured_result(result)),
+            Err(error) => Ok(tool_error(error)),
+        }
+    }
+
+    #[tool(
+        name = "get_presentation",
+        description = "Read a board's slideshow: its slides in presentation order (each a rectangle in canvas world coordinates, with name, transition, duration and speaker notes), auto-play and animation settings, and the board revision to pass to set_presentation."
+    )]
+    async fn get_presentation(
+        &self,
+        Parameters(input): Parameters<presentation::GetPresentationInput>,
+        McpExtension(parts): McpExtension<Parts>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let principal = match self
+            .authorize_tool(
+                &parts,
+                MCP_READ_SCOPE,
+                "This authorization does not include boards:read.",
+            )
+            .await?
+        {
+            Ok(principal) => principal,
+            Err(denied) => return Ok(denied),
+        };
+        match presentation::get_presentation(&self.app, &principal, input).await {
+            Ok(result) => {
+                audit_read(&principal, "get_presentation", result["boardId"].as_str());
+                Ok(structured_result(result))
+            }
+            Err(error) => Ok(tool_error(error)),
+        }
+    }
+
+    #[tool(
+        name = "set_presentation",
+        description = "Create, reorder, edit or remove a board's slides. A slide is a rectangle on the canvas: presenting it shows whatever is drawn inside, so draw each slide's content first, then place slides over it (1600x900 side by side works well). Pass the complete slide list in order; keep a slide by its id, omit id to add one. Call get_presentation first and pass its revision as baseRevision."
+    )]
+    async fn set_presentation(
+        &self,
+        Parameters(input): Parameters<presentation::SetPresentationInput>,
+        McpExtension(parts): McpExtension<Parts>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let principal = match self
+            .authorize_tool(
+                &parts,
+                MCP_WRITE_SCOPE,
+                "Editing slides requires the separate boards:write authorization.",
+            )
+            .await?
+        {
+            Ok(principal) => principal,
+            Err(denied) => return Ok(denied),
+        };
+        match presentation::set_presentation(&self.app, &principal, input).await {
             Ok(result) => Ok(structured_result(result)),
             Err(error) => Ok(tool_error(error)),
         }

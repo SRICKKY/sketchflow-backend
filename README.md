@@ -208,12 +208,12 @@ For a cross-origin frontend, build the UI with
 so login can safely return to the MCP consent screen.
 
 The available tools are `list_boards`, `get_board`, `draw_shapes`,
-`draw_freehand`, `draw_connector`, `add_text`, `update_elements`, and
-`delete_elements`. Every call checks the user's current board role. Read tools
-require `boards:read`; writes additionally require the user to explicitly
-approve `boards:write` on the consent page and have editor access to that
-board. Mutations are limited to canvas elements and use the same schema,
-revision checks, persistence, and live collaboration broadcast as other
+`draw_freehand`, `draw_connector`, `add_text`, `update_elements`,
+`delete_elements`, `get_presentation`, and `set_presentation`. Every call
+checks the user's current board role. Read tools require `boards:read`; writes
+additionally require the user to explicitly approve `boards:write` on the
+consent page and have editor access to that board. Mutations are limited to
+canvas elements and the board's slides, and use the same schema, revision checks, persistence, and live collaboration broadcast as other
 editor operations. Pass the current `baseRevision` from `get_board` and a
 stable `clientOperationId` per mutation; reuse that ID only when retrying the
 same operation. Conflicting revisions are returned as tool errors and require

@@ -107,6 +107,13 @@ its own for up to 30 days. After that, run **Authenticate** again.
 | `add_text` | Adds text: font size (8–200), family (sans, serif, mono, sketch, display, script), bold, italic and alignment; the box fits its lines |
 | `update_elements` | Changes position, size, colors, text and font of existing elements |
 | `delete_elements` | Deletes elements |
+| `get_presentation` | Reads the board's slides, in order, with their settings |
+| `set_presentation` | Adds, reorders, edits and removes slides, and sets auto-play and animation |
+
+A slide is a rectangle on the board: presenting it shows whatever is drawn
+inside it. To build a deck, ask Claude to draw each slide's content and then
+add a slide over it, for example: "Make a 5-slide deck about our Q1 roadmap
+on this board, with speaker notes."
 
 Claude reads the board before every change. If someone else edits the board
 at the same moment, Claude gets a conflict instead of overwriting their work.
