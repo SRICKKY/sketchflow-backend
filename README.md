@@ -208,8 +208,9 @@ For a cross-origin frontend, build the UI with
 so login can safely return to the MCP consent screen.
 
 The available tools are `list_boards`, `get_board`, `draw_shapes`,
-`draw_freehand`, `draw_connector`, `add_text`, `update_elements`, and
-`delete_elements`. Every call checks the user's current board role. Read tools
+`draw_freehand`, `draw_connector`, `add_text`, `update_elements`,
+`delete_elements`, `group_elements`, and `ungroup_elements`. Every call checks
+the user's current board role. Read tools
 require `boards:read`; writes additionally require the user to explicitly
 approve `boards:write` on the consent page and have editor access to that
 board. Mutations are limited to canvas elements and use the same schema,
