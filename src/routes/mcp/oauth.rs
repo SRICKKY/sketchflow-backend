@@ -15,11 +15,12 @@ use uuid::Uuid;
 
 use crate::{
     auth::session,
+    editor::store,
     error::{AppError, AppResult},
     state::AppState,
 };
 
-use super::{MCP_READ_SCOPE, MCP_WRITE_SCOPE};
+use super::{pro_required_message, MCP_READ_SCOPE, MCP_WRITE_SCOPE};
 
 const AUTHORIZATION_REQUEST_LIFETIME_MINUTES: i64 = 10;
 const AUTHORIZATION_CODE_LIFETIME_SECONDS: i64 = 60;
@@ -350,6 +351,47 @@ async fn authorize(
     let Some(user) = session::optional_current_user(&cookies, &state).await? else {
         return Ok(redirect_to_login(&state, &authorize_url(&state, &query)?)?.into_response());
     };
+    if !store::user_is_pro(&state.db, &user.id).await? {
+        tracing::info!(
+            subsystem = "mcp_oauth",
+            event = "oauth_pro_required",
+            client_id = %query.client_id,
+            "MCP authorization refused: plan is not Pro"
+        );
+        let cancel_url = oauth_redirect(
+            &query.redirect_uri,
+            &[
+                ("error", "access_denied"),
+                ("error_description", "SketchFlow MCP requires a Pro plan."),
+                ("state", &query.state),
+            ],
+        )?;
+        let pricing_url = format!(
+            "{}/payment",
+            state.config.frontend_base_url.trim_end_matches('/')
+        );
+        let mut response = (
+            StatusCode::FORBIDDEN,
+            Html(pro_required_page(
+                &client.client_name,
+                &pricing_url,
+                &cancel_url,
+            )),
+        )
+            .into_response();
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            "no-store".parse().expect("static header is valid"),
+        );
+        let csp = consent_page_csp(&query.redirect_uri)?;
+        response.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            csp.parse().map_err(|error| {
+                AppError::Internal(anyhow::anyhow!("invalid CSP header: {error}"))
+            })?,
+        );
+        return Ok(response);
+    }
 
     let request_id = Uuid::new_v4().simple().to_string();
     sqlx::query(
@@ -409,6 +451,28 @@ async fn authorize(
     Ok(response)
 }
 
+/// Shown instead of the consent screen when the signed-in user is not on Pro.
+fn pro_required_page(client_name: &str, pricing_url: &str, cancel_url: &str) -> String {
+    format!(
+        "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+         <title>SketchFlow Pro required</title>\
+         <style>body{{font:16px system-ui;max-width:38rem;margin:10vh auto;padding:0 1rem;color:#1c1917}}\
+         a.button{{display:inline-block;padding:.6rem 1rem;margin:1rem .5rem 0 0;border-radius:.5rem;\
+         background:#0f766e;color:#fff;text-decoration:none}}a.secondary{{background:none;color:#0f766e}}</style>\
+         <h1>MCP is a Pro feature</h1>\
+         <p><strong>{}</strong> wants access to your SketchFlow boards, but connecting AI clients \
+         through MCP needs SketchFlow Pro (monthly, annual, or lifetime).</p>\
+         <p>Upgrade, then connect the client again.</p>\
+         <a class=\"button\" href=\"{}\">Upgrade to Pro</a>\
+         <a class=\"button secondary\" href=\"{}\">Cancel</a>\
+         </html>",
+        html_escape(client_name),
+        html_escape(pricing_url),
+        html_escape(cancel_url),
+    )
+}
+
 /// Browsers apply `form-action` to the redirect that follows a form submit,
 /// so the consent form must also allow the client's (already validated)
 /// callback origin, or the code never reaches the client.
@@ -456,6 +520,11 @@ async fn consent(
         return Err(AppError::Forbidden("Invalid consent origin.".into()));
     }
     let user = session::require_current_user(&cookies, &state).await?;
+    if !store::user_is_pro(&state.db, &user.id).await? {
+        return Err(AppError::Forbidden(pro_required_message(
+            &state.config.frontend_base_url,
+        )));
+    }
     let mut tx = state.db.begin().await?;
     let pending = sqlx::query_as::<_, PendingAuthorization>(
         "SELECT client_id, redirect_uri, state, code_challenge, scopes
@@ -987,6 +1056,20 @@ mod tests {
         ));
         assert!(!supported_registration(None, Some(&strings(&["token"]))));
         assert!(!supported_registration(None, Some(&[])));
+    }
+
+    #[test]
+    fn pro_required_page_escapes_and_links_to_pricing() {
+        let page = pro_required_page(
+            "<Evil> client",
+            "https://sketchflow.online/payment",
+            "https://client.example/cb?error=access_denied&state=x",
+        );
+        assert!(page.contains("MCP is a Pro feature"));
+        assert!(page.contains("&lt;Evil&gt; client"));
+        assert!(page.contains("href=\"https://sketchflow.online/payment\""));
+        assert!(page.contains("error=access_denied&amp;state=x"));
+        assert!(!page.contains("<form"));
     }
 
     #[test]
