@@ -124,9 +124,12 @@ fn actual_builtins_remint_ids_and_bindings() {
         json!({"id":"shape","type":"rectangle","groupId":"group","frameId":"frame"}),
         json!({"id":"arrow","type":"arrow","groupId":"group","startBinding":{"elementId":"shape"}}),
         json!({"id":"frame","type":"frame"}),
+        json!({"id":"label","type":"text","containerId":"shape"}),
     ])
     .unwrap();
     assert_eq!(result[0]["groupId"], result[1]["groupId"]);
+    assert_eq!(result[1]["startBinding"]["elementId"], result[0]["id"]);
+    assert_eq!(result[3]["containerId"], result[0]["id"]);
     assert_eq!(result[0]["frameId"], result[2]["id"]);
     assert_eq!(result[1]["startBinding"]["elementId"], result[0]["id"]);
 }

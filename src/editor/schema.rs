@@ -8,6 +8,9 @@ use crate::error::AppError;
 
 pub const EMBED_URL_MAX: usize = 2048;
 const MERMAID_SOURCE_MAX: usize = 200_000;
+/// Limits for an icon's library details (`IconRef` in the UI).
+pub const ICON_ID_MAX: usize = 120;
+pub const ICON_PACK_MAX: usize = 40;
 pub const SVG_ELEMENT_FREE_MAX: usize = 250_000;
 pub const SVG_ELEMENT_PRO_MAX: usize = 1_000_000;
 #[cfg(test)]
@@ -197,6 +200,15 @@ fn binding(value: &Value, path: String) -> Check<Value> {
     obj.string("elementId", true, 1, None)?;
     obj.finite("focus")?;
     obj.one_of("side", false, BINDING_SIDES)?;
+    Ok(obj.finish())
+}
+
+/// Library details of an icon drawn as an `svg` element.
+fn icon_ref(value: &Value, path: String) -> Check<Value> {
+    let mut obj = Obj::new(value, path)?;
+    obj.string("id", true, 1, Some(ICON_ID_MAX))?;
+    obj.string("pack", true, 1, Some(ICON_PACK_MAX))?;
+    obj.one_of("color", true, &["official", "stroke"])?;
     Ok(obj.finish())
 }
 
@@ -413,6 +425,7 @@ pub fn element_with_svg_limit(value: &Value, path: &str, svg_element_max: usize)
                 false,
                 &["default", "neutral", "dark", "forest", "base"],
             )?;
+            obj.nested("icon", false, false, icon_ref)?;
         }
         _ => {
             return Err(format!(
@@ -662,6 +675,26 @@ mod tests {
 
         assert!(element_with_svg_limit(&value, "el", svg_element_limit(false)).is_err());
         assert!(element_with_svg_limit(&value, "el", svg_element_limit(true)).is_ok());
+    }
+
+    #[test]
+    fn keeps_icon_details_on_svg_elements() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><path d="M0 0h1"/></svg>"#;
+        let icon = json!({"id": "k8s/pod", "pack": "kubernetes", "color": "official", "extra": 1});
+        let parsed = element(&with("svg", json!({"svg": svg, "icon": icon})), "el").unwrap();
+        assert_eq!(parsed["icon"], json!({"id": "k8s/pod", "pack": "kubernetes", "color": "official"}));
+
+        let without = element(&with("svg", json!({"svg": svg})), "el").unwrap();
+        assert!(without.get("icon").is_none());
+
+        for bad in [
+            json!({"id": "", "pack": "kubernetes", "color": "official"}),
+            json!({"id": "k8s/pod", "pack": "kubernetes", "color": "pink"}),
+            json!({"id": "x".repeat(ICON_ID_MAX + 1), "pack": "generic", "color": "stroke"}),
+            json!(null),
+        ] {
+            assert!(element(&with("svg", json!({"svg": svg, "icon": bad})), "el").is_err());
+        }
     }
 
     #[test]

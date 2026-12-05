@@ -988,6 +988,11 @@ fn remint_elements(elements: Vec<Value>) -> AppResult<Vec<Value>> {
                 }
             }
         }
+        // Bound text (labels on shapes and icons) follows its container.
+        if let Some(old) = object.get("containerId").and_then(Value::as_str) {
+            let new_id = ids.get(old).cloned();
+            object.insert("containerId".into(), json!(new_id));
+        }
         if object.get("type").and_then(Value::as_str).is_none() {
             return Err(AppError::BadRequest("Invalid element type.".into()));
         }

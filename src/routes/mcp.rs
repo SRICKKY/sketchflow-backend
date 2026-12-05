@@ -1,5 +1,6 @@
 mod frames;
 mod groups;
+mod icons;
 mod image;
 pub mod oauth;
 mod presentation;
@@ -300,6 +301,12 @@ struct DrawConnectorInput {
     kind: ConnectorKind,
     start: PointInput,
     end: PointInput,
+    #[schemars(
+        description = "Optional id of the shape or icon the connector starts at. The start snaps to its edge facing the other end, and arrows stay attached when it moves."
+    )]
+    start_element_id: Option<String>,
+    #[schemars(description = "Optional id of the shape or icon the connector ends at, as for startElementId.")]
+    end_element_id: Option<String>,
     style: Option<ElementStyle>,
 }
 
@@ -713,7 +720,7 @@ impl McpServer {
 
     #[tool(
         name = "draw_connector",
-        description = "Create a line or arrow between two absolute canvas world-coordinate points."
+        description = "Create a line or arrow between two absolute canvas world-coordinate points. Pass startElementId and endElementId (ids from draw_shapes, add_icon or get_board) to join shapes or icons: the ends snap to their facing edges and arrows stay attached when they move."
     )]
     async fn draw_connector(
         &self,
@@ -732,6 +739,57 @@ impl McpServer {
             Err(denied) => return Ok(denied),
         };
         match draw_connector(&self.app, &principal, input).await {
+            Ok(result) => Ok(structured_result(result)),
+            Err(error) => Ok(tool_error(error)),
+        }
+    }
+
+    #[tool(
+        name = "search_icons",
+        description = "Search SketchFlow's icon library (Kubernetes icons and generic tech icons such as user, browser, server, database, cache, queue, load balancer, CDN, API, cloud and lock). Returns icon ids, names and packs to use with add_icon."
+    )]
+    async fn search_icons(
+        &self,
+        Parameters(input): Parameters<icons::SearchIconsInput>,
+        McpExtension(parts): McpExtension<Parts>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if let Err(denied) = self
+            .authorize_tool(
+                &parts,
+                MCP_READ_SCOPE,
+                "This authorization does not include boards:read.",
+            )
+            .await?
+        {
+            return Ok(denied);
+        }
+        match icons::search_icons(input) {
+            Ok(result) => Ok(structured_result(result)),
+            Err(error) => Ok(tool_error(error)),
+        }
+    }
+
+    #[tool(
+        name = "add_icon",
+        description = "Place an icon from the library (find ids with search_icons) on a board, with an optional label underneath. Returns elementId, which draw_connector accepts as startElementId or endElementId. Icons are 64x64 unless size is given."
+    )]
+    async fn add_icon(
+        &self,
+        Parameters(input): Parameters<icons::AddIconInput>,
+        McpExtension(parts): McpExtension<Parts>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let principal = match self
+            .authorize_tool(
+                &parts,
+                MCP_WRITE_SCOPE,
+                "Drawing requires the separate boards:write authorization.",
+            )
+            .await?
+        {
+            Ok(principal) => principal,
+            Err(denied) => return Ok(denied),
+        };
+        match icons::add_icon(&self.app, &principal, input).await {
             Ok(result) => Ok(structured_result(result)),
             Err(error) => Ok(tool_error(error)),
         }
@@ -1234,9 +1292,25 @@ async fn draw_connector(
     input: DrawConnectorInput,
 ) -> AppResult<Value> {
     require_mcp_write_access(app, principal, &input.board_id).await?;
+    let mut input = input;
     validate_point(&input.start)?;
     validate_point(&input.end)?;
     let snapshot = collaboration::load_snapshot(app, &input.board_id).await?;
+    let start_box = connector_target(&snapshot.elements, input.start_element_id.as_deref())?;
+    let end_box = connector_target(&snapshot.elements, input.end_element_id.as_deref())?;
+    // Each bound end faces the other end: its shape's centre, or its point.
+    let start_toward = end_box.map_or((input.end.x, input.end.y), |b| b.center());
+    let end_toward = start_box.map_or((input.start.x, input.start.y), |b| b.center());
+    let start_binding = start_box.map(|b| {
+        let (side, (x, y)) = b.attach_toward(start_toward);
+        input.start = PointInput { x, y };
+        side
+    });
+    let end_binding = end_box.map(|b| {
+        let (side, (x, y)) = b.attach_toward(end_toward);
+        input.end = PointInput { x, y };
+        side
+    });
     let kind = match input.kind {
         ConnectorKind::Line => "line",
         ConnectorKind::Arrow => "arrow",
@@ -1257,8 +1331,15 @@ async fn draw_connector(
     if kind == "arrow" {
         element.insert("startArrowhead".into(), json!("none"));
         element.insert("endArrowhead".into(), json!("arrow"));
-        element.insert("startBinding".into(), Value::Null);
-        element.insert("endBinding".into(), Value::Null);
+        let binding = |id: &Option<String>, side: Option<&str>| match (id, side) {
+            (Some(id), Some(side)) => json!({"elementId": id, "focus": 0.5, "side": side}),
+            _ => Value::Null,
+        };
+        element.insert(
+            "startBinding".into(),
+            binding(&input.start_element_id, start_binding),
+        );
+        element.insert("endBinding".into(), binding(&input.end_element_id, end_binding));
         element.insert("arrowType".into(), json!("elbow"));
         element.insert("routing".into(), json!("elbow"));
     }
@@ -1619,6 +1700,61 @@ async fn require_mcp_write_access(
     Ok(())
 }
 
+/// The box of a shape or icon a connector end attaches to.
+#[derive(Debug, Clone, Copy)]
+struct ConnectorTarget {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+impl ConnectorTarget {
+    fn center(&self) -> (f64, f64) {
+        (self.x + self.width / 2.0, self.y + self.height / 2.0)
+    }
+
+    /// The middle of the edge facing `toward`, as the editor's `attachPoint`.
+    fn attach_toward(&self, toward: (f64, f64)) -> (&'static str, (f64, f64)) {
+        let (cx, cy) = self.center();
+        let (dx, dy) = (toward.0 - cx, toward.1 - cy);
+        if dx.abs() * self.height >= dy.abs() * self.width {
+            if dx >= 0.0 {
+                ("e", (self.x + self.width, cy))
+            } else {
+                ("w", (self.x, cy))
+            }
+        } else if dy >= 0.0 {
+            ("s", (cx, self.y + self.height))
+        } else {
+            ("n", (cx, self.y))
+        }
+    }
+}
+
+fn connector_target(elements: &[Value], id: Option<&str>) -> AppResult<Option<ConnectorTarget>> {
+    let Some(id) = id else {
+        return Ok(None);
+    };
+    let element = elements
+        .iter()
+        .find(|element| element["id"].as_str() == Some(id))
+        .ok_or_else(|| AppError::BadRequest(format!("No element on this board has the id \"{id}\".")))?;
+    let kind = element["type"].as_str().unwrap_or_default();
+    if matches!(kind, "line" | "arrow" | "freehand" | "text") {
+        return Err(AppError::BadRequest(format!(
+            "Connectors attach to shapes, icons, images and frames, not to a {kind}."
+        )));
+    }
+    let number = |key: &str| element[key].as_f64().unwrap_or(0.0);
+    Ok(Some(ConnectorTarget {
+        x: number("x"),
+        y: number("y"),
+        width: number("width"),
+        height: number("height"),
+    }))
+}
+
 fn base_element(
     element_type: &str,
     x: f64,
@@ -1882,6 +2018,22 @@ mod tests {
 
     fn height(element: &Map<String, Value>) -> f64 {
         element.get("height").and_then(Value::as_f64).unwrap()
+    }
+
+    #[test]
+    fn connectors_attach_to_the_edge_facing_the_other_end() {
+        let elements = vec![
+            json!({"id": "a", "type": "svg", "x": 0.0, "y": 0.0, "width": 64.0, "height": 64.0}),
+            json!({"id": "t", "type": "text", "x": 0.0, "y": 0.0, "width": 10.0, "height": 10.0}),
+        ];
+        let target = connector_target(&elements, Some("a")).unwrap().unwrap();
+        assert_eq!(target.attach_toward((300.0, 40.0)), ("e", (64.0, 32.0)));
+        assert_eq!(target.attach_toward((-300.0, 0.0)), ("w", (0.0, 32.0)));
+        assert_eq!(target.attach_toward((20.0, 400.0)), ("s", (32.0, 64.0)));
+        assert_eq!(target.attach_toward((40.0, -200.0)), ("n", (32.0, 0.0)));
+        assert!(connector_target(&elements, None).unwrap().is_none());
+        assert!(connector_target(&elements, Some("missing")).is_err());
+        assert!(connector_target(&elements, Some("t")).is_err());
     }
 
     #[test]
