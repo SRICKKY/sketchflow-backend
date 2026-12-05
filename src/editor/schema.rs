@@ -371,6 +371,9 @@ pub fn element_with_svg_limit(value: &Value, path: &str, svg_element_max: usize)
             obj.nested("startBinding", true, true, binding)?;
             obj.nested("endBinding", true, true, binding)?;
             obj.one_of("routing", false, ROUTING)?;
+            // Set once the user bends the arrow; moving a bound shape then
+            // keeps the bend points instead of re-routing.
+            obj.boolean("manualRoute", false)?;
         }
         "freehand" => {
             obj.points("points", 1)?;
@@ -609,7 +612,7 @@ mod tests {
             with("line", json!({"points":[{"x":0,"y":0},{"x":1,"y":1}]})),
             with(
                 "arrow",
-                json!({"points":[{"x":0,"y":0},{"x":1,"y":1}],"startArrowhead":"none","endArrowhead":"arrow","arrowType":"elbow","routing":"elbow","startBinding":{"elementId":"a","focus":0.5,"side":"n"},"endBinding":null}),
+                json!({"points":[{"x":0,"y":0},{"x":1,"y":1}],"startArrowhead":"none","endArrowhead":"arrow","arrowType":"elbow","routing":"elbow","manualRoute":true,"startBinding":{"elementId":"a","focus":0.5,"side":"n"},"endBinding":null}),
             ),
             with(
                 "freehand",
