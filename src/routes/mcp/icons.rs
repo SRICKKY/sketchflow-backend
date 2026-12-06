@@ -51,6 +51,7 @@ fn pack_name(pack: &str) -> &str {
         "logos" => "Tech logos",
         "stickers" => "Stickers",
         "people" => "People",
+        "flags" => "Flags",
         other => other,
     }
 }
@@ -63,7 +64,7 @@ pub(super) struct SearchIconsInput {
     )]
     query: String,
     #[schemars(
-        description = "Only this pack: \"generic\" (tech, flow, business and UI icons), \"logos\" (brand logos such as PostgreSQL, Kafka or GitHub), \"stickers\" (emoji reactions such as thumbs up or party), \"people\" (hand-drawn personas and feelings) or \"kubernetes\"."
+        description = "Only this pack: \"generic\" (tech, flow, business and UI icons), \"logos\" (brand logos such as PostgreSQL, Kafka or GitHub), \"stickers\" (emoji reactions such as thumbs up or party), \"people\" (hand-drawn personas and feelings), \"flags\" (country and region flags) or \"kubernetes\"."
     )]
     pack: Option<String>,
     #[schemars(description = "Most results to return, 1-50. Defaults to 20.")]
@@ -229,7 +230,7 @@ pub(super) struct AddIconInput {
     )]
     label: Option<String>,
     #[schemars(
-        description = "Colour for icons that follow the stroke colour (tech icons and black logos), e.g. \"#1971c2\". Kubernetes icons, stickers, people and most logos keep their own colours."
+        description = "Colour for icons that follow the stroke colour (tech icons and black logos), e.g. \"#1971c2\". Kubernetes icons, stickers, people, flags and most logos keep their own colours."
     )]
     color: Option<String>,
 }
@@ -442,6 +443,28 @@ mod tests {
         assert!(search("happy", Some("people"), 5)
             .iter()
             .all(|icon| icon.pack == "people"));
+    }
+
+    #[test]
+    fn markers_flags_and_new_logos_are_searchable() {
+        assert_eq!(names("step 1")[0], "Number 1");
+        // "Ukraine" starts with "uk", and a name match outranks a search word.
+        assert_eq!(names("uk")[..2], ["Ukraine", "United Kingdom"]);
+        assert_eq!(names("britain")[0], "United Kingdom");
+        assert_eq!(names("gdpr")[0], "European Union");
+        assert_eq!(names("czech republic")[0], "Czechia");
+        assert_eq!(names("ivory coast")[0], "C\u{f4}te d'Ivoire");
+        assert_eq!(names("portugal")[0], "Portugal");
+        assert_eq!(names("linkerd")[0], "Linkerd");
+        assert_eq!(names("trino")[0], "Trino");
+        let eu = ICONS.iter().find(|icon| icon.id == "flags/eu").unwrap();
+        assert_eq!(pack_name(&eu.pack), "Flags");
+        // The stars are drawn with <use>, which must point inside the icon.
+        assert!(eu.svg.contains("<use href=\"#flags-eu__"));
+        assert_eq!(
+            icon_elements(eu, 0.0, 0.0, 64.0, None, None, 1, "op")[0]["icon"]["color"],
+            "official"
+        );
     }
 
     #[test]
