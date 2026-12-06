@@ -67,7 +67,7 @@ fn validate_profile_name(value: &str) -> AppResult<String> {
     Ok(name.to_string())
 }
 
-fn validate_new_password(value: &str) -> AppResult<()> {
+pub(crate) fn validate_new_password(value: &str) -> AppResult<()> {
     if value.encode_utf16().count() < 8 {
         return Err(AppError::BadRequest(
             "Password must be at least 8 characters.".to_string(),

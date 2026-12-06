@@ -39,6 +39,16 @@ pub struct AppConfig {
     pub plan_price_lifetime_minor: i64,
     pub checkout_currency: String,
     pub public_base_url: String,
+    /// `ses` sends through Amazon SES; `log` writes each email to the log
+    /// instead (local development); `off` drops it.
+    pub email_delivery: String,
+    pub email_from: String,
+    pub email_reply_to: Option<String>,
+    pub ses_region: Option<String>,
+    pub ses_access_key_id: Option<String>,
+    pub ses_secret_access_key: Option<String>,
+    pub ses_session_token: Option<String>,
+    pub ses_configuration_set: Option<String>,
 }
 
 fn env_var(key: &str, default: &str) -> String {
@@ -131,6 +141,16 @@ impl AppConfig {
                 .unwrap_or(3000000),
             checkout_currency: env_var("CHECKOUT_CURRENCY", "INR"),
             public_base_url: env_var("PUBLIC_BASE_URL", "http://localhost:8080"),
+            email_delivery: env_var("EMAIL_DELIVERY", "ses").trim().to_ascii_lowercase(),
+            email_from: env_var("EMAIL_FROM", "SketchFlow <help@sketchflow.online>"),
+            email_reply_to: env_option("EMAIL_REPLY_TO"),
+            ses_region: env_option("SES_REGION")
+                .or_else(|| env_option("AWS_REGION"))
+                .or_else(|| env_option("AWS_DEFAULT_REGION")),
+            ses_access_key_id: preferred_env("SES_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID"),
+            ses_secret_access_key: preferred_env("SES_SECRET_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY"),
+            ses_session_token: preferred_env("SES_SESSION_TOKEN", "AWS_SESSION_TOKEN"),
+            ses_configuration_set: env_option("SES_CONFIGURATION_SET"),
         }
     }
 

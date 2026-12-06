@@ -61,8 +61,12 @@ Compose reads optional `JWT_SECRET`, `JWT_SESSION_DAYS`, `FRONTEND_BASE_URL`,
 `PAYMENT_GATEWAY`, `PADDLE_ENV`, `PADDLE_API_KEY`, `PADDLE_CLIENT_TOKEN`,
 `PADDLE_WEBHOOK_SECRET`, `PADDLE_PRICE_ID_MONTHLY`, `PADDLE_PRICE_ID_YEARLY`,
 `PADDLE_PRICE_ID_LIFETIME`, `S3_BUCKET`, `S3_REGION`,
-`S3_PUBLIC_ENDPOINT_URL`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, and
-`RUST_LOG` values from your shell or backend `.env`. It deliberately ignores
+`S3_PUBLIC_ENDPOINT_URL`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`,
+`EMAIL_DELIVERY`, `EMAIL_FROM`, `EMAIL_REPLY_TO`, `SES_REGION`,
+`SES_ACCESS_KEY_ID`, `SES_SECRET_ACCESS_KEY`, and `RUST_LOG` values from your
+shell or backend `.env`. Compose defaults `EMAIL_DELIVERY` to `log`, so welcome
+and password reset emails (with their reset links) are written to the backend
+log instead of being sent. It deliberately ignores
 `DATABASE_URL` and
 `REDIS_URL` there and uses the local services instead. The Compose backend
 connects to Silo at `http://silo:9000`. The development database password,
@@ -406,3 +410,27 @@ This artifact is for x86_64 Linux instances, such as the EC2 T3 family. Check
 the instance architecture with `uname -m` before deployment. Keep runtime
 secrets in the EC2 environment; the build workflow does not require or upload
 the `.env` file. Deploy artifacts only from trusted workflow runs.
+
+## Email (Amazon SES)
+
+New accounts get a welcome email, and `/api/auth/password-reset/request` and
+`/api/auth/password-reset/confirm` implement password reset by email. Mail is
+sent through the SES v2 API from `EMAIL_FROM`
+(default `SketchFlow <help@sketchflow.online>`).
+
+For production:
+
+1. Verify the `sketchflow.online` domain (or `help@sketchflow.online`) as an
+   SES identity in `SES_REGION`, with DKIM, and request production access so
+   SES can send to any address. The domain is verified in Asia Pacific
+   (Sydney), so set `SES_REGION=ap-southeast-2`: without it the backend
+   falls back to `AWS_REGION`, where the domain may not be verified.
+2. Let the backend call `ses:SendEmail`: give the EC2 instance role
+   that permission, or set `SES_ACCESS_KEY_ID` / `SES_SECRET_ACCESS_KEY`.
+3. Set `EMAIL_DELIVERY=ses` (the default outside Compose) and
+   `FRONTEND_BASE_URL`, which reset links point at.
+
+Reset links work once and expire after 60 minutes. Only a SHA-256 hash of each
+token is stored, each account gets at most 3 reset emails an hour, and the
+request endpoint answers the same whether or not the email has an account.
+Completing a reset signs out every existing session.

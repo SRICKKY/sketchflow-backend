@@ -71,7 +71,15 @@ pub async fn optional_current_user(
         .bind(&claims.sub)
         .fetch_optional(&state.db)
         .await?;
-    Ok(user)
+    Ok(user.filter(|user| session_still_valid(user, claims.iat)))
+}
+
+/// False for a session issued before the user's sessions were revoked.
+/// Token times have whole-second precision, so a session issued in the same
+/// second as the revocation (the one a reset signs in with) stays valid.
+fn session_still_valid(user: &User, issued_at: i64) -> bool {
+    user.sessions_valid_after
+        .is_none_or(|valid_after| issued_at >= valid_after.timestamp())
 }
 
 /// Resolves the currently authenticated user, returning 401 if there is none.
