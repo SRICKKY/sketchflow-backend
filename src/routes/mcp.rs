@@ -746,7 +746,7 @@ impl McpServer {
 
     #[tool(
         name = "search_icons",
-        description = "Search SketchFlow's icon library: generic tech icons (user, browser, server, database, cache, queue, load balancer, CDN, API, cloud, lock…), brand logos for named technologies (PostgreSQL, Redis, Kafka, Docker, GitHub, Stripe…) and Kubernetes icons. Prefer a logo when the diagram names a specific product. Returns icon ids, names and packs to use with add_icon."
+        description = "Search SketchFlow's icon library: generic tech icons (user, browser, server, database, cache, queue, load balancer, CDN, API, cloud, lock…), flow and business icons (done, decision, idea, target, growth…), UI wireframe icons (dashboard, menu, table…), brand logos for named technologies (PostgreSQL, Redis, Kafka, Docker, GitHub, Stripe…), emoji stickers (thumbs up, party, warning…), hand-drawn people for personas and journeys (customer, developer, frustrated person…) and Kubernetes icons. Prefer a logo when the diagram names a specific product. Returns icon ids, names and packs to use with add_icon."
     )]
     async fn search_icons(
         &self,

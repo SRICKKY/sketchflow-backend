@@ -49,6 +49,8 @@ fn pack_name(pack: &str) -> &str {
         "kubernetes" => "Kubernetes",
         "generic" => "Tech",
         "logos" => "Tech logos",
+        "stickers" => "Stickers",
+        "people" => "People",
         other => other,
     }
 }
@@ -61,7 +63,7 @@ pub(super) struct SearchIconsInput {
     )]
     query: String,
     #[schemars(
-        description = "Only this pack: \"generic\" (tech icons), \"logos\" (brand logos such as PostgreSQL, Kafka or GitHub) or \"kubernetes\"."
+        description = "Only this pack: \"generic\" (tech, flow, business and UI icons), \"logos\" (brand logos such as PostgreSQL, Kafka or GitHub), \"stickers\" (emoji reactions such as thumbs up or party), \"people\" (hand-drawn personas and feelings) or \"kubernetes\"."
     )]
     pack: Option<String>,
     #[schemars(description = "Most results to return, 1-50. Defaults to 20.")]
@@ -227,7 +229,7 @@ pub(super) struct AddIconInput {
     )]
     label: Option<String>,
     #[schemars(
-        description = "Colour for icons that follow the stroke colour (tech icons and black logos), e.g. \"#1971c2\". Kubernetes icons and most logos keep their official colours."
+        description = "Colour for icons that follow the stroke colour (tech icons and black logos), e.g. \"#1971c2\". Kubernetes icons, stickers, people and most logos keep their own colours."
     )]
     color: Option<String>,
 }
@@ -423,6 +425,23 @@ mod tests {
         assert!(search("kafka", Some("logos"), 5)
             .iter()
             .all(|icon| icon.pack == "logos"));
+    }
+
+    #[test]
+    fn stickers_and_people_keep_their_colours_and_are_searchable() {
+        let colour = |id: &str| {
+            let icon = ICONS.iter().find(|icon| icon.id == id).unwrap();
+            icon_elements(icon, 0.0, 0.0, 64.0, None, None, 1, "op")[0]["icon"]["color"].clone()
+        };
+        assert_eq!(colour("stickers/1f389"), "official");
+        assert_eq!(colour("people/customer"), "official");
+        assert_eq!(names("customer")[0], "Customer");
+        assert!(search("party", Some("stickers"), 5)
+            .iter()
+            .any(|icon| icon.name == "Party"));
+        assert!(search("happy", Some("people"), 5)
+            .iter()
+            .all(|icon| icon.pack == "people"));
     }
 
     #[test]
