@@ -26,6 +26,8 @@ pub(super) struct Icon {
     pub category: String,
     pub name: String,
     pub keywords: Vec<String>,
+    /// "official" keeps the icon's own colours; "stroke" follows the stroke colour.
+    pub color: String,
     pub svg: String,
 }
 
@@ -42,15 +44,11 @@ const MAX_LABEL_CHARS: usize = 200;
 const DEFAULT_LIMIT: usize = 20;
 const MAX_LIMIT: usize = 50;
 
-/// Packs whose icons keep their own colours; the rest follow the stroke colour.
-fn keeps_own_colours(pack: &str) -> bool {
-    pack == "kubernetes"
-}
-
 fn pack_name(pack: &str) -> &str {
     match pack {
         "kubernetes" => "Kubernetes",
         "generic" => "Tech",
+        "logos" => "Tech logos",
         other => other,
     }
 }
@@ -62,7 +60,9 @@ pub(super) struct SearchIconsInput {
         description = "What to look for: a service, resource or thing, such as \"database\", \"load balancer\", \"pod\" or \"queue\". Several words must all match."
     )]
     query: String,
-    #[schemars(description = "Only this pack: \"generic\" (tech icons) or \"kubernetes\".")]
+    #[schemars(
+        description = "Only this pack: \"generic\" (tech icons), \"logos\" (brand logos such as PostgreSQL, Kafka or GitHub) or \"kubernetes\"."
+    )]
     pack: Option<String>,
     #[schemars(description = "Most results to return, 1-50. Defaults to 20.")]
     limit: Option<usize>,
@@ -111,41 +111,66 @@ fn subsequence_gap(needle: &str, haystack: &str) -> Option<usize> {
     Some(gaps)
 }
 
+/// Logos found only through their search words rank below generic icons, so
+/// "bucket" finds Object storage before MinIO while "minio" still finds MinIO.
+const LOGO_KEYWORD_PENALTY: i64 = 10;
+/// A whole word of a logo's name names the product: "kafka" is Apache Kafka.
+const LOGO_NAME_WORD_SCORE: i64 = 90;
+
 /// Same ranking as the editor's icon search (`features/icons/search.ts`).
 fn token_score(token: &str, icon: &Icon) -> i64 {
+    let (score, by_name) = match_score(token, icon);
+    if icon.pack != "logos" || score == 0 {
+        return score;
+    }
+    if !by_name {
+        return (score - LOGO_KEYWORD_PENALTY).max(1);
+    }
+    if score < LOGO_NAME_WORD_SCORE && words(&icon.name).iter().any(|w| w == token) {
+        return LOGO_NAME_WORD_SCORE;
+    }
+    score
+}
+
+/// The match score, and whether it came from the icon's name.
+fn match_score(token: &str, icon: &Icon) -> (i64, bool) {
     let name = icon.name.to_lowercase();
     let name_words = words(&name);
     let keywords: Vec<String> = icon.keywords.iter().map(|k| k.to_lowercase()).collect();
     if name == token {
-        return 100;
+        return (100, true);
     }
     if name.starts_with(token) {
-        return 80;
+        return (80, true);
     }
     if name_words.iter().any(|w| w.starts_with(token)) {
-        return 70;
+        return (70, true);
     }
     if keywords.iter().any(|k| k == token) {
-        return 75;
+        return (75, false);
     }
     if keywords.iter().any(|k| k.starts_with(token)) {
-        return 55;
+        return (55, false);
     }
-    if keywords.iter().flat_map(|k| words(k)).any(|w| w.starts_with(token)) {
-        return 45;
+    if keywords
+        .iter()
+        .flat_map(|k| words(k))
+        .any(|w| w.starts_with(token))
+    {
+        return (45, false);
     }
     if token.chars().count() < 3 {
-        return 0;
+        return (0, false);
     }
     if name.contains(token) {
-        return 40;
+        return (40, true);
     }
     if keywords.iter().any(|k| k.contains(token)) {
-        return 30;
+        return (30, false);
     }
     match subsequence_gap(token, &name) {
-        Some(gap) => (20 - gap as i64).max(5),
-        None => 0,
+        Some(gap) => ((20 - gap as i64).max(5), true),
+        None => (0, false),
     }
 }
 
@@ -174,7 +199,11 @@ pub(super) fn search<'a>(query: &str, pack: Option<&str>, limit: usize) -> Vec<&
             .then(a.name.len().cmp(&b.name.len()))
             .then(a.name.cmp(&b.name))
     });
-    scored.into_iter().take(limit).map(|(icon, _)| icon).collect()
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(icon, _)| icon)
+        .collect()
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -183,7 +212,9 @@ pub(super) struct AddIconInput {
     board_id: String,
     base_revision: i64,
     client_operation_id: String,
-    #[schemars(description = "Icon id from search_icons, such as \"generic/database\" or \"k8s/pod\".")]
+    #[schemars(
+        description = "Icon id from search_icons, such as \"generic/database\", \"logos/postgresql\" or \"k8s/pod\"."
+    )]
     icon_id: String,
     #[schemars(description = "Left edge of the icon in canvas world coordinates.")]
     x: f64,
@@ -191,10 +222,12 @@ pub(super) struct AddIconInput {
     y: f64,
     #[schemars(description = "Width and height, 16-1024. Defaults to 64.")]
     size: Option<f64>,
-    #[schemars(description = "Optional caption shown under the icon, such as \"orders-db\" (up to 200 characters).")]
+    #[schemars(
+        description = "Optional caption shown under the icon, such as \"orders-db\" (up to 200 characters)."
+    )]
     label: Option<String>,
     #[schemars(
-        description = "Colour for tech (generic) icons, e.g. \"#1971c2\". Kubernetes icons keep their official colours."
+        description = "Colour for icons that follow the stroke colour (tech icons and black logos), e.g. \"#1971c2\". Kubernetes icons and most logos keep their official colours."
     )]
     color: Option<String>,
 }
@@ -226,7 +259,7 @@ pub(super) fn icon_elements(
         json!({
             "id": icon.id,
             "pack": icon.pack,
-            "color": if keeps_own_colours(&icon.pack) { "official" } else { "stroke" },
+            "color": icon.color,
         }),
     );
     if let Some(color) = color {
@@ -264,7 +297,9 @@ pub(super) async fn add_icon(
     require_mcp_write_access(app, principal, &input.board_id).await?;
     let size = input.size.unwrap_or(DEFAULT_SIZE);
     if !size.is_finite() || !(16.0..=1024.0).contains(&size) {
-        return Err(AppError::BadRequest("Icon size must be between 16 and 1024.".into()));
+        return Err(AppError::BadRequest(
+            "Icon size must be between 16 and 1024.".into(),
+        ));
     }
     validate_geometry(input.x, input.y, size, size)?;
     let icon = ICONS
@@ -276,7 +311,11 @@ pub(super) async fn add_icon(
                 input.icon_id
             ))
         })?;
-    let label = input.label.as_deref().map(str::trim).filter(|label| !label.is_empty());
+    let label = input
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|label| !label.is_empty());
     if label.is_some_and(|label| label.chars().count() > MAX_LABEL_CHARS) {
         return Err(AppError::BadRequest(format!(
             "Labels can have up to {MAX_LABEL_CHARS} characters."
@@ -333,15 +372,26 @@ mod tests {
     use crate::editor::schema;
 
     fn names(query: &str) -> Vec<&'static str> {
-        search(query, None, 5).into_iter().map(|icon| icon.name.as_str()).collect()
+        search(query, None, 5)
+            .into_iter()
+            .map(|icon| icon.name.as_str())
+            .collect()
     }
 
     #[test]
     fn library_loads_and_every_icon_passes_the_canvas_schema() {
         assert!(ICONS.len() >= 100);
         for (index, icon) in ICONS.iter().enumerate() {
-            let elements =
-                icon_elements(icon, 0.0, 0.0, 64.0, Some("label"), None, 1, &format!("op-{index}"));
+            let elements = icon_elements(
+                icon,
+                0.0,
+                0.0,
+                64.0,
+                Some("label"),
+                None,
+                1,
+                &format!("op-{index}"),
+            );
             let values: Vec<Value> = elements.into_iter().map(Value::Object).collect();
             schema::elements_with_svg_limit(&values, "icon", schema::SVG_ELEMENT_FREE_MAX)
                 .unwrap_or_else(|error| panic!("{}: {error:?}", icon.id));
@@ -352,18 +402,47 @@ mod tests {
     fn search_ranks_like_the_editor() {
         assert_eq!(names("pod")[0], "Pod");
         assert_eq!(names("bucket")[0], "Object storage");
-        assert_eq!(names("redis")[0], "Cache");
+        // A named product finds its logo first, then the generic icon.
+        assert_eq!(names("redis")[..2], ["Redis", "Cache"]);
         assert_eq!(names("load balancer")[0], "Load balancer");
         assert_eq!(names("db"), vec!["Database"]);
         assert!(names("pod zebra").is_empty());
-        assert!(search("pod", Some("kubernetes"), 5).iter().all(|icon| icon.pack == "kubernetes"));
+        assert!(search("pod", Some("kubernetes"), 5)
+            .iter()
+            .all(|icon| icon.pack == "kubernetes"));
         assert!(search("statefulset", Some("generic"), 5).is_empty());
+    }
+
+    #[test]
+    fn logos_rank_below_generic_icons_unless_named() {
+        assert_eq!(names("bucket")[..2], ["Object storage", "MinIO"]);
+        assert_eq!(names("minio")[0], "MinIO");
+        assert_eq!(names("kafka")[0], "Apache Kafka");
+        assert_eq!(names("postgres")[0], "PostgreSQL");
+        assert_eq!(names("queue")[0], "Queue");
+        assert!(search("kafka", Some("logos"), 5)
+            .iter()
+            .all(|icon| icon.pack == "logos"));
+    }
+
+    #[test]
+    fn logos_keep_brand_colours_unless_too_dark_or_pale() {
+        let colour = |id: &str| {
+            let icon = ICONS.iter().find(|icon| icon.id == id).unwrap();
+            icon_elements(icon, 0.0, 0.0, 64.0, None, None, 1, "op")[0]["icon"]["color"].clone()
+        };
+        assert_eq!(colour("logos/postgresql"), "official");
+        assert_eq!(colour("logos/github"), "stroke");
+        assert_eq!(colour("logos/nextdotjs"), "stroke");
     }
 
     #[test]
     fn icons_keep_their_colours_or_follow_the_stroke() {
         let pod = ICONS.iter().find(|icon| icon.id == "k8s/pod").unwrap();
-        let db = ICONS.iter().find(|icon| icon.id == "generic/database").unwrap();
+        let db = ICONS
+            .iter()
+            .find(|icon| icon.id == "generic/database")
+            .unwrap();
         let pod_el = &icon_elements(pod, 0.0, 0.0, 64.0, None, None, 1, "a")[0];
         let db_el = &icon_elements(db, 0.0, 0.0, 64.0, None, Some("#1971c2"), 1, "b")[0];
         assert_eq!(pod_el["icon"]["color"], "official");
@@ -373,7 +452,10 @@ mod tests {
 
     #[test]
     fn a_label_is_bound_and_centred_under_the_icon() {
-        let db = ICONS.iter().find(|icon| icon.id == "generic/database").unwrap();
+        let db = ICONS
+            .iter()
+            .find(|icon| icon.id == "generic/database")
+            .unwrap();
         let elements = icon_elements(db, 100.0, 100.0, 64.0, Some("orders-db"), None, 1, "op");
         let (icon, label) = (&elements[0], &elements[1]);
         assert_eq!(label["containerId"], icon["id"]);
