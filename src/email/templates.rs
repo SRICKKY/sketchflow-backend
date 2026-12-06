@@ -13,7 +13,7 @@ const CANVAS: &str = "#f5faf8";
 const LINK: &str = "#0f766e";
 const SUPPORT: &str = "help@sketchflow.online";
 
-/// Sent once, after an account is created with email and password.
+/// Sent once, after an account is created with a password, Google or GitHub.
 pub fn welcome(to: &str, name: Option<&str>, dashboard_url: &str) -> Email {
     let greeting = greeting(name);
     let text = format!(
