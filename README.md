@@ -422,7 +422,9 @@ For production:
 
 1. Verify the `sketchflow.online` domain (or `help@sketchflow.online`) as an
    SES identity in `SES_REGION`, with DKIM, and request production access so
-   SES can send to any address.
+   SES can send to any address. The domain is verified in Asia Pacific
+   (Sydney), so set `SES_REGION=ap-southeast-2`: without it the backend
+   falls back to `AWS_REGION`, where the domain may not be verified.
 2. Let the backend call `ses:SendEmail`: give the EC2 instance role
    that permission, or set `SES_ACCESS_KEY_ID` / `SES_SECRET_ACCESS_KEY`.
 3. Set `EMAIL_DELIVERY=ses` (the default outside Compose) and

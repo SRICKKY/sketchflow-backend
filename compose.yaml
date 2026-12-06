@@ -35,7 +35,7 @@ services:
       EMAIL_DELIVERY: ${EMAIL_DELIVERY:-log}
       EMAIL_FROM: ${EMAIL_FROM:-SketchFlow <help@sketchflow.online>}
       EMAIL_REPLY_TO: ${EMAIL_REPLY_TO:-}
-      SES_REGION: ${SES_REGION:-us-east-1}
+      SES_REGION: ${SES_REGION:-ap-southeast-2}
       SES_ACCESS_KEY_ID: ${SES_ACCESS_KEY_ID:-}
       SES_SECRET_ACCESS_KEY: ${SES_SECRET_ACCESS_KEY:-}
       RUST_LOG: ${RUST_LOG:-sketchflow_backend=debug,tower_http=info}
