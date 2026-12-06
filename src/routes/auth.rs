@@ -419,8 +419,9 @@ pub async fn register(
     Ok(Json(AuthResponse { user: user.into() }))
 }
 
-/// Welcomes a new account. Sent in the background: registration succeeds
-/// whether or not the email goes out.
+/// Welcomes a new account, whether it signed up with a password, Google or
+/// GitHub. Sent in the background: sign-up succeeds whether or not the email
+/// goes out.
 fn send_welcome_email(state: &AppState, user: &User) {
     let dashboard = match frontend_url(state, "/dashboard") {
         Ok(url) => url,
@@ -659,7 +660,7 @@ pub async fn google_callback(
                 );
             }
         };
-    let user = match find_or_create_oauth_user(
+    let oauth_user = match find_or_create_oauth_user(
         &state,
         "google",
         &profile.sub,
@@ -670,7 +671,7 @@ pub async fn google_callback(
     )
     .await
     {
-        Ok(user) => user,
+        Ok(oauth_user) => oauth_user,
         Err(error) => {
             tracing::error!(
                 subsystem = "auth",
@@ -687,7 +688,11 @@ pub async fn google_callback(
             return google_error_redirect(&state, &oauth_state.mode, &oauth_state.return_to, code);
         }
     };
+    let OAuthUser { user, created } = oauth_user;
     session::set_session_cookie(&cookies, &state, &user.id)?;
+    if created {
+        send_welcome_email(&state, &user);
+    }
     tracing::info!(
         subsystem = "auth",
         event = "oauth_login_succeeded",
@@ -831,7 +836,7 @@ pub async fn github_callback(
             );
         }
     };
-    let user = match find_or_create_oauth_user(
+    let oauth_user = match find_or_create_oauth_user(
         &state,
         "github",
         &profile.id,
@@ -842,7 +847,7 @@ pub async fn github_callback(
     )
     .await
     {
-        Ok(user) => user,
+        Ok(oauth_user) => oauth_user,
         Err(error) => {
             tracing::error!(
                 subsystem = "auth",
@@ -859,7 +864,11 @@ pub async fn github_callback(
             return github_error_redirect(&state, &oauth_state.mode, &oauth_state.return_to, code);
         }
     };
+    let OAuthUser { user, created } = oauth_user;
     session::set_session_cookie(&cookies, &state, &user.id)?;
+    if created {
+        send_welcome_email(&state, &user);
+    }
     tracing::info!(
         subsystem = "auth",
         event = "oauth_login_succeeded",
@@ -1178,18 +1187,13 @@ fn verified_primary_github_email(emails: Vec<GithubEmail>) -> Option<String> {
         })
 }
 
-async fn find_or_create_oauth_user(
-    state: &AppState,
+/// The user already linked to this Google or GitHub account, if any.
+async fn linked_user(
+    connection: &mut sqlx::PgConnection,
     provider: &str,
     provider_account_id: &str,
-    email: &str,
-    name: Option<&str>,
-    image: Option<&str>,
-    provider_name: &str,
-) -> AppResult<User> {
-    let email = normalize_email(email);
-    let mut transaction = state.db.begin().await?;
-    if let Some(user) = sqlx::query_as::<_, User>(
+) -> AppResult<Option<User>> {
+    Ok(sqlx::query_as::<_, User>(
         r#"
         SELECT users.*
         FROM users
@@ -1200,11 +1204,34 @@ async fn find_or_create_oauth_user(
     )
     .bind(provider)
     .bind(provider_account_id)
-    .fetch_optional(&mut *transaction)
-    .await?
-    {
+    .fetch_optional(connection)
+    .await?)
+}
+
+/// The user behind a Google or GitHub sign-in, and whether this sign-in
+/// created their account (and so should welcome them).
+struct OAuthUser {
+    user: User,
+    created: bool,
+}
+
+async fn find_or_create_oauth_user(
+    state: &AppState,
+    provider: &str,
+    provider_account_id: &str,
+    email: &str,
+    name: Option<&str>,
+    image: Option<&str>,
+    provider_name: &str,
+) -> AppResult<OAuthUser> {
+    let email = normalize_email(email);
+    let mut transaction = state.db.begin().await?;
+    if let Some(user) = linked_user(&mut transaction, provider, provider_account_id).await? {
         transaction.commit().await?;
-        return Ok(user);
+        return Ok(OAuthUser {
+            user,
+            created: false,
+        });
     }
 
     let existing_user = sqlx::query_scalar::<_, String>("SELECT id FROM users WHERE email = $1")
@@ -1212,6 +1239,15 @@ async fn find_or_create_oauth_user(
         .fetch_optional(&mut *transaction)
         .await?;
     if existing_user.is_some() {
+        // Another sign-in for the same account may have created it since the
+        // lookup above; that is a returning sign-in, not a taken email.
+        if let Some(user) = linked_user(&mut transaction, provider, provider_account_id).await? {
+            transaction.commit().await?;
+            return Ok(OAuthUser {
+                user,
+                created: false,
+            });
+        }
         return Err(AppError::Conflict(
             "An account with this email already exists.".to_string(),
         ));
@@ -1234,22 +1270,13 @@ async fn find_or_create_oauth_user(
     .fetch_optional(&mut *transaction)
     .await?;
     let Some(user) = user else {
-        let concurrently_linked_user = sqlx::query_as::<_, User>(
-            r#"
-            SELECT users.*
-            FROM users
-            JOIN accounts ON accounts.user_id = users.id
-            WHERE accounts.provider = $1
-              AND accounts.provider_account_id = $2
-            "#,
-        )
-        .bind(provider)
-        .bind(provider_account_id)
-        .fetch_optional(&mut *transaction)
-        .await?;
-        if let Some(user) = concurrently_linked_user {
+        // Another sign-in for the same account won the race and created it.
+        if let Some(user) = linked_user(&mut transaction, provider, provider_account_id).await? {
             transaction.commit().await?;
-            return Ok(user);
+            return Ok(OAuthUser {
+                user,
+                created: false,
+            });
         }
         return Err(AppError::Conflict(
             "An account with this email already exists.".to_string(),
@@ -1281,7 +1308,10 @@ async fn find_or_create_oauth_user(
         )));
     }
     transaction.commit().await?;
-    Ok(user)
+    Ok(OAuthUser {
+        user,
+        created: true,
+    })
 }
 
 #[cfg(test)]
@@ -1386,5 +1416,78 @@ mod oauth_tests {
         }];
 
         assert_eq!(verified_primary_github_email(emails), None);
+    }
+
+    /// Only the sign-in that creates an account is welcomed: a returning
+    /// sign-in, the loser of two simultaneous first sign-ins, and a refused
+    /// sign-up (email already taken) are not.
+    #[tokio::test]
+    #[ignore = "requires explicit loopback DASHBOARD_TEST_DATABASE_URL ending in _test"]
+    async fn oauth_sign_in_reports_only_new_accounts_as_created() {
+        use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+        use std::{str::FromStr, sync::Arc};
+
+        let url =
+            std::env::var("DASHBOARD_TEST_DATABASE_URL").expect("set DASHBOARD_TEST_DATABASE_URL");
+        let options = PgConnectOptions::from_str(&url).unwrap();
+        assert!(matches!(
+            options.get_host(),
+            "127.0.0.1" | "localhost" | "::1"
+        ));
+        assert!(options.get_database().unwrap().ends_with("_test"));
+        let admin = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.clone())
+            .await
+            .unwrap();
+        let schema = format!("oauth_test_{}", Uuid::new_v4().simple());
+        sqlx::query(&format!("CREATE SCHEMA {schema}"))
+            .execute(&admin)
+            .await
+            .unwrap();
+        let db = PgPoolOptions::new()
+            .max_connections(4)
+            .connect_with(options.options([("search_path", schema.as_str())]))
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+        let state = AppState {
+            db: db.clone(),
+            config: Arc::new(crate::config::AppConfig::from_env()),
+            collaboration: crate::routes::collaboration::CollaborationHub::default(),
+            cache: crate::cache::RedisCache::default(),
+        };
+        let sign_in = |provider: &'static str, id: &'static str, email: &'static str| {
+            let state = state.clone();
+            async move {
+                find_or_create_oauth_user(&state, provider, id, email, Some("Ada"), None, provider)
+                    .await
+            }
+        };
+
+        let first = sign_in("google", "g-1", "ada@test.invalid").await.unwrap();
+        assert!(first.created);
+        let again = sign_in("google", "g-1", "Ada@Test.invalid").await.unwrap();
+        assert!(!again.created);
+        assert_eq!(again.user.id, first.user.id);
+
+        // Another provider with an email that already has an account is refused.
+        let taken = sign_in("github", "gh-1", "ada@test.invalid").await;
+        assert!(matches!(taken, Err(AppError::Conflict(_))));
+
+        // Two first sign-ins at once: one account, welcomed once.
+        let (a, b) = tokio::join!(
+            sign_in("github", "gh-2", "grace@test.invalid"),
+            sign_in("github", "gh-2", "grace@test.invalid")
+        );
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert_eq!(a.user.id, b.user.id);
+        assert_eq!([a.created, b.created].iter().filter(|c| **c).count(), 1);
+
+        db.close().await;
+        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+            .execute(&admin)
+            .await
+            .unwrap();
     }
 }
