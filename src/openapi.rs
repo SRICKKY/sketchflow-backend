@@ -2,7 +2,7 @@ use utoipa::OpenApi;
 use utoipa_swagger_ui::SwaggerUi;
 
 use crate::routes::{
-    auth, billing, collaboration, health, invoices, notifications, profile, uploads,
+    auth, billing, collaboration, health, invoices, notifications, password_reset, profile, uploads,
 };
 
 /// Aggregated OpenAPI document for the SketchFlow backend. Each module's
@@ -36,6 +36,8 @@ use crate::routes::{
         auth::github_callback,
         auth::logout,
         auth::get_session,
+        password_reset::request_password_reset,
+        password_reset::confirm_password_reset,
         billing::billing_overview,
         billing::annual_upgrade_quote,
         billing::lifetime_upgrade_quote,
@@ -66,6 +68,9 @@ use crate::routes::{
         auth::AuthResponse,
         auth::SessionResponse,
         auth::LogoutResponse,
+        password_reset::PasswordResetRequest,
+        password_reset::PasswordResetRequestResponse,
+        password_reset::PasswordResetConfirm,
         billing::CreateOrderRequest,
         billing::CreateOrderResponse,
         billing::BillingOverviewResponse,

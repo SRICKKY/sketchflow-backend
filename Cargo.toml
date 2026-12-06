@@ -82,3 +82,4 @@ aws-credential-types = "=1.2.10"
 aws-sdk-s3 = { version = "=1.100.0", default-features = false, features = ["rt-tokio", "rustls"] }
 imagesize = "0.15.0"
 url = "2"
+aws-sdk-sesv2 = { version = "=1.100.0", default-features = false, features = ["rt-tokio", "rustls"] }

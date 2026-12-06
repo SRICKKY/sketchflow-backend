@@ -6,6 +6,7 @@ mod cache;
 mod config;
 mod db;
 mod editor;
+mod email;
 mod error;
 mod extract;
 mod models;
@@ -190,6 +191,14 @@ async fn main() {
         .route(
             "/api/auth/github/callback",
             get(routes::auth::github_callback),
+        )
+        .route(
+            "/api/auth/password-reset/request",
+            post(routes::password_reset::request_password_reset),
+        )
+        .route(
+            "/api/auth/password-reset/confirm",
+            post(routes::password_reset::confirm_password_reset),
         )
         .route("/api/auth/logout", post(routes::auth::logout))
         .route("/api/auth/session", get(routes::auth::get_session))

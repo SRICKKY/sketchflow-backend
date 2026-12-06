@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use crate::{
     auth::{password, session},
+    email,
     error::{AppError, AppResult},
     extract::AppJson,
     models::{PublicUser, User},
@@ -134,7 +135,7 @@ struct GithubUserInfo {
     avatar_url: Option<String>,
 }
 
-fn normalize_email(email: &str) -> String {
+pub(crate) fn normalize_email(email: &str) -> String {
     email.trim().to_lowercase()
 }
 
@@ -233,7 +234,7 @@ fn verify_oauth_state(value: &str, secret: &str) -> Option<OAuthState> {
     Some(state)
 }
 
-fn frontend_url(state: &AppState, path: &str) -> AppResult<Url> {
+pub(crate) fn frontend_url(state: &AppState, path: &str) -> AppResult<Url> {
     let base = Url::parse(&state.config.frontend_base_url).map_err(|error| {
         AppError::Internal(anyhow::anyhow!("invalid FRONTEND_BASE_URL: {error}"))
     })?;
@@ -246,14 +247,12 @@ fn frontend_url(state: &AppState, path: &str) -> AppResult<Url> {
             "FRONTEND_BASE_URL must be an HTTP(S) origin"
         )));
     }
-    let url = base.join(path).map_err(|error| {
-        AppError::Internal(anyhow::anyhow!(
-            "invalid Google OAuth redirect path: {error}"
-        ))
-    })?;
+    let url = base
+        .join(path)
+        .map_err(|error| AppError::Internal(anyhow::anyhow!("invalid frontend path: {error}")))?;
     if url.origin() != base.origin() {
         return Err(AppError::Internal(anyhow::anyhow!(
-            "Google OAuth redirect must stay on FRONTEND_BASE_URL"
+            "frontend link must stay on FRONTEND_BASE_URL"
         )));
     }
     Ok(url)
@@ -415,8 +414,23 @@ pub async fn register(
     .await?;
 
     session::set_session_cookie(&cookies, &state, &user.id)?;
+    send_welcome_email(&state, &user);
 
     Ok(Json(AuthResponse { user: user.into() }))
+}
+
+/// Welcomes a new account. Sent in the background: registration succeeds
+/// whether or not the email goes out.
+fn send_welcome_email(state: &AppState, user: &User) {
+    let dashboard = match frontend_url(state, "/dashboard") {
+        Ok(url) => url,
+        Err(error) => {
+            tracing::error!(subsystem = "email", error = %error, "Welcome email skipped");
+            return;
+        }
+    };
+    let message = email::welcome(&user.email, user.name.as_deref(), dashboard.as_str());
+    email::send_in_background(state.config.clone(), message, "welcome");
 }
 
 /// Sign in with email + password.
