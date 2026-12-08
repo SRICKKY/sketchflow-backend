@@ -1,9 +1,12 @@
+mod fonts;
 mod frames;
 mod groups;
 mod icons;
 mod image;
 pub mod oauth;
+mod ops;
 mod presentation;
+mod render;
 
 use std::{sync::Arc, time::Duration};
 
@@ -234,7 +237,7 @@ struct GetBoardInput {
     limit: Option<usize>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum ShapeKind {
     Rectangle,
@@ -242,7 +245,7 @@ enum ShapeKind {
     Diamond,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ElementStyle {
     stroke_color: Option<String>,
@@ -275,7 +278,7 @@ struct DrawShapesInput {
     shapes: Vec<ShapeInput>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PointInput {
     x: f64,
@@ -305,12 +308,14 @@ struct DrawConnectorInput {
         description = "Optional id of the shape or icon the connector starts at. The start snaps to its edge facing the other end, and arrows stay attached when it moves."
     )]
     start_element_id: Option<String>,
-    #[schemars(description = "Optional id of the shape or icon the connector ends at, as for startElementId.")]
+    #[schemars(
+        description = "Optional id of the shape or icon the connector ends at, as for startElementId."
+    )]
     end_element_id: Option<String>,
     style: Option<ElementStyle>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum ConnectorKind {
     Line,
@@ -468,9 +473,12 @@ impl TextAlign {
     }
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct UpdateElementInput {
+    #[schemars(
+        description = "ID of the element to change. In apply_operations, also a ref from an earlier op."
+    )]
     id: String,
     x: Option<f64>,
     y: Option<f64>,
@@ -613,7 +621,7 @@ impl McpServer {
 
     #[tool(
         name = "get_board",
-        description = "Read a board snapshot and revision. Elements are paginated; pass base_revision from this result when writing."
+        description = "Read a board snapshot and revision. Elements are paginated; pass base_revision from this result when writing. To see the board as an image, use render_board."
     )]
     async fn get_board(
         &self,
@@ -635,6 +643,48 @@ impl McpServer {
             Ok(snapshot) => {
                 audit_read(&principal, "get_board", snapshot["boardId"].as_str());
                 Ok(structured_result(snapshot))
+            }
+            Err(error) => Ok(tool_error(error)),
+        }
+    }
+
+    #[tool(
+        name = "render_board",
+        description = "Draw a board, or part of it, as a PNG image so you can check a diagram after drawing it. Defaults to the whole drawing with padding, scaled to at most 2048 pixels on the long side. Pass region (world coordinates) or elementIds to zoom in, and debug: true to overlay each element's bounding box and ID. The text part of the result gives the region, scale and revision drawn."
+    )]
+    async fn render_board(
+        &self,
+        Parameters(input): Parameters<render::RenderBoardInput>,
+        McpExtension(parts): McpExtension<Parts>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let principal = match self
+            .authorize_tool(
+                &parts,
+                MCP_READ_SCOPE,
+                "This authorization does not include boards:read.",
+            )
+            .await?
+        {
+            Ok(principal) => principal,
+            Err(denied) => return Ok(denied),
+        };
+        match render::render_board(&self.app, &principal, input).await {
+            Ok(rendered) => {
+                audit_read(
+                    &principal,
+                    "render_board",
+                    rendered.summary["boardId"].as_str(),
+                );
+                Ok(CallToolResult::success(vec![
+                    ContentBlock::image(
+                        base64::Engine::encode(
+                            &base64::engine::general_purpose::STANDARD,
+                            &rendered.png,
+                        ),
+                        "image/png",
+                    ),
+                    ContentBlock::text(rendered.summary.to_string()),
+                ]))
             }
             Err(error) => Ok(tool_error(error)),
         }
@@ -667,8 +717,34 @@ impl McpServer {
     }
 
     #[tool(
+        name = "apply_operations",
+        description = "Apply many drawing operations in one atomic call: one revision bump, all or nothing. Each op has an \"op\" kind: shape, text, icon, connector, freehand, frame, image, update, delete, group or ungroup, with the same fields as the matching single tool. Give created elements a \"ref\" and use it in later ops wherever an element ID goes (connector from/to, update id, delete/group ids), so a whole diagram needs one call. Using a ref before the op that defines it is an error. On failure nothing is saved and the error names the failing op, as ops[i]. The result has revision, refs ({ref: elementId}) and one entry per op in results. Example ops: [{\"op\":\"shape\",\"ref\":\"kafka\",\"x\":320,\"y\":200,\"w\":180,\"h\":90}, {\"op\":\"shape\",\"ref\":\"flink\",\"x\":600,\"y\":200,\"w\":180,\"h\":90}, {\"op\":\"connector\",\"from\":\"kafka\",\"to\":\"flink\"}]. Check the result with render_board."
+    )]
+    async fn apply_operations(
+        &self,
+        Parameters(input): Parameters<ops::ApplyOperationsInput>,
+        McpExtension(parts): McpExtension<Parts>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let principal = match self
+            .authorize_tool(
+                &parts,
+                MCP_WRITE_SCOPE,
+                "Drawing requires the separate boards:write authorization.",
+            )
+            .await?
+        {
+            Ok(principal) => principal,
+            Err(denied) => return Ok(denied),
+        };
+        match apply_operations(&self.app, &principal, input).await {
+            Ok(result) => Ok(structured_result(result)),
+            Err(error) => Ok(tool_error(error)),
+        }
+    }
+
+    #[tool(
         name = "draw_shapes",
-        description = "Create rectangle, ellipse, or diamond elements on a board. Coordinates are canvas world coordinates."
+        description = "Create rectangle, ellipse, or diamond elements on a board. Coordinates are canvas world coordinates. To draw a whole diagram (shapes, text, icons, connectors, frames) in one call, use apply_operations."
     )]
     async fn draw_shapes(
         &self,
@@ -1158,60 +1234,61 @@ async fn get_board_snapshot(
     }))
 }
 
+/// Runs a single-operation tool's operations and returns the batch result,
+/// with errors exactly as the tool reported them before batching existed.
+async fn run_single(
+    app: &AppState,
+    principal: &McpPrincipal,
+    (board_id, base_revision, client_operation_id): (&str, i64, &str),
+    tool: &'static str,
+    ops: Vec<ops::Operation>,
+) -> AppResult<ops::Outcome> {
+    ops::run(
+        app,
+        principal,
+        board_id,
+        base_revision,
+        client_operation_id,
+        tool,
+        ops,
+    )
+    .await
+    .map_err(ops::RunError::into_single)
+}
+
 async fn draw_shapes(
     app: &AppState,
     principal: &McpPrincipal,
     input: DrawShapesInput,
 ) -> AppResult<Value> {
-    require_mcp_write_access(app, principal, &input.board_id).await?;
     if input.shapes.is_empty() || input.shapes.len() > MAX_DRAW_ELEMENTS {
         return Err(AppError::BadRequest(format!(
             "Provide between 1 and {MAX_DRAW_ELEMENTS} shapes."
         )));
     }
-    let existing = collaboration::load_snapshot(app, &input.board_id).await?;
-    let mut z_index = next_z_index(&existing.elements);
-    let mut elements = Vec::with_capacity(input.shapes.len());
-    for (index, shape) in input.shapes.into_iter().enumerate() {
-        validate_geometry(shape.x, shape.y, shape.width, shape.height)?;
-        if shape.width <= 0.0 || shape.height <= 0.0 {
-            return Err(AppError::BadRequest(
-                "Shape width and height must be positive.".into(),
-            ));
-        }
-        let element_type = match shape.shape {
-            ShapeKind::Rectangle => "rectangle",
-            ShapeKind::Ellipse => "ellipse",
-            ShapeKind::Diamond => "diamond",
-        };
-        let mut element = base_element(
-            element_type,
-            shape.x,
-            shape.y,
-            shape.width,
-            shape.height,
-            z_index,
-        );
-        assign_mcp_identity(&mut element, &input.client_operation_id, index);
-        if let Some(z_index) = preserved_z_index(&existing.elements, &element) {
-            element.insert("zIndex".into(), json!(z_index));
-        }
-        apply_style(&mut element, shape.style);
-        elements.push(Value::Object(element));
-        z_index += 1;
-    }
-    frames::attach_new(&existing.elements, &mut elements);
-    apply_mcp_batch(
-        app,
-        principal,
-        &input.board_id,
-        "draw_shapes",
-        &input.client_operation_id,
+    let shapes = input
+        .shapes
+        .into_iter()
+        .map(|shape| {
+            ops::Operation::Shape(ops::ShapeOp {
+                reference: None,
+                shape: Some(shape.shape),
+                x: shape.x,
+                y: shape.y,
+                width: shape.width,
+                height: shape.height,
+                style: shape.style,
+            })
+        })
+        .collect();
+    let key = (
+        input.board_id.as_str(),
         input.base_revision,
-        elements,
-        Vec::new(),
-    )
-    .await
+        input.client_operation_id.as_str(),
+    );
+    Ok(run_single(app, principal, key, "draw_shapes", shapes)
+        .await?
+        .result)
 }
 
 async fn draw_freehand(
@@ -1219,71 +1296,19 @@ async fn draw_freehand(
     principal: &McpPrincipal,
     input: DrawFreehandInput,
 ) -> AppResult<Value> {
-    require_mcp_write_access(app, principal, &input.board_id).await?;
-    if input.points.len() < 2 || input.points.len() > 500 {
-        return Err(AppError::BadRequest(
-            "A freehand stroke requires between 2 and 500 points.".into(),
-        ));
-    }
-    for point in &input.points {
-        validate_point(point)?;
-    }
-    let min_x = input
-        .points
-        .iter()
-        .map(|point| point.x)
-        .fold(f64::INFINITY, f64::min);
-    let min_y = input
-        .points
-        .iter()
-        .map(|point| point.y)
-        .fold(f64::INFINITY, f64::min);
-    let max_x = input
-        .points
-        .iter()
-        .map(|point| point.x)
-        .fold(f64::NEG_INFINITY, f64::max);
-    let max_y = input
-        .points
-        .iter()
-        .map(|point| point.y)
-        .fold(f64::NEG_INFINITY, f64::max);
-    let points: Vec<Value> = input
-        .points
-        .iter()
-        .map(|point| json!({"x": point.x - min_x, "y": point.y - min_y}))
-        .collect();
-    let width = (max_x - min_x).max(1.0);
-    let height = (max_y - min_y).max(1.0);
-    validate_geometry(min_x, min_y, width, height)?;
-    let snapshot = collaboration::load_snapshot(app, &input.board_id).await?;
-    let mut element = base_element(
-        "freehand",
-        min_x,
-        min_y,
-        width,
-        height,
-        next_z_index(&snapshot.elements),
-    );
-    assign_mcp_identity(&mut element, &input.client_operation_id, 0);
-    if let Some(z_index) = preserved_z_index(&snapshot.elements, &element) {
-        element.insert("zIndex".into(), json!(z_index));
-    }
-    element.insert("points".into(), Value::Array(points));
-    apply_style(&mut element, input.style);
-    let mut upserts = vec![Value::Object(element)];
-    frames::attach_new(&snapshot.elements, &mut upserts);
-    apply_mcp_batch(
-        app,
-        principal,
-        &input.board_id,
-        "draw_freehand",
-        &input.client_operation_id,
+    let op = ops::Operation::Freehand(ops::FreehandOp {
+        reference: None,
+        points: input.points,
+        style: input.style,
+    });
+    let key = (
+        input.board_id.as_str(),
         input.base_revision,
-        upserts,
-        Vec::new(),
-    )
-    .await
+        input.client_operation_id.as_str(),
+    );
+    Ok(run_single(app, principal, key, "draw_freehand", vec![op])
+        .await?
+        .result)
 }
 
 async fn draw_connector(
@@ -1291,72 +1316,23 @@ async fn draw_connector(
     principal: &McpPrincipal,
     input: DrawConnectorInput,
 ) -> AppResult<Value> {
-    require_mcp_write_access(app, principal, &input.board_id).await?;
-    let mut input = input;
-    validate_point(&input.start)?;
-    validate_point(&input.end)?;
-    let snapshot = collaboration::load_snapshot(app, &input.board_id).await?;
-    let start_box = connector_target(&snapshot.elements, input.start_element_id.as_deref())?;
-    let end_box = connector_target(&snapshot.elements, input.end_element_id.as_deref())?;
-    // Each bound end faces the other end: its shape's centre, or its point.
-    let start_toward = end_box.map_or((input.end.x, input.end.y), |b| b.center());
-    let end_toward = start_box.map_or((input.start.x, input.start.y), |b| b.center());
-    let start_binding = start_box.map(|b| {
-        let (side, (x, y)) = b.attach_toward(start_toward);
-        input.start = PointInput { x, y };
-        side
+    let op = ops::Operation::Connector(ops::ConnectorOp {
+        reference: None,
+        kind: Some(input.kind),
+        from: input.start_element_id,
+        to: input.end_element_id,
+        start: Some(input.start),
+        end: Some(input.end),
+        style: input.style,
     });
-    let end_binding = end_box.map(|b| {
-        let (side, (x, y)) = b.attach_toward(end_toward);
-        input.end = PointInput { x, y };
-        side
-    });
-    let kind = match input.kind {
-        ConnectorKind::Line => "line",
-        ConnectorKind::Arrow => "arrow",
-    };
-    let x = input.start.x.min(input.end.x);
-    let y = input.start.y.min(input.end.y);
-    let width = (input.end.x - input.start.x).abs().max(1.0);
-    let height = (input.end.y - input.start.y).abs().max(1.0);
-    validate_geometry(x, y, width, height)?;
-    let mut element = base_element(kind, x, y, width, height, next_z_index(&snapshot.elements));
-    assign_mcp_identity(&mut element, &input.client_operation_id, 0);
-    if let Some(z_index) = preserved_z_index(&snapshot.elements, &element) {
-        element.insert("zIndex".into(), json!(z_index));
-    }
-    let start_point = json!({"x": input.start.x - x, "y": input.start.y - y});
-    let end_point = json!({"x": input.end.x - x, "y": input.end.y - y});
-    element.insert("points".into(), json!([start_point, end_point]));
-    if kind == "arrow" {
-        element.insert("startArrowhead".into(), json!("none"));
-        element.insert("endArrowhead".into(), json!("arrow"));
-        let binding = |id: &Option<String>, side: Option<&str>| match (id, side) {
-            (Some(id), Some(side)) => json!({"elementId": id, "focus": 0.5, "side": side}),
-            _ => Value::Null,
-        };
-        element.insert(
-            "startBinding".into(),
-            binding(&input.start_element_id, start_binding),
-        );
-        element.insert("endBinding".into(), binding(&input.end_element_id, end_binding));
-        element.insert("arrowType".into(), json!("elbow"));
-        element.insert("routing".into(), json!("elbow"));
-    }
-    apply_style(&mut element, input.style);
-    let mut upserts = vec![Value::Object(element)];
-    frames::attach_new(&snapshot.elements, &mut upserts);
-    apply_mcp_batch(
-        app,
-        principal,
-        &input.board_id,
-        "draw_connector",
-        &input.client_operation_id,
+    let key = (
+        input.board_id.as_str(),
         input.base_revision,
-        upserts,
-        Vec::new(),
-    )
-    .await
+        input.client_operation_id.as_str(),
+    );
+    Ok(run_single(app, principal, key, "draw_connector", vec![op])
+        .await?
+        .result)
 }
 
 async fn add_text(
@@ -1364,66 +1340,27 @@ async fn add_text(
     principal: &McpPrincipal,
     input: AddTextInput,
 ) -> AppResult<Value> {
-    require_mcp_write_access(app, principal, &input.board_id).await?;
-    validate_coordinate(input.x)?;
-    validate_coordinate(input.y)?;
-    if input.text.trim().is_empty() || input.text.chars().count() > 20_000 {
-        return Err(AppError::BadRequest(
-            "Text must contain 1 to 20000 characters.".into(),
-        ));
-    }
-    if let Some(width) = input.width {
-        if !width.is_finite() || !(24.0..=100_000.0).contains(&width) {
-            return Err(AppError::BadRequest(
-                "Text width must be between 24 and 100000.".into(),
-            ));
-        }
-    }
-    let snapshot = collaboration::load_snapshot(app, &input.board_id).await?;
-    let mut element = base_element(
-        "text",
-        input.x,
-        input.y,
-        input.width.unwrap_or(160.0),
-        26.0,
-        next_z_index(&snapshot.elements),
-    );
-    assign_mcp_identity(&mut element, &input.client_operation_id, 0);
-    if let Some(z_index) = preserved_z_index(&snapshot.elements, &element) {
-        element.insert("zIndex".into(), json!(z_index));
-    }
-    element.insert("text".into(), json!(input.text));
-    element.insert("fontSize".into(), json!(20));
-    element.insert("fontFamily".into(), json!("sans"));
-    element.insert("fontWeight".into(), json!("normal"));
-    element.insert("fontStyle".into(), json!("normal"));
-    element.insert("textAlign".into(), json!("left"));
-    element.insert("verticalAlign".into(), json!("top"));
-    // A given width wraps the text (fixed box); otherwise the box hugs it.
-    element.insert("autoResize".into(), json!(input.width.is_none()));
-    TextFont {
+    let op = ops::Operation::Text(ops::TextOp {
+        reference: None,
+        x: input.x,
+        y: input.y,
+        text: input.text,
+        width: input.width,
         font_size: input.font_size,
         font_family: input.font_family,
         font_weight: input.font_weight,
         font_style: input.font_style,
         text_align: input.text_align,
-    }
-    .apply(&mut element)?;
-    apply_style(&mut element, input.style);
-    fit_text_box(&mut element);
-    let mut upserts = vec![Value::Object(element)];
-    frames::attach_new(&snapshot.elements, &mut upserts);
-    apply_mcp_batch(
-        app,
-        principal,
-        &input.board_id,
-        "add_text",
-        &input.client_operation_id,
+        style: input.style,
+    });
+    let key = (
+        input.board_id.as_str(),
         input.base_revision,
-        upserts,
-        Vec::new(),
-    )
-    .await
+        input.client_operation_id.as_str(),
+    );
+    Ok(run_single(app, principal, key, "add_text", vec![op])
+        .await?
+        .result)
 }
 
 async fn update_elements(
@@ -1431,145 +1368,32 @@ async fn update_elements(
     principal: &McpPrincipal,
     input: UpdateElementsInput,
 ) -> AppResult<Value> {
-    require_mcp_write_access(app, principal, &input.board_id).await?;
     if input.updates.is_empty() || input.updates.len() > MAX_DRAW_ELEMENTS {
         return Err(AppError::BadRequest(format!(
             "Provide between 1 and {MAX_DRAW_ELEMENTS} element updates."
         )));
     }
-    let snapshot = collaboration::load_snapshot(app, &input.board_id).await?;
-    let mut by_id: std::collections::HashMap<&str, &Value> = snapshot
-        .elements
-        .iter()
-        .filter_map(|element| Some((element.get("id")?.as_str()?, element)))
-        .collect();
-    let mut updates = Vec::with_capacity(input.updates.len());
     let mut seen = std::collections::HashSet::new();
-    let mut moved = std::collections::HashSet::new();
-    for update in input.updates {
-        if !seen.insert(update.id.clone()) {
-            return Err(AppError::BadRequest("Duplicate element ID.".into()));
-        }
-        let original = by_id
-            .remove(update.id.as_str())
-            .ok_or_else(|| AppError::NotFound("Element not found on this board.".into()))?;
-        if original.get("locked").and_then(Value::as_bool) == Some(true) {
-            return Err(AppError::Forbidden(
-                "Locked elements cannot be changed by an agent.".into(),
-            ));
-        }
-        if let Some(x) = update.x {
-            validate_coordinate(x)?;
-        }
-        if let Some(y) = update.y {
-            validate_coordinate(y)?;
-        }
-        for dimension in [update.width, update.height].into_iter().flatten() {
-            if !dimension.is_finite() || !(1.0..=MAX_COORDINATE).contains(&dimension) {
-                return Err(AppError::BadRequest(
-                    "Element dimensions must be between 1 and 1000000.".into(),
-                ));
-            }
-        }
-        if let Some(rotation) = update.rotation {
-            validate_coordinate(rotation)?;
-        }
-        let font = TextFont {
-            font_size: update.font_size,
-            font_family: update.font_family,
-            font_weight: update.font_weight,
-            font_style: update.font_style,
-            text_align: update.text_align,
-        };
-        let mut element = original
-            .as_object()
-            .cloned()
-            .ok_or_else(|| AppError::BadRequest("Stored element is invalid.".into()))?;
-        if update.x.is_none()
-            && update.y.is_none()
-            && update.width.is_none()
-            && update.height.is_none()
-            && update.rotation.is_none()
-            && update.stroke_color.is_none()
-            && update.background_color.is_none()
-            && update.opacity.is_none()
-            && update.text.is_none()
-            && font.is_empty()
-        {
-            return Err(AppError::BadRequest(
-                "Each update must change at least one supported field.".into(),
-            ));
-        }
-        if update.x.is_some() || update.y.is_some() {
-            moved.insert(update.id.clone());
-        }
-        set_optional(&mut element, "x", update.x);
-        set_optional(&mut element, "y", update.y);
-        set_optional(&mut element, "width", update.width);
-        set_optional(&mut element, "height", update.height);
-        set_optional(&mut element, "rotation", update.rotation);
-        set_optional_string(&mut element, "strokeColor", update.stroke_color);
-        set_optional_string(&mut element, "backgroundColor", update.background_color);
-        set_optional(&mut element, "opacity", update.opacity);
-        let text_changed = update.text.is_some();
-        if let Some(text) = update.text {
-            if !matches!(
-                element.get("type").and_then(Value::as_str),
-                Some("text" | "note")
-            ) {
-                return Err(AppError::BadRequest(
-                    "Only text and note elements can have their text changed.".into(),
-                ));
-            }
-            if text.chars().count() > 20_000 {
-                return Err(AppError::BadRequest(
-                    "Text must contain at most 20000 characters.".into(),
-                ));
-            }
-            element.insert("text".into(), json!(text));
-        }
-        let is_text = matches!(
-            element.get("type").and_then(Value::as_str),
-            Some("text" | "note")
-        );
-        if !font.is_empty() {
-            if !is_text {
-                return Err(AppError::BadRequest(
-                    "Font fields apply only to text and note elements.".into(),
-                ));
-            }
-            font.apply(&mut element)?;
-        }
-        // Keep free text boxes tall enough for their lines unless the caller
-        // set the height explicitly.
-        let text_layout_changed = text_changed
-            || update.width.is_some()
-            || font.font_size.is_some()
-            || font.font_family.is_some()
-            || font.font_weight.is_some();
-        if element.get("type").and_then(Value::as_str) == Some("text")
-            && update.height.is_none()
-            && text_layout_changed
-        {
-            if update.width.is_some() {
-                element.insert("autoResize".into(), json!(false));
-            }
-            fit_text_box(&mut element);
-        }
-        updates.push(Value::Object(element));
+    if input
+        .updates
+        .iter()
+        .any(|update| !seen.insert(update.id.as_str()))
+    {
+        return Err(AppError::BadRequest("Duplicate element ID.".into()));
     }
-    frames::apply_moves(&snapshot.elements, &mut updates, &moved)?;
-    apply_mcp_batch(
-        app,
-        principal,
-        &input.board_id,
-        "update_elements",
-        &input.client_operation_id,
+    let updates = input
+        .updates
+        .into_iter()
+        .map(ops::Operation::Update)
+        .collect();
+    let key = (
+        input.board_id.as_str(),
         input.base_revision,
-        updates,
-        Vec::new(),
-    )
-    .await
+        input.client_operation_id.as_str(),
+    );
+    Ok(run_single(app, principal, key, "update_elements", updates)
+        .await?
+        .result)
 }
 
 async fn delete_elements(
@@ -1577,44 +1401,43 @@ async fn delete_elements(
     principal: &McpPrincipal,
     input: DeleteElementsInput,
 ) -> AppResult<Value> {
-    require_mcp_write_access(app, principal, &input.board_id).await?;
     if input.element_ids.is_empty() || input.element_ids.len() > MAX_DRAW_ELEMENTS {
         return Err(AppError::BadRequest(format!(
             "Provide between 1 and {MAX_DRAW_ELEMENTS} element IDs."
         )));
     }
-    let snapshot = collaboration::load_snapshot(app, &input.board_id).await?;
-    let existing: std::collections::HashMap<&str, &Value> = snapshot
-        .elements
-        .iter()
-        .filter_map(|element| Some((element.get("id")?.as_str()?, element)))
-        .collect();
-    let mut seen = std::collections::HashSet::new();
-    for id in &input.element_ids {
-        if !seen.insert(id) {
-            return Err(AppError::BadRequest("Duplicate element ID.".into()));
-        }
-        let element = existing
-            .get(id.as_str())
-            .ok_or_else(|| AppError::NotFound("Element not found on this board.".into()))?;
-        if element.get("locked").and_then(Value::as_bool) == Some(true) {
-            return Err(AppError::Forbidden(
-                "Locked elements cannot be deleted by an agent.".into(),
-            ));
-        }
-    }
-    let released = frames::release_children(&snapshot.elements, &input.element_ids);
-    apply_mcp_batch(
+    let op = ops::Operation::Delete(ops::IdsOp {
+        ids: input.element_ids,
+    });
+    let key = (
+        input.board_id.as_str(),
+        input.base_revision,
+        input.client_operation_id.as_str(),
+    );
+    Ok(run_single(app, principal, key, "delete_elements", vec![op])
+        .await?
+        .result)
+}
+
+async fn apply_operations(
+    app: &AppState,
+    principal: &McpPrincipal,
+    input: ops::ApplyOperationsInput,
+) -> AppResult<Value> {
+    let outcome = ops::run(
         app,
         principal,
         &input.board_id,
-        "delete_elements",
-        &input.client_operation_id,
         input.base_revision,
-        released,
-        input.element_ids,
+        &input.client_operation_id,
+        "apply_operations",
+        input.ops,
     )
     .await
+    .map_err(ops::RunError::into_batch)?;
+    let mut result = outcome.result;
+    result["results"] = Value::Array(outcome.results);
+    Ok(result)
 }
 
 async fn apply_mcp_batch(
@@ -1739,7 +1562,9 @@ fn connector_target(elements: &[Value], id: Option<&str>) -> AppResult<Option<Co
     let element = elements
         .iter()
         .find(|element| element["id"].as_str() == Some(id))
-        .ok_or_else(|| AppError::BadRequest(format!("No element on this board has the id \"{id}\".")))?;
+        .ok_or_else(|| {
+            AppError::BadRequest(format!("No element on this board has the id \"{id}\"."))
+        })?;
     let kind = element["type"].as_str().unwrap_or_default();
     if matches!(kind, "line" | "arrow" | "freehand" | "text") {
         return Err(AppError::BadRequest(format!(
@@ -1941,14 +1766,6 @@ fn next_z_index(elements: &[Value]) -> i64 {
         .max()
         .unwrap_or(0)
         .saturating_add(1)
-}
-
-fn preserved_z_index(elements: &[Value], new_element: &Map<String, Value>) -> Option<i64> {
-    let id = new_element.get("id")?.as_str()?;
-    elements
-        .iter()
-        .find(|element| element.get("id").and_then(Value::as_str) == Some(id))
-        .and_then(|element| element.get("zIndex").and_then(Value::as_i64))
 }
 
 fn audit_read(principal: &McpPrincipal, tool: &str, board_id: Option<&str>) {
@@ -2229,15 +2046,6 @@ mod tests {
         assert_eq!(first["seed"], retry["seed"]);
         assign_mcp_identity(&mut retry, "operation-2", 0);
         assert_ne!(first["id"], retry["id"]);
-    }
-
-    #[test]
-    fn z_index_is_preserved_when_a_create_operation_is_retried() {
-        let mut element = base_element("rectangle", 10.0, 20.0, 80.0, 40.0, 2);
-        assign_mcp_identity(&mut element, "operation-1", 0);
-        let persisted = Value::Object(element.clone());
-        assert_eq!(preserved_z_index(&[persisted], &element), Some(2));
-        assert_eq!(preserved_z_index(&[], &element), None);
     }
 
     #[test]

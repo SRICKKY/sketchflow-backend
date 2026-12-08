@@ -11,10 +11,12 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use super::{apply_mcp_batch, require_mcp_write_access, McpPrincipal, MAX_DRAW_ELEMENTS};
+use super::{
+    ops::{self, IdsOp, Operation},
+    McpPrincipal, MAX_DRAW_ELEMENTS,
+};
 use crate::{
     error::{AppError, AppResult},
-    routes::collaboration,
     state::AppState,
 };
 
@@ -45,34 +47,23 @@ pub(super) async fn group_elements(
     principal: &McpPrincipal,
     input: GroupElementsInput,
 ) -> AppResult<Value> {
-    require_mcp_write_access(app, principal, &input.board_id).await?;
-    let snapshot = collaboration::load_snapshot(app, &input.board_id).await?;
-    let group_id = group_id(&input.client_operation_id);
-    let members = with_whole_groups(&snapshot.elements, &input.element_ids)?;
-    if members.len() < 2 {
-        return Err(AppError::BadRequest(
-            "Grouping needs at least 2 elements.".into(),
-        ));
-    }
-    if already_one_group(&snapshot.elements, &members) {
-        return Err(AppError::BadRequest(
-            "These elements already form one group.".into(),
-        ));
-    }
-    let upserts = set_group(&snapshot.elements, &members, Some(&group_id));
-    let mut result = apply_mcp_batch(
+    check_count(&input.element_ids)?;
+    let outcome = ops::run(
         app,
         principal,
         &input.board_id,
-        "group_elements",
-        &input.client_operation_id,
         input.base_revision,
-        upserts,
-        Vec::new(),
+        &input.client_operation_id,
+        "group_elements",
+        vec![Operation::Group(IdsOp {
+            ids: input.element_ids,
+        })],
     )
-    .await?;
-    result["groupId"] = json!(group_id);
-    result["elementIds"] = json!(members);
+    .await
+    .map_err(ops::RunError::into_single)?;
+    let mut result = outcome.result;
+    result["groupId"] = outcome.results[0]["groupId"].clone();
+    result["elementIds"] = outcome.results[0]["elementIds"].clone();
     Ok(result)
 }
 
@@ -81,45 +72,37 @@ pub(super) async fn ungroup_elements(
     principal: &McpPrincipal,
     input: UngroupElementsInput,
 ) -> AppResult<Value> {
-    require_mcp_write_access(app, principal, &input.board_id).await?;
-    let snapshot = collaboration::load_snapshot(app, &input.board_id).await?;
-    let grouped: Vec<String> = with_whole_groups(&snapshot.elements, &input.element_ids)?
-        .into_iter()
-        .filter(|id| {
-            snapshot
-                .elements
-                .iter()
-                .any(|element| element["id"] == *id && !element["groupId"].is_null())
-        })
-        .collect();
-    let upserts = set_group(&snapshot.elements, &grouped, None);
-    if upserts.is_empty() {
-        return Err(AppError::BadRequest(
-            "None of these elements is in a group.".into(),
-        ));
-    }
-    let ungrouped: Vec<Value> = upserts
-        .iter()
-        .map(|element| element["id"].clone())
-        .collect();
-    let mut result = apply_mcp_batch(
+    check_count(&input.element_ids)?;
+    let outcome = ops::run(
         app,
         principal,
         &input.board_id,
-        "ungroup_elements",
-        &input.client_operation_id,
         input.base_revision,
-        upserts,
-        Vec::new(),
+        &input.client_operation_id,
+        "ungroup_elements",
+        vec![Operation::Ungroup(IdsOp {
+            ids: input.element_ids,
+        })],
     )
-    .await?;
-    result["elementIds"] = Value::Array(ungrouped);
+    .await
+    .map_err(ops::RunError::into_single)?;
+    let mut result = outcome.result;
+    result["elementIds"] = outcome.results[0]["elementIds"].clone();
     Ok(result)
+}
+
+fn check_count(ids: &[String]) -> AppResult<()> {
+    if ids.is_empty() || ids.len() > MAX_DRAW_ELEMENTS {
+        return Err(AppError::BadRequest(format!(
+            "Provide between 1 and {MAX_DRAW_ELEMENTS} element IDs."
+        )));
+    }
+    Ok(())
 }
 
 /// The requested elements plus every other member of their groups, sorted
 /// for a stable result. Unknown, duplicate or locked elements are refused.
-fn with_whole_groups(board: &[Value], requested: &[String]) -> AppResult<Vec<String>> {
+pub(super) fn with_whole_groups(board: &[Value], requested: &[String]) -> AppResult<Vec<String>> {
     if requested.is_empty() || requested.len() > MAX_DRAW_ELEMENTS {
         return Err(AppError::BadRequest(format!(
             "Provide between 1 and {MAX_DRAW_ELEMENTS} element IDs."
@@ -176,7 +159,7 @@ fn with_whole_groups(board: &[Value], requested: &[String]) -> AppResult<Vec<Str
 
 /// True when the members are exactly one existing group, so grouping them
 /// again would change nothing but the ID.
-fn already_one_group(board: &[Value], members: &[String]) -> bool {
+pub(super) fn already_one_group(board: &[Value], members: &[String]) -> bool {
     let groups: HashSet<Option<&str>> = members
         .iter()
         .filter_map(|id| board.iter().find(|element| element["id"] == *id))
@@ -190,7 +173,7 @@ fn already_one_group(board: &[Value], members: &[String]) -> bool {
 }
 
 /// Copies of `members` with `groupId` set (or cleared), in `members` order.
-fn set_group(board: &[Value], members: &[String], group_id: Option<&str>) -> Vec<Value> {
+pub(super) fn set_group(board: &[Value], members: &[String], group_id: Option<&str>) -> Vec<Value> {
     members
         .iter()
         .filter_map(|id| board.iter().find(|element| element["id"] == *id))
@@ -203,7 +186,7 @@ fn set_group(board: &[Value], members: &[String], group_id: Option<&str>) -> Vec
 }
 
 /// Stable per operation, so a retried call writes the same group.
-fn group_id(client_operation_id: &str) -> String {
+pub(super) fn group_id(client_operation_id: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"group:");
     hasher.update(client_operation_id.as_bytes());

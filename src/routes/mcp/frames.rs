@@ -13,19 +13,18 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use super::{
-    apply_mcp_batch, assign_mcp_identity, base_element, next_z_index, preserved_z_index,
-    require_mcp_write_access, validate_geometry, McpPrincipal,
+    ops::{self, FrameOp, Operation},
+    McpPrincipal,
 };
 use crate::{
     error::{AppError, AppResult},
-    routes::collaboration,
     state::AppState,
 };
 
 /// Editor defaults for a new frame (`FRAME_DEFAULT_FILL` / `_STROKE`).
-const FRAME_FILL: &str = "rgba(15, 118, 110, 0.08)";
-const FRAME_STROKE: &str = "#0f766e";
-const MIN_FRAME_SIZE: f64 = 20.0;
+pub(super) const FRAME_FILL: &str = "rgba(15, 118, 110, 0.08)";
+pub(super) const FRAME_STROKE: &str = "#0f766e";
+pub(super) const MIN_FRAME_SIZE: f64 = 20.0;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -50,56 +49,55 @@ pub(super) async fn create_frame(
     principal: &McpPrincipal,
     input: CreateFrameInput,
 ) -> AppResult<Value> {
-    require_mcp_write_access(app, principal, &input.board_id).await?;
-    validate_geometry(input.x, input.y, input.width, input.height)?;
-    if input.width < MIN_FRAME_SIZE || input.height < MIN_FRAME_SIZE {
-        return Err(AppError::BadRequest(format!(
-            "Frames must be at least {MIN_FRAME_SIZE}x{MIN_FRAME_SIZE}."
-        )));
-    }
-    let snapshot = collaboration::load_snapshot(app, &input.board_id).await?;
-    let name = match input.name.as_deref().map(str::trim) {
-        Some(name) if name.is_empty() || name.chars().count() > 80 => {
-            return Err(AppError::BadRequest(
-                "Frame names must contain 1 to 80 characters.".into(),
-            ));
-        }
-        Some(name) => name.to_owned(),
-        None => next_frame_name(&snapshot.elements),
-    };
-
-    let mut frame = base_element(
-        "frame",
-        input.x,
-        input.y,
-        input.width,
-        input.height,
-        next_z_index(&snapshot.elements),
-    );
-    assign_mcp_identity(&mut frame, &input.client_operation_id, 0);
-    if let Some(z_index) = preserved_z_index(&snapshot.elements, &frame) {
-        frame.insert("zIndex".into(), json!(z_index));
-    }
-    frame.insert("name".into(), json!(name));
-    frame.insert("backgroundColor".into(), json!(FRAME_FILL));
-    frame.insert("strokeColor".into(), json!(FRAME_STROKE));
-    frame.insert("strokeWidth".into(), json!(1.5));
-    frame.insert("fillStyle".into(), json!("solid"));
-    let frame_id = frame["id"].as_str().unwrap_or_default().to_owned();
-
-    let frame_box = Bounds {
+    let op = Operation::Frame(FrameOp {
+        reference: None,
+        name: input.name,
         x: input.x,
         y: input.y,
         width: input.width,
         height: input.height,
+    });
+    let outcome = ops::run(
+        app,
+        principal,
+        &input.board_id,
+        input.base_revision,
+        &input.client_operation_id,
+        "create_frame",
+        vec![op],
+    )
+    .await
+    .map_err(ops::RunError::into_single)?;
+    let mut result = outcome.result;
+    let placed = &outcome.results[0];
+    result["frameId"] = placed["frameId"].clone();
+    result["name"] = placed["name"].clone();
+    result["capturedIds"] = placed["capturedIds"].clone();
+    Ok(result)
+}
+
+/// Unlocked elements (not frames) lying fully inside a new frame's box,
+/// with `frameId` set to it.
+pub(super) fn capture(
+    board: &[Value],
+    frame_id: &str,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Vec<Value> {
+    let frame_box = Bounds {
+        x,
+        y,
+        width,
+        height,
     };
-    let captured: Vec<Value> = snapshot
-        .elements
+    board
         .iter()
         .filter(|element| {
             !is_frame(element)
                 && !is_locked(element)
-                && element["id"].as_str() != Some(frame_id.as_str())
+                && element["id"].as_str() != Some(frame_id)
                 && frame_box.contains(&bounds(element))
         })
         .map(|element| {
@@ -107,29 +105,11 @@ pub(super) async fn create_frame(
             child["frameId"] = json!(frame_id);
             child
         })
-        .collect();
-    let captured_ids: Vec<Value> = captured.iter().map(|child| child["id"].clone()).collect();
-    let mut upserts = vec![Value::Object(frame)];
-    upserts.extend(captured);
-    let mut result = apply_mcp_batch(
-        app,
-        principal,
-        &input.board_id,
-        "create_frame",
-        &input.client_operation_id,
-        input.base_revision,
-        upserts,
-        Vec::new(),
-    )
-    .await?;
-    result["frameId"] = json!(frame_id);
-    result["name"] = json!(name);
-    result["capturedIds"] = Value::Array(captured_ids);
-    Ok(result)
+        .collect()
 }
 
 /// "Frame N" one past the highest numbered frame, as the editor names them.
-fn next_frame_name(elements: &[Value]) -> String {
+pub(super) fn next_frame_name(elements: &[Value]) -> String {
     let highest = elements
         .iter()
         .filter(|element| is_frame(element))
@@ -242,16 +222,6 @@ impl Frames {
         };
         restored.insert("frameId".into(), json!(frame_id));
         *element = restored;
-    }
-}
-
-/// Attaches newly drawn elements to the frames already on the board.
-pub(super) fn attach_new(board: &[Value], elements: &mut [Value]) {
-    let frames = Frames::of(board);
-    for element in elements {
-        if let Value::Object(element) = element {
-            frames.attach(element);
-        }
     }
 }
 
@@ -393,7 +363,12 @@ mod tests {
             el("c", "rectangle", 5000.0, 0.0, 50.0, 50.0),
             el("f", "frame", 120.0, 120.0, 20.0, 20.0),
         ];
-        attach_new(&board, &mut drawn);
+        let frames = Frames::of(&board);
+        for element in &mut drawn {
+            if let Value::Object(element) = element {
+                frames.attach(element);
+            }
+        }
         assert_eq!(drawn[0]["frameId"], "inner");
         assert_eq!(drawn[1]["frameId"], "outer");
         assert_eq!(drawn[2]["frameId"], Value::Null);

@@ -83,3 +83,6 @@ aws-sdk-s3 = { version = "=1.100.0", default-features = false, features = ["rt-t
 imagesize = "0.15.0"
 url = "2"
 aws-sdk-sesv2 = { version = "=1.100.0", default-features = false, features = ["rt-tokio", "rustls"] }
+# Server-side board rendering (render_board)
+resvg = { version = "0.51", default-features = false, features = ["text", "fontdb", "raster-images"] }
+ttf-parser = "0.25"

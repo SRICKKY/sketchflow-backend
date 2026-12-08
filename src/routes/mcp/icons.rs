@@ -10,12 +10,12 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use super::{
-    apply_mcp_batch, assign_mcp_identity, base_element, fit_text_box, frames, next_z_index,
-    preserved_z_index, require_mcp_write_access, validate_geometry, McpPrincipal,
+    base_element, fit_text_box,
+    ops::{self, IconOp, Operation},
+    McpPrincipal,
 };
 use crate::{
     error::{AppError, AppResult},
-    routes::collaboration,
     state::AppState,
 };
 
@@ -37,10 +37,10 @@ pub(super) static ICONS: LazyLock<Vec<Icon>> = LazyLock::new(|| {
 });
 
 /// Mirrors `ICON_DEFAULT_SIZE`, `ICON_LABEL_FONT_SIZE` and `ICON_LABEL_GAP` in the UI.
-const DEFAULT_SIZE: f64 = 64.0;
+pub(super) const DEFAULT_SIZE: f64 = 64.0;
 const LABEL_FONT_SIZE: f64 = 14.0;
 const LABEL_GAP: f64 = 8.0;
-const MAX_LABEL_CHARS: usize = 200;
+pub(super) const MAX_LABEL_CHARS: usize = 200;
 const DEFAULT_LIMIT: usize = 20;
 const MAX_LIMIT: usize = 50;
 
@@ -235,7 +235,7 @@ pub(super) struct AddIconInput {
     color: Option<String>,
 }
 
-fn valid_colour(value: &str) -> bool {
+pub(super) fn valid_colour(value: &str) -> bool {
     let hex = value.strip_prefix('#').unwrap_or("");
     matches!(hex.len(), 3 | 6 | 8) && hex.chars().all(|c| c.is_ascii_hexdigit())
 }
@@ -249,10 +249,10 @@ pub(super) fn icon_elements(
     label: Option<&str>,
     color: Option<&str>,
     z_index: i64,
-    client_operation_id: &str,
+    identify: &mut dyn FnMut(&mut Map<String, Value>),
 ) -> Vec<Map<String, Value>> {
     let mut element = base_element("svg", x, y, size, size, z_index);
-    assign_mcp_identity(&mut element, client_operation_id, 0);
+    identify(&mut element);
     element.insert("svg".into(), json!(icon.svg));
     element.insert("strokeWidth".into(), json!(0));
     element.insert("fillStyle".into(), json!("none"));
@@ -273,7 +273,7 @@ pub(super) fn icon_elements(
 
     if let Some(label) = label {
         let mut text = base_element("text", x, y + size + LABEL_GAP, 160.0, 18.0, z_index + 1);
-        assign_mcp_identity(&mut text, client_operation_id, 1);
+        identify(&mut text);
         text.insert("text".into(), json!(label));
         text.insert("fontSize".into(), json!(LABEL_FONT_SIZE));
         text.insert("fontFamily".into(), json!("sans"));
@@ -297,80 +297,37 @@ pub(super) async fn add_icon(
     principal: &McpPrincipal,
     input: AddIconInput,
 ) -> AppResult<Value> {
-    require_mcp_write_access(app, principal, &input.board_id).await?;
-    let size = input.size.unwrap_or(DEFAULT_SIZE);
-    if !size.is_finite() || !(16.0..=1024.0).contains(&size) {
-        return Err(AppError::BadRequest(
-            "Icon size must be between 16 and 1024.".into(),
-        ));
-    }
-    validate_geometry(input.x, input.y, size, size)?;
-    let icon = ICONS
-        .iter()
-        .find(|icon| icon.id == input.icon_id)
-        .ok_or_else(|| {
-            AppError::BadRequest(format!(
-                "No icon has the id \"{}\". Use search_icons to find one.",
-                input.icon_id
-            ))
-        })?;
-    let label = input
-        .label
-        .as_deref()
-        .map(str::trim)
-        .filter(|label| !label.is_empty());
-    if label.is_some_and(|label| label.chars().count() > MAX_LABEL_CHARS) {
-        return Err(AppError::BadRequest(format!(
-            "Labels can have up to {MAX_LABEL_CHARS} characters."
-        )));
-    }
-    if let Some(color) = input.color.as_deref() {
-        if !valid_colour(color) {
-            return Err(AppError::BadRequest(
-                "Colours must be hex values such as \"#1971c2\".".into(),
-            ));
-        }
-    }
-
-    let snapshot = collaboration::load_snapshot(app, &input.board_id).await?;
-    let mut elements = icon_elements(
-        icon,
-        input.x,
-        input.y,
-        size,
-        label,
-        input.color.as_deref(),
-        next_z_index(&snapshot.elements),
-        &input.client_operation_id,
-    );
-    for element in &mut elements {
-        if let Some(z_index) = preserved_z_index(&snapshot.elements, element) {
-            element.insert("zIndex".into(), json!(z_index));
-        }
-    }
-    let element_id = elements[0]["id"].clone();
-    let label_id = elements.get(1).map(|label| label["id"].clone());
-    let mut upserts: Vec<Value> = elements.into_iter().map(Value::Object).collect();
-    frames::attach_new(&snapshot.elements, &mut upserts);
-    let mut result = apply_mcp_batch(
+    let op = Operation::Icon(IconOp {
+        reference: None,
+        icon_id: input.icon_id,
+        x: input.x,
+        y: input.y,
+        size: input.size,
+        label: input.label,
+        color: input.color,
+    });
+    let outcome = ops::run(
         app,
         principal,
         &input.board_id,
-        "add_icon",
-        &input.client_operation_id,
         input.base_revision,
-        upserts,
-        Vec::new(),
+        &input.client_operation_id,
+        "add_icon",
+        vec![op],
     )
-    .await?;
-    result["elementId"] = element_id;
-    result["labelId"] = label_id.unwrap_or(Value::Null);
-    result["name"] = json!(icon.name);
+    .await
+    .map_err(ops::RunError::into_single)?;
+    let mut result = outcome.result;
+    let placed = &outcome.results[0];
+    result["elementId"] = placed["elementId"].clone();
+    result["labelId"] = placed["labelId"].clone();
+    result["name"] = placed["name"].clone();
     Ok(result)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::assign_mcp_identity;
     use super::*;
     use crate::editor::schema;
 
@@ -384,17 +341,8 @@ mod tests {
     #[test]
     fn library_loads_and_every_icon_passes_the_canvas_schema() {
         assert!(ICONS.len() >= 100);
-        for (index, icon) in ICONS.iter().enumerate() {
-            let elements = icon_elements(
-                icon,
-                0.0,
-                0.0,
-                64.0,
-                Some("label"),
-                None,
-                1,
-                &format!("op-{index}"),
-            );
+        for icon in ICONS.iter() {
+            let elements = icon_elements(icon, 0.0, 0.0, 64.0, Some("label"), None, 1, &mut |_| {});
             let values: Vec<Value> = elements.into_iter().map(Value::Object).collect();
             schema::elements_with_svg_limit(&values, "icon", schema::SVG_ELEMENT_FREE_MAX)
                 .unwrap_or_else(|error| panic!("{}: {error:?}", icon.id));
@@ -432,7 +380,8 @@ mod tests {
     fn stickers_and_people_keep_their_colours_and_are_searchable() {
         let colour = |id: &str| {
             let icon = ICONS.iter().find(|icon| icon.id == id).unwrap();
-            icon_elements(icon, 0.0, 0.0, 64.0, None, None, 1, "op")[0]["icon"]["color"].clone()
+            icon_elements(icon, 0.0, 0.0, 64.0, None, None, 1, &mut |_| {})[0]["icon"]["color"]
+                .clone()
         };
         assert_eq!(colour("stickers/1f389"), "official");
         assert_eq!(colour("people/customer"), "official");
@@ -462,7 +411,7 @@ mod tests {
         // The stars are drawn with <use>, which must point inside the icon.
         assert!(eu.svg.contains("<use href=\"#flags-eu__"));
         assert_eq!(
-            icon_elements(eu, 0.0, 0.0, 64.0, None, None, 1, "op")[0]["icon"]["color"],
+            icon_elements(eu, 0.0, 0.0, 64.0, None, None, 1, &mut |_| {})[0]["icon"]["color"],
             "official"
         );
     }
@@ -471,7 +420,8 @@ mod tests {
     fn logos_keep_brand_colours_unless_too_dark_or_pale() {
         let colour = |id: &str| {
             let icon = ICONS.iter().find(|icon| icon.id == id).unwrap();
-            icon_elements(icon, 0.0, 0.0, 64.0, None, None, 1, "op")[0]["icon"]["color"].clone()
+            icon_elements(icon, 0.0, 0.0, 64.0, None, None, 1, &mut |_| {})[0]["icon"]["color"]
+                .clone()
         };
         assert_eq!(colour("logos/postgresql"), "official");
         assert_eq!(colour("logos/github"), "stroke");
@@ -485,8 +435,8 @@ mod tests {
             .iter()
             .find(|icon| icon.id == "generic/database")
             .unwrap();
-        let pod_el = &icon_elements(pod, 0.0, 0.0, 64.0, None, None, 1, "a")[0];
-        let db_el = &icon_elements(db, 0.0, 0.0, 64.0, None, Some("#1971c2"), 1, "b")[0];
+        let pod_el = &icon_elements(pod, 0.0, 0.0, 64.0, None, None, 1, &mut |_| {})[0];
+        let db_el = &icon_elements(db, 0.0, 0.0, 64.0, None, Some("#1971c2"), 1, &mut |_| {})[0];
         assert_eq!(pod_el["icon"]["color"], "official");
         assert_eq!(db_el["icon"]["color"], "stroke");
         assert_eq!(db_el["strokeColor"], "#1971c2");
@@ -498,7 +448,20 @@ mod tests {
             .iter()
             .find(|icon| icon.id == "generic/database")
             .unwrap();
-        let elements = icon_elements(db, 100.0, 100.0, 64.0, Some("orders-db"), None, 1, "op");
+        let mut next = 0;
+        let elements = icon_elements(
+            db,
+            100.0,
+            100.0,
+            64.0,
+            Some("orders-db"),
+            None,
+            1,
+            &mut |el| {
+                assign_mcp_identity(el, "op", next);
+                next += 1;
+            },
+        );
         let (icon, label) = (&elements[0], &elements[1]);
         assert_eq!(label["containerId"], icon["id"]);
         assert_eq!(label["y"], json!(172.0));
