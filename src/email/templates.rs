@@ -1,38 +1,72 @@
 //! Email bodies. Each message has an HTML part, built from tables and inline
 //! styles so it renders in mail clients, and a plain-text part with the same
-//! words. Colours are the app's own (`--primary`, `--ink`, `--link`).
+//! words.
+//!
+//! The look follows the app's BoardUI screens: a white card with a hairline
+//! border on a quiet grey page, neutral text, and one teal button (the
+//! sign-in screen's primary button, at a shade that keeps white text above
+//! 4.5:1). Mail clients drop inline SVG and web fonts often enough that the
+//! brand is a text wordmark and the type is the system stack.
 
 use super::Email;
 
-const PRIMARY: &str = "#2dd4bf";
-const INK: &str = "#131b2e";
-const BODY: &str = "#445267";
-const MUTED: &str = "#64748b";
-const LINE: &str = "#d4e6e1";
-const CANVAS: &str = "#f5faf8";
-const LINK: &str = "#0f766e";
+const ACCENT: &str = "#0f766e";
+const INK: &str = "#0a0a0a";
+const BODY: &str = "#404040";
+const MUTED: &str = "#737373";
+const BORDER: &str = "#e5e5e5";
+const PANEL: &str = "#f5f5f5";
+const PAGE: &str = "#f4f6f6";
 const SUPPORT: &str = "help@sketchflow.online";
+const FONT: &str = "-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif";
 
 /// Sent once, after an account is created with a password, Google or GitHub.
 pub fn welcome(to: &str, name: Option<&str>, dashboard_url: &str) -> Email {
     let greeting = greeting(name);
     let text = format!(
         "{greeting}\n\n\
-         Welcome to SketchFlow. Your account is ready.\n\n\
-         Start a board and sketch, diagram or plan with your team in real time:\n\
+         Your SketchFlow account is ready. Start a board and sketch, diagram or \
+         plan with your team in real time:\n\
          {dashboard_url}\n\n\
+         A few ways to begin:\n\
+         - Start from a template: system designs, flowcharts, schemas and more.\n\
+         - Invite your team: share a board and edit it together, live.\n\
+         - Bring your AI assistant: connect it over MCP and let it draw for you.\n\n\
          Questions? Reply to this email or write to {SUPPORT}.\n\n\
-         The SketchFlow team\n"
+         The SketchFlow team\n\n\
+         You received this email because you created a SketchFlow account.\n"
     );
     let html = layout(
         "Welcome to SketchFlow",
+        "Your account is ready. Start your first board.",
         &format!(
             "{}{}{}{}",
             paragraph(&escape(&greeting)),
-            paragraph("Welcome to SketchFlow. Your account is ready."),
-            paragraph("Start a board and sketch, diagram or plan with your team in real time."),
+            paragraph(
+                "Your SketchFlow account is ready. Start a board and sketch, \
+                 diagram or plan with your team in real time."
+            ),
             button("Open your dashboard", dashboard_url),
+            steps(&[
+                (
+                    "Start from a template",
+                    "System designs, flowcharts, schemas and more.",
+                ),
+                (
+                    "Invite your team",
+                    "Share a board and edit it together, live."
+                ),
+                (
+                    "Bring your AI assistant",
+                    "Connect it over MCP and let it draw for you.",
+                ),
+            ]),
         ),
+        &format!(
+            "Questions? Reply to this email or write to {}.",
+            mail_link(SUPPORT)
+        ),
+        "You received this email because you created a SketchFlow account.",
     );
     Email {
         to: to.to_owned(),
@@ -53,23 +87,25 @@ pub fn password_reset(to: &str, name: Option<&str>, reset_url: &str, minutes: i6
          password signs you out on every other device.\n\n\
          If you didn't ask for this, you can ignore this email: your password \
          won't change.\n\n\
-         The SketchFlow team\n"
+         The SketchFlow team\n\n\
+         You received this email because someone asked to reset the password \
+         for this address.\n"
     );
     let html = layout(
         "Reset your password",
+        &format!("Choose a new password. This link expires in {minutes} minutes."),
         &format!(
-            "{}{}{}{}{}",
+            "{}{}{}{}",
             paragraph(&escape(&greeting)),
             paragraph("We received a request to reset the password for your SketchFlow account."),
             button("Choose a new password", reset_url),
-            paragraph(&format!(
+            note(&format!(
                 "This link works once and expires in {minutes} minutes. Resetting your \
                  password signs you out on every other device."
             )),
-            paragraph(
-                "If you didn't ask for this, you can ignore this email: your password won't change."
-            ),
         ),
+        "If you didn't ask for this, you can ignore this email: your password won't change.",
+        "You received this email because someone asked to reset the password for this address.",
     );
     Email {
         to: to.to_owned(),
@@ -92,38 +128,77 @@ fn paragraph(html: &str) -> String {
     )
 }
 
+/// The primary action, and the same link as text for clients that block
+/// buttons or for copying into another browser.
 fn button(label: &str, url: &str) -> String {
     let url = escape(url);
     format!(
-        r#"<table role="presentation" cellpadding="0" cellspacing="0" style="margin:8px 0 24px;"><tr><td style="border-radius:8px;background:{PRIMARY};"><a href="{url}" style="display:inline-block;padding:12px 22px;font-size:15px;font-weight:600;color:{INK};text-decoration:none;border-radius:8px;">{label}</a></td></tr></table><p style="margin:0 0 16px;font-size:13px;line-height:20px;color:{MUTED};">If the button doesn't work, paste this link into your browser:<br><a href="{url}" style="color:{LINK};word-break:break-all;">{url}</a></p>"#
+        r#"<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:8px 0 24px;"><tr><td align="center" bgcolor="{ACCENT}" style="border-radius:10px;background:{ACCENT};"><a href="{url}" target="_blank" style="display:inline-block;padding:11px 20px;font-family:{FONT};font-size:15px;line-height:22px;font-weight:600;color:#ffffff;text-decoration:none;border-radius:10px;">{label}</a></td></tr></table>"#
+    ) + &format!(
+        r#"<p style="margin:0 0 24px;font-size:13px;line-height:20px;color:{MUTED};">Or paste this link into your browser:<br><a href="{url}" target="_blank" style="color:{ACCENT};word-break:break-all;">{url}</a></p>"#
     )
 }
 
-fn layout(title: &str, content: &str) -> String {
+/// A quiet panel for the small print that matters (expiry, side effects).
+fn note(html: &str) -> String {
+    format!(
+        r#"<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 8px;"><tr><td style="padding:12px 16px;border-radius:10px;background:{PANEL};font-size:13px;line-height:20px;color:{BODY};">{html}</td></tr></table>"#
+    )
+}
+
+/// Short title-and-line rows under a hairline, for what to do next.
+fn steps(rows: &[(&str, &str)]) -> String {
+    let rows: String = rows
+        .iter()
+        .map(|(title, detail)| {
+            format!(
+                r#"<tr><td width="20" valign="top" style="padding:12px 0 0;font-size:15px;line-height:22px;color:{ACCENT};">&#10003;</td><td valign="top" style="padding:12px 0 0;"><p style="margin:0;font-size:14px;line-height:22px;font-weight:600;color:{INK};">{title}</p><p style="margin:0;font-size:14px;line-height:20px;color:{MUTED};">{detail}</p></td></tr>"#
+            )
+        })
+        .collect();
+    format!(
+        r#"<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 8px;border-top:1px solid {BORDER};">{rows}</table>"#
+    )
+}
+
+fn mail_link(address: &str) -> String {
+    format!(
+        r#"<a href="mailto:{address}" style="color:{ACCENT};text-decoration:none;">{address}</a>"#
+    )
+}
+
+/// The page: preview text, wordmark, the card with title and content, a
+/// closing line inside the card, and why the mail was sent under it.
+fn layout(title: &str, preheader: &str, content: &str, closing: &str, reason: &str) -> String {
     format!(
         r#"<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<meta name="supported-color-schemes" content="light">
 <title>{title}</title>
 </head>
-<body style="margin:0;padding:0;background:{CANVAS};font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:{CANVAS};">
-<tr><td align="center" style="padding:32px 16px;">
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:520px;background:#ffffff;border:1px solid {LINE};border-radius:12px;">
-<tr><td style="padding:32px 32px 8px;">
-<p style="margin:0 0 24px;font-size:18px;font-weight:700;color:{INK};">SketchFlow</p>
-<h1 style="margin:0 0 20px;font-size:22px;line-height:30px;color:{INK};">{title}</h1>
+<body style="margin:0;padding:0;background:{PAGE};font-family:{FONT};-webkit-font-smoothing:antialiased;">
+<div style="display:none;max-height:0;overflow:hidden;opacity:0;color:transparent;">{preheader}</div>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:{PAGE};">
+<tr><td align="center" style="padding:40px 16px;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:520px;">
+<tr><td style="padding:0 4px 20px;font-family:{FONT};font-size:17px;line-height:24px;font-weight:700;letter-spacing:-0.01em;color:{INK};">SketchFlow</td></tr>
+<tr><td style="padding:36px 36px 28px;background:#ffffff;border:1px solid {BORDER};border-radius:16px;font-family:{FONT};">
+<h1 style="margin:0 0 20px;font-size:22px;line-height:30px;font-weight:600;letter-spacing:-0.01em;color:{INK};">{title}</h1>
 {content}
+<p style="margin:20px 0 0;padding-top:20px;border-top:1px solid {BORDER};font-size:13px;line-height:20px;color:{MUTED};">{closing}</p>
 </td></tr>
+<tr><td style="padding:20px 4px 0;font-family:{FONT};font-size:12px;line-height:18px;color:{MUTED};">{reason}<br>SketchFlow &middot; {support}</td></tr>
 </table>
-<p style="margin:16px 0 0;font-size:12px;line-height:18px;color:{MUTED};">SketchFlow · <a href="mailto:{SUPPORT}" style="color:{LINK};">{SUPPORT}</a></p>
 </td></tr>
 </table>
 </body>
 </html>
-"#
+"#,
+        support = mail_link(SUPPORT),
     )
 }
 
@@ -169,5 +244,16 @@ mod tests {
         assert!(email
             .html
             .contains("https://sketchflow.online/reset-password?token=abc&amp;x=1"));
+        assert!(email.html.contains("This link expires in 60 minutes."));
+    }
+
+    #[test]
+    fn both_parts_say_why_the_mail_was_sent() {
+        let welcome = welcome("a@example.com", None, "https://sketchflow.online/dashboard");
+        let reset = password_reset("a@example.com", None, "https://x.test/r", 60);
+        for email in [&welcome, &reset] {
+            assert!(email.html.contains("You received this email because"));
+            assert!(email.text.contains("You received this email because"));
+        }
     }
 }
