@@ -3,10 +3,12 @@ mod frames;
 mod groups;
 mod icons;
 mod image;
+mod labels;
 pub mod oauth;
 mod ops;
 mod presentation;
 mod render;
+mod routing;
 
 use std::{sync::Arc, time::Duration};
 
@@ -267,6 +269,43 @@ struct ShapeInput {
     width: f64,
     height: f64,
     style: Option<ElementStyle>,
+    #[schemars(
+        description = "Text inside the shape, centred. It wraps to the shape's width and shrinks from fontSize toward minFontSize until it fits. It moves, resizes and is deleted with the shape."
+    )]
+    label: Option<String>,
+    #[schemars(description = "Largest label font size, 8-200. Default 16.")]
+    #[serde(default, deserialize_with = "lenient_f64")]
+    font_size: Option<f64>,
+    #[schemars(description = "Smallest size the label may shrink to, 8-200. Default 10.")]
+    #[serde(default, deserialize_with = "lenient_f64")]
+    min_font_size: Option<f64>,
+    #[schemars(
+        description = "Label font: sans (default), serif, mono, sketch, display or script."
+    )]
+    font_family: Option<FontFamily>,
+    #[schemars(description = "Label weight: normal (default) or bold.")]
+    font_weight: Option<FontWeight>,
+    #[schemars(description = "Label alignment: center (default), left or right.")]
+    text_align: Option<TextAlign>,
+    #[schemars(description = "Hex label colour. Defaults to the shape's stroke colour.")]
+    label_color: Option<String>,
+    #[schemars(
+        description = "Icon ID from search_icons to draw inside the shape, grouped with it."
+    )]
+    icon: Option<String>,
+    #[schemars(
+        description = "top (default with a label), left (label to its right) or center (icon only)."
+    )]
+    icon_position: Option<ops::IconPositionInput>,
+    #[schemars(
+        description = "Icon size, 12-256. Default about a third of the shape's smaller side."
+    )]
+    #[serde(default, deserialize_with = "lenient_f64")]
+    icon_size: Option<f64>,
+    #[schemars(
+        description = "Grow the shape to fit the label at fontSize instead of shrinking the text."
+    )]
+    auto_size: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -313,6 +352,23 @@ struct DrawConnectorInput {
     )]
     end_element_id: Option<String>,
     style: Option<ElementStyle>,
+    #[schemars(description = "Text on the arrow, on a white background; it moves with the arrow.")]
+    label: Option<String>,
+    #[schemars(description = "Where the label sits along the path, 0-1. Default: the middle.")]
+    #[serde(default, deserialize_with = "lenient_f64")]
+    label_position: Option<f64>,
+    #[schemars(
+        description = "orthogonal (default for arrows, routes around shapes), curved, or straight (default for lines)."
+    )]
+    routing: Option<ops::RoutingInput>,
+    #[schemars(description = "top, right, bottom, left or auto (default) side of startElementId.")]
+    start_side: Option<ops::SideInput>,
+    #[schemars(description = "top, right, bottom, left or auto (default) side of endElementId.")]
+    end_side: Option<ops::SideInput>,
+    #[schemars(description = "end (default for arrows), start, both or none.")]
+    arrowheads: Option<ops::ArrowheadsInput>,
+    #[schemars(description = "Draw the connector dashed.")]
+    dashed: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
@@ -355,7 +411,7 @@ struct AddTextInput {
 
 /// Font fields shared by `add_text` and `update_elements`. (Inlined in the
 /// inputs: serde's `flatten` cannot be combined with `deny_unknown_fields`.)
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 struct TextFont {
     font_size: Option<f64>,
     font_family: Option<FontFamily>,
@@ -489,7 +545,12 @@ struct UpdateElementInput {
     background_color: Option<String>,
     opacity: Option<f64>,
     text: Option<String>,
-    // Font fields apply to text and note elements only.
+    #[schemars(
+        description = "Label of a shape, arrow or icon: sets or replaces it (refitted to the shape), or \"\" removes it. Font fields then style the label."
+    )]
+    label: Option<String>,
+    // Font fields apply to text and note elements, or to the label of a
+    // shape, arrow or icon.
     #[schemars(description = "Font size in world units (8-200). Default 20.")]
     #[serde(default, deserialize_with = "lenient_f64")]
     font_size: Option<f64>,
@@ -621,7 +682,7 @@ impl McpServer {
 
     #[tool(
         name = "get_board",
-        description = "Read a board snapshot and revision. Elements are paginated; pass base_revision from this result when writing. To see the board as an image, use render_board."
+        description = "Read a board snapshot and revision. Elements are paginated; pass base_revision from this result when writing. A shape, connector or icon's text appears as its `label` field ({id, text, fontSize, ...}) and a shape's icon as its `icon` field ({id, iconId, position, size}), not as separate elements: change them with update_elements `label` or by moving the shape. To see the board as an image, use render_board."
     )]
     async fn get_board(
         &self,
@@ -718,7 +779,7 @@ impl McpServer {
 
     #[tool(
         name = "apply_operations",
-        description = "Apply many drawing operations in one atomic call: one revision bump, all or nothing. Each op has an \"op\" kind: shape, text, icon, connector, freehand, frame, image, update, delete, group or ungroup, with the same fields as the matching single tool. Give created elements a \"ref\" and use it in later ops wherever an element ID goes (connector from/to, update id, delete/group ids), so a whole diagram needs one call. Using a ref before the op that defines it is an error. On failure nothing is saved and the error names the failing op, as ops[i]. The result has revision, refs ({ref: elementId}) and one entry per op in results. Example ops: [{\"op\":\"shape\",\"ref\":\"kafka\",\"x\":320,\"y\":200,\"w\":180,\"h\":90}, {\"op\":\"shape\",\"ref\":\"flink\",\"x\":600,\"y\":200,\"w\":180,\"h\":90}, {\"op\":\"connector\",\"from\":\"kafka\",\"to\":\"flink\"}]. Check the result with render_board."
+        description = "Apply many drawing operations in one atomic call: one revision bump, all or nothing. Each op has an \"op\" kind: shape, text, icon, connector, freehand, frame, image, update, delete, group or ungroup, with the same fields as the matching single tool. Give created elements a \"ref\" and use it in later ops wherever an element ID goes (connector from/to, update id, delete/group ids), so a whole diagram needs one call. Using a ref before the op that defines it is an error. On failure nothing is saved and the error names the failing op, as ops[i]. The result has revision, refs ({ref: elementId}) and one entry per op in results. Shapes take a label (wrapped and shrunk to fit) and an icon from search_icons; connectors take a label and route around shapes, and arrows bound to a moved shape re-route. Example ops: [{\"op\":\"shape\",\"ref\":\"kafka\",\"x\":320,\"y\":200,\"w\":200,\"h\":96,\"label\":\"Kafka\",\"icon\":\"generic/layers\"}, {\"op\":\"shape\",\"ref\":\"flink\",\"x\":620,\"y\":200,\"w\":200,\"h\":96,\"label\":\"Flink\"}, {\"op\":\"connector\",\"from\":\"kafka\",\"to\":\"flink\",\"label\":\"consume\"}]. Warnings such as label_overflow or connector_crosses_shape come back on the op's result. Check the result with render_board."
     )]
     async fn apply_operations(
         &self,
@@ -796,7 +857,7 @@ impl McpServer {
 
     #[tool(
         name = "draw_connector",
-        description = "Create a line or arrow between two absolute canvas world-coordinate points. Pass startElementId and endElementId (ids from draw_shapes, add_icon or get_board) to join shapes or icons: the ends snap to their facing edges and arrows stay attached when they move."
+        description = "Create a line or arrow between two absolute canvas world-coordinate points. Pass startElementId and endElementId (ids from draw_shapes, add_icon or get_board) to join shapes or icons: the ends snap to their facing edges (or startSide/endSide), arrows route around other shapes, and they stay attached and re-route when the shapes move."
     )]
     async fn draw_connector(
         &self,
@@ -1212,10 +1273,11 @@ async fn get_board_snapshot(
     )
     .await?;
     let snapshot = collaboration::load_snapshot(app, &input.board_id).await?;
-    let offset = input.offset.unwrap_or(0).min(snapshot.elements.len());
+    let all = labels::fold(&snapshot.elements);
+    let offset = input.offset.unwrap_or(0).min(all.len());
     let limit = input.limit.unwrap_or(100).clamp(1, MAX_BOARD_PAGE_SIZE);
-    let end = offset.saturating_add(limit).min(snapshot.elements.len());
-    let elements = &snapshot.elements[offset..end];
+    let end = offset.saturating_add(limit).min(all.len());
+    let elements = &all[offset..end];
     let board_name = sqlx::query_scalar::<_, String>(
         "SELECT name FROM boards WHERE id = $1 AND deleted_at IS NULL",
     )
@@ -1227,10 +1289,10 @@ async fn get_board_snapshot(
         "boardId": snapshot.board_id,
         "name": board_name,
         "revision": snapshot.revision,
-        "totalElements": snapshot.elements.len(),
+        "totalElements": all.len(),
         "offset": offset,
         "elements": elements,
-        "nextOffset": (end < snapshot.elements.len()).then_some(end),
+        "nextOffset": (end < all.len()).then_some(end),
     }))
 }
 
@@ -1278,6 +1340,17 @@ async fn draw_shapes(
                 width: shape.width,
                 height: shape.height,
                 style: shape.style,
+                label: shape.label,
+                font_size: shape.font_size,
+                min_font_size: shape.min_font_size,
+                font_family: shape.font_family,
+                font_weight: shape.font_weight,
+                text_align: shape.text_align,
+                label_color: shape.label_color,
+                icon: shape.icon,
+                icon_position: shape.icon_position,
+                icon_size: shape.icon_size,
+                auto_size: shape.auto_size,
             })
         })
         .collect();
@@ -1324,6 +1397,13 @@ async fn draw_connector(
         start: Some(input.start),
         end: Some(input.end),
         style: input.style,
+        label: input.label,
+        label_position: input.label_position,
+        routing: input.routing,
+        start_side: input.start_side,
+        end_side: input.end_side,
+        arrowheads: input.arrowheads,
+        dashed: input.dashed,
     });
     let key = (
         input.board_id.as_str(),
@@ -1530,29 +1610,6 @@ struct ConnectorTarget {
     y: f64,
     width: f64,
     height: f64,
-}
-
-impl ConnectorTarget {
-    fn center(&self) -> (f64, f64) {
-        (self.x + self.width / 2.0, self.y + self.height / 2.0)
-    }
-
-    /// The middle of the edge facing `toward`, as the editor's `attachPoint`.
-    fn attach_toward(&self, toward: (f64, f64)) -> (&'static str, (f64, f64)) {
-        let (cx, cy) = self.center();
-        let (dx, dy) = (toward.0 - cx, toward.1 - cy);
-        if dx.abs() * self.height >= dy.abs() * self.width {
-            if dx >= 0.0 {
-                ("e", (self.x + self.width, cy))
-            } else {
-                ("w", (self.x, cy))
-            }
-        } else if dy >= 0.0 {
-            ("s", (cx, self.y + self.height))
-        } else {
-            ("n", (cx, self.y))
-        }
-    }
 }
 
 fn connector_target(elements: &[Value], id: Option<&str>) -> AppResult<Option<ConnectorTarget>> {
@@ -1838,16 +1895,13 @@ mod tests {
     }
 
     #[test]
-    fn connectors_attach_to_the_edge_facing_the_other_end() {
+    fn connector_targets_must_be_boxes() {
         let elements = vec![
             json!({"id": "a", "type": "svg", "x": 0.0, "y": 0.0, "width": 64.0, "height": 64.0}),
             json!({"id": "t", "type": "text", "x": 0.0, "y": 0.0, "width": 10.0, "height": 10.0}),
         ];
         let target = connector_target(&elements, Some("a")).unwrap().unwrap();
-        assert_eq!(target.attach_toward((300.0, 40.0)), ("e", (64.0, 32.0)));
-        assert_eq!(target.attach_toward((-300.0, 0.0)), ("w", (0.0, 32.0)));
-        assert_eq!(target.attach_toward((20.0, 400.0)), ("s", (32.0, 64.0)));
-        assert_eq!(target.attach_toward((40.0, -200.0)), ("n", (32.0, 0.0)));
+        assert_eq!((target.x, target.width, target.height), (0.0, 64.0, 64.0));
         assert!(connector_target(&elements, None).unwrap().is_none());
         assert!(connector_target(&elements, Some("missing")).is_err());
         assert!(connector_target(&elements, Some("t")).is_err());

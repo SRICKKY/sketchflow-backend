@@ -15,11 +15,11 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{json, Map, Value};
 
 use super::{
-    apply_mcp_batch, apply_style, assign_mcp_identity, base_element, connector_target,
-    fit_text_box, frames, groups, icons, image, lenient_f64, next_z_index, set_optional,
-    set_optional_string, validate_coordinate, validate_geometry, validate_point, ConnectorKind,
-    ElementStyle, FontFamily, FontStyle, FontWeight, McpPrincipal, PointInput, ShapeKind,
-    TextAlign, TextFont, UpdateElementInput, MAX_COORDINATE, MCP_WRITE_SCOPE,
+    apply_mcp_batch, apply_style, assign_mcp_identity, base_element, fit_text_box, frames, groups,
+    icons, image, lenient_f64, next_z_index, routing::Side, set_optional, set_optional_string,
+    validate_coordinate, validate_geometry, validate_point, ConnectorKind, ElementStyle,
+    FontFamily, FontStyle, FontWeight, McpPrincipal, PointInput, ShapeKind, TextAlign, TextFont,
+    UpdateElementInput, MAX_COORDINATE, MCP_WRITE_SCOPE,
 };
 use crate::{
     authz::{self, BoardRole},
@@ -28,6 +28,10 @@ use crate::{
     routes::collaboration,
     state::AppState,
 };
+
+mod decorate;
+
+use decorate::RoutePref;
 
 /// Operations in one `apply_operations` call.
 pub(super) const MAX_OPERATIONS: usize = 300;
@@ -144,6 +148,127 @@ pub(super) struct ShapeOp {
     #[schemars(description = "Height (alias h), positive.")]
     pub height: f64,
     pub style: Option<ElementStyle>,
+    #[schemars(
+        description = "Text inside the shape, centred. It wraps to the shape's width and shrinks from fontSize toward minFontSize until it fits. The label belongs to the shape: it moves, resizes and is deleted with it, and get_board returns it as the shape's label field."
+    )]
+    pub label: Option<String>,
+    #[schemars(description = "Largest label font size, 8-200. Default 16.")]
+    #[serde(default, deserialize_with = "lenient_f64")]
+    pub font_size: Option<f64>,
+    #[schemars(description = "Smallest size the label may shrink to, 8-200. Default 10.")]
+    #[serde(default, deserialize_with = "lenient_f64")]
+    pub min_font_size: Option<f64>,
+    #[schemars(
+        description = "Label font: sans (default), serif, mono, sketch, display or script."
+    )]
+    pub font_family: Option<FontFamily>,
+    #[schemars(description = "Label weight: normal (default) or bold.")]
+    pub font_weight: Option<FontWeight>,
+    #[schemars(description = "Label alignment: center (default), left or right.")]
+    pub text_align: Option<TextAlign>,
+    #[schemars(
+        description = "Hex label colour such as \"#ffffff\". Defaults to the shape's stroke colour."
+    )]
+    pub label_color: Option<String>,
+    #[schemars(
+        description = "Icon ID from search_icons to draw inside the shape. It is grouped with the shape, so it moves and is deleted with it."
+    )]
+    pub icon: Option<String>,
+    #[schemars(
+        description = "top (default with a label: icon above, label below), left (label to its right) or center (icon only, no label)."
+    )]
+    pub icon_position: Option<IconPositionInput>,
+    #[schemars(
+        description = "Icon width and height, 12-256. Default about a third of the shape's smaller side."
+    )]
+    #[serde(default, deserialize_with = "lenient_f64")]
+    pub icon_size: Option<f64>,
+    #[schemars(
+        description = "Grow the shape (down and to the right) so the label fits at fontSize, instead of shrinking the text."
+    )]
+    pub auto_size: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum IconPositionInput {
+    Top,
+    Left,
+    Center,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum RoutingInput {
+    Straight,
+    Orthogonal,
+    Curved,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum SideInput {
+    Top,
+    Right,
+    Bottom,
+    Left,
+    Auto,
+}
+
+impl SideInput {
+    pub(super) fn side(self) -> Option<Side> {
+        match self {
+            Self::Top => Some(Side::North),
+            Self::Right => Some(Side::East),
+            Self::Bottom => Some(Side::South),
+            Self::Left => Some(Side::West),
+            Self::Auto => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum ArrowheadsInput {
+    None,
+    Start,
+    End,
+    Both,
+}
+
+/// The label and icon fields of a shape, shared by `draw_shapes` and
+/// `apply_operations`.
+#[derive(Debug, Clone, Default)]
+pub(super) struct ShapeDecor {
+    pub label: Option<String>,
+    pub font_size: Option<f64>,
+    pub min_font_size: Option<f64>,
+    pub font_family: Option<FontFamily>,
+    pub font_weight: Option<FontWeight>,
+    pub text_align: Option<TextAlign>,
+    pub label_color: Option<String>,
+    pub icon: Option<String>,
+    pub icon_position: Option<IconPositionInput>,
+    pub icon_size: Option<f64>,
+    pub auto_size: Option<bool>,
+}
+
+impl ShapeOp {
+    fn decor(&mut self) -> ShapeDecor {
+        ShapeDecor {
+            label: self.label.take(),
+            font_size: self.font_size,
+            min_font_size: self.min_font_size,
+            font_family: self.font_family,
+            font_weight: self.font_weight,
+            text_align: self.text_align,
+            label_color: self.label_color.take(),
+            icon: self.icon.take(),
+            icon_position: self.icon_position,
+            icon_size: self.icon_size,
+            auto_size: self.auto_size,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -224,6 +349,31 @@ pub(super) struct ConnectorOp {
     #[schemars(description = "End point in world coordinates. Required when to is not given.")]
     pub end: Option<PointInput>,
     pub style: Option<ElementStyle>,
+    #[schemars(
+        description = "Text on the connector, on a white background so the line does not run through it. Arrows only; it moves with the arrow."
+    )]
+    pub label: Option<String>,
+    #[schemars(
+        description = "Where the label sits along the path, 0 (start) to 1 (end). Default: the middle, where the editor keeps it after a move."
+    )]
+    #[serde(default, deserialize_with = "lenient_f64")]
+    pub label_position: Option<f64>,
+    #[schemars(
+        description = "orthogonal (default for arrows): right-angle route around other shapes. curved: the same route, smoothed. straight (default for lines): a direct line."
+    )]
+    pub routing: Option<RoutingInput>,
+    #[schemars(
+        description = "Side of the from element to attach to: top, right, bottom, left or auto (default, picks the best)."
+    )]
+    pub start_side: Option<SideInput>,
+    #[schemars(
+        description = "Side of the to element to attach to: top, right, bottom, left or auto (default)."
+    )]
+    pub end_side: Option<SideInput>,
+    #[schemars(description = "Arrowheads: end (default for arrows), start, both or none.")]
+    pub arrowheads: Option<ArrowheadsInput>,
+    #[schemars(description = "Draw the connector dashed (same as style.strokeStyle \"dashed\").")]
+    pub dashed: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -319,6 +469,14 @@ pub(super) struct Planner<'a> {
     z_index: i64,
     groups_made: usize,
     images: HashMap<usize, ResolvedImage>,
+    /// Geometry before the batch, to tell what moved.
+    original_geometry: HashMap<String, [f64; 5]>,
+    /// Connectors made in this batch, routed once all operations are in.
+    route_prefs: HashMap<String, RoutePref>,
+    /// Warnings of the operation being applied.
+    warnings: Vec<Value>,
+    /// Warnings found after all operations, with the operation they belong to.
+    late_warnings: Vec<(usize, Value)>,
 }
 
 /// An operation that could not be applied.
@@ -391,6 +549,7 @@ impl<'a> Planner<'a> {
             .filter_map(|e| Some((e["id"].as_str()?.to_owned(), e["zIndex"].as_i64()?)))
             .collect();
         let z_index = next_z_index(&board);
+        let original_geometry = Self::geometry_snapshot(&board);
         Ok(Self {
             operation_id,
             board,
@@ -405,6 +564,10 @@ impl<'a> Planner<'a> {
             z_index,
             groups_made: 0,
             images: HashMap::new(),
+            original_geometry,
+            route_prefs: HashMap::new(),
+            warnings: Vec::new(),
+            late_warnings: Vec::new(),
         })
     }
 
@@ -415,6 +578,7 @@ impl<'a> Planner<'a> {
 
     /// Applies every operation, stopping at the first failure.
     pub(super) fn run(mut self, ops: Vec<Operation>) -> Result<Plan, OpFailure> {
+        self.warnings.clear();
         let mut results = Vec::with_capacity(ops.len());
         for (index, op) in ops.into_iter().enumerate() {
             self.current = index;
@@ -431,7 +595,19 @@ impl<'a> Planner<'a> {
             }
             result["index"] = json!(index);
             result["op"] = json!(name);
+            if !self.warnings.is_empty() {
+                result["warnings"] = Value::Array(std::mem::take(&mut self.warnings));
+            }
             results.push(result);
+        }
+        self.finish_routes()?;
+        for (index, warning) in std::mem::take(&mut self.late_warnings) {
+            if let Some(result) = results.get_mut(index) {
+                match result.get_mut("warnings").and_then(Value::as_array_mut) {
+                    Some(list) => list.push(warning),
+                    None => result["warnings"] = json!([warning]),
+                }
+            }
         }
         let touched: HashSet<&str> = self.touched.iter().map(String::as_str).collect();
         let upserts = self
@@ -549,7 +725,7 @@ impl<'a> Planner<'a> {
         }
     }
 
-    fn shape(&mut self, op: ShapeOp) -> AppResult<Value> {
+    fn shape(&mut self, mut op: ShapeOp) -> AppResult<Value> {
         validate_geometry(op.x, op.y, op.width, op.height)?;
         if op.width <= 0.0 || op.height <= 0.0 {
             return Err(AppError::BadRequest(
@@ -564,9 +740,14 @@ impl<'a> Planner<'a> {
         let z = self.take_z();
         let mut element = base_element(kind, op.x, op.y, op.width, op.height, z);
         let id = self.identify(&mut element);
-        apply_style(&mut element, op.style);
+        apply_style(&mut element, op.style.take());
+        let (extras, mut result) = self.decorate_shape(&mut element, op.decor())?;
         self.place(element);
-        Ok(json!({ "elementId": id }))
+        for extra in extras {
+            self.place(extra);
+        }
+        result["elementId"] = json!(id);
+        Ok(result)
     }
 
     fn text(&mut self, op: TextOp) -> AppResult<Value> {
@@ -673,75 +854,6 @@ impl<'a> Planner<'a> {
             "labelId": label_id,
             "name": icon.name,
         }))
-    }
-
-    fn connector(&mut self, op: ConnectorOp) -> AppResult<Value> {
-        let start_id = op.from.as_deref().map(|id| self.resolve(id)).transpose()?;
-        let end_id = op.to.as_deref().map(|id| self.resolve(id)).transpose()?;
-        let start_box = connector_target(&self.board, start_id.as_deref())?;
-        let end_box = connector_target(&self.board, end_id.as_deref())?;
-        let point = |given: Option<PointInput>,
-                     target: Option<super::ConnectorTarget>,
-                     which: &str| {
-            match (given, target) {
-                (Some(point), _) => {
-                    validate_point(&point)?;
-                    Ok(point)
-                }
-                (None, Some(target)) => {
-                    let (x, y) = target.center();
-                    Ok(PointInput { x, y })
-                }
-                (None, None) => Err(AppError::BadRequest(format!(
-                    "Give the connector's {which} point or the element it attaches to."
-                ))),
-            }
-        };
-        let mut start = point(op.start, start_box, "start")?;
-        let mut end = point(op.end, end_box, "end")?;
-        // Each bound end faces the other end: its shape's centre, or its point.
-        let start_toward = end_box.map_or((end.x, end.y), |b| b.center());
-        let end_toward = start_box.map_or((start.x, start.y), |b| b.center());
-        let start_side = start_box.map(|b| {
-            let (side, (x, y)) = b.attach_toward(start_toward);
-            start = PointInput { x, y };
-            side
-        });
-        let end_side = end_box.map(|b| {
-            let (side, (x, y)) = b.attach_toward(end_toward);
-            end = PointInput { x, y };
-            side
-        });
-        let kind = match op.kind.unwrap_or(ConnectorKind::Arrow) {
-            ConnectorKind::Line => "line",
-            ConnectorKind::Arrow => "arrow",
-        };
-        let x = start.x.min(end.x);
-        let y = start.y.min(end.y);
-        let width = (end.x - start.x).abs().max(1.0);
-        let height = (end.y - start.y).abs().max(1.0);
-        validate_geometry(x, y, width, height)?;
-        let z = self.take_z();
-        let mut element = base_element(kind, x, y, width, height, z);
-        let id = self.identify(&mut element);
-        let start_point = json!({"x": start.x - x, "y": start.y - y});
-        let end_point = json!({"x": end.x - x, "y": end.y - y});
-        element.insert("points".into(), json!([start_point, end_point]));
-        if kind == "arrow" {
-            element.insert("startArrowhead".into(), json!("none"));
-            element.insert("endArrowhead".into(), json!("arrow"));
-            let binding = |id: &Option<String>, side: Option<&str>| match (id, side) {
-                (Some(id), Some(side)) => json!({"elementId": id, "focus": 0.5, "side": side}),
-                _ => Value::Null,
-            };
-            element.insert("startBinding".into(), binding(&start_id, start_side));
-            element.insert("endBinding".into(), binding(&end_id, end_side));
-            element.insert("arrowType".into(), json!("elbow"));
-            element.insert("routing".into(), json!("elbow"));
-        }
-        apply_style(&mut element, op.style);
-        self.place(element);
-        Ok(json!({ "elementId": id }))
     }
 
     fn freehand(&mut self, op: FreehandOp) -> AppResult<Value> {
@@ -894,6 +1006,7 @@ impl<'a> Planner<'a> {
             && update.background_color.is_none()
             && update.opacity.is_none()
             && update.text.is_none()
+            && update.label.is_none()
             && font.is_empty()
         {
             return Err(AppError::BadRequest(
@@ -915,7 +1028,7 @@ impl<'a> Planner<'a> {
         if let Some(text) = update.text {
             if !is_text {
                 return Err(AppError::BadRequest(
-                    "Only text and note elements can have their text changed.".into(),
+                    "Only text and note elements can have their text changed; use label for shapes, arrows and icons.".into(),
                 ));
             }
             if text.chars().count() > 20_000 {
@@ -925,12 +1038,16 @@ impl<'a> Planner<'a> {
             }
             element.insert("text".into(), json!(text));
         }
-        if !font.is_empty() {
-            if !is_text {
+        // On a shape, arrow or icon, font fields style its label.
+        let label_font = (!font.is_empty() && !is_text).then_some(font);
+        if let Some(label_font) = &label_font {
+            if !super::labels::is_label_container(&original) {
                 return Err(AppError::BadRequest(
-                    "Font fields apply only to text and note elements.".into(),
+                    "Font fields apply only to text, notes and labels.".into(),
                 ));
             }
+            let _ = label_font;
+        } else if !font.is_empty() {
             font.apply(&mut element)?;
         }
         // Keep free text boxes tall enough for their lines unless the caller
@@ -952,10 +1069,22 @@ impl<'a> Planner<'a> {
         let mut updates = vec![Value::Object(element)];
         let moved_ids: HashSet<String> = moved.then(|| id.clone()).into_iter().collect();
         frames::apply_moves(&self.board, &mut updates, &moved_ids)?;
+        let before: Vec<Value> = updates
+            .iter()
+            .filter_map(|u| u["id"].as_str().and_then(|i| self.get(i)).cloned())
+            .collect();
         for element in updates {
             self.upsert(element);
         }
-        Ok(json!({ "elementId": id }))
+        for element in &before {
+            self.sync_dependents(element);
+        }
+        let mut result = json!({ "elementId": id });
+        if update.label.is_some() || label_font.is_some() {
+            let label_id = self.set_label(&id, update.label, label_font)?;
+            result["labelId"] = json!(label_id);
+        }
+        Ok(result)
     }
 
     fn ids(&self, ids: &[String]) -> AppResult<Vec<String>> {
@@ -985,6 +1114,21 @@ impl<'a> Planner<'a> {
                 return Err(AppError::Forbidden(
                     "Locked elements cannot be deleted by an agent.".into(),
                 ));
+            }
+        }
+        // A shape's icon goes with it.
+        let icons: Vec<String> = ids
+            .iter()
+            .filter_map(|id| self.get(id))
+            .filter(|e| super::labels::is_shape(e))
+            .filter_map(|shape| super::labels::shape_icon(&self.board, shape))
+            .filter(|icon| icon["locked"].as_bool() != Some(true))
+            .filter_map(|icon| icon["id"].as_str().map(str::to_owned))
+            .filter(|icon| !ids.contains(icon))
+            .collect();
+        for icon in icons {
+            if !ids.contains(&icon) {
+                ids.push(icon);
             }
         }
         // Labels belong to their shape, icon or connector.
@@ -1435,6 +1579,256 @@ mod tests {
         for element in &retry.upserts {
             let before = saved.iter().find(|e| e["id"] == element["id"]).unwrap();
             assert_eq!(before["zIndex"], element["zIndex"]);
+        }
+    }
+
+    fn of_type<'a>(plan: &'a Plan, kind: &str) -> Vec<&'a Value> {
+        plan.upserts.iter().filter(|e| e["type"] == kind).collect()
+    }
+
+    #[test]
+    fn shapes_carry_a_fitted_label_and_a_grouped_icon() {
+        let plan = plan(
+            vec![],
+            json!([{
+                "op": "shape", "ref": "db", "x": 0, "y": 0, "w": 160, "h": 100,
+                "label": "Click events store", "icon": "generic/database",
+                "fontWeight": "bold"
+            }]),
+        )
+        .unwrap();
+        let shape = upserted(&plan, &plan.refs["db"]);
+        let label = of_type(&plan, "text")[0];
+        let icon = of_type(&plan, "svg")[0];
+        assert_eq!(label["containerId"], shape["id"]);
+        assert_eq!(label["fontWeight"], "bold");
+        assert_eq!(label["verticalAlign"], "bottom");
+        assert_eq!(icon["groupId"], shape["groupId"]);
+        // Icon above the label, both inside the shape and drawn over it.
+        assert!(icon["y"].as_f64().unwrap() < label["y"].as_f64().unwrap());
+        assert!(icon["zIndex"].as_i64() > shape["zIndex"].as_i64());
+        assert_eq!(plan.results[0]["iconPosition"], "top");
+        assert_eq!(plan.results[0]["labelId"], label["id"]);
+    }
+
+    #[test]
+    fn long_labels_shrink_to_fit_or_grow_the_shape() {
+        let text = "Aggregates click events per campaign every minute and writes them out";
+        let shrunk = plan(
+            vec![],
+            json!([{"op": "shape", "x": 0, "y": 0, "w": 140, "h": 80, "label": text}]),
+        )
+        .unwrap();
+        let size = of_type(&shrunk, "text")[0]["fontSize"].as_f64().unwrap();
+        assert!((10.0..16.0).contains(&size), "{size}");
+
+        let grown = plan(
+            vec![],
+            json!([{"op": "shape", "ref": "s", "x": 0, "y": 0, "w": 140, "h": 80, "label": text, "autoSize": true}]),
+        )
+        .unwrap();
+        assert_eq!(of_type(&grown, "text")[0]["fontSize"], json!(16.0));
+        let shape = upserted(&grown, &grown.refs["s"]);
+        assert!(shape["height"].as_f64().unwrap() > 80.0);
+        assert_eq!(shape["x"], json!(0.0));
+    }
+
+    #[test]
+    fn connectors_route_around_shapes_and_carry_a_label() {
+        let plan = plan(
+            vec![],
+            json!([
+                {"op": "shape", "ref": "a", "x": 0, "y": 0, "w": 100, "h": 60},
+                {"op": "shape", "ref": "wall", "x": 200, "y": -100, "w": 80, "h": 260},
+                {"op": "shape", "ref": "b", "x": 400, "y": 0, "w": 100, "h": 60},
+                {"op": "connector", "ref": "e", "from": "a", "to": "b",
+                 "label": "events", "arrowheads": "both", "dashed": true}
+            ]),
+        )
+        .unwrap();
+        let arrow = upserted(&plan, &plan.refs["e"]);
+        let (x, y) = (arrow["x"].as_f64().unwrap(), arrow["y"].as_f64().unwrap());
+        let points: Vec<(f64, f64)> = arrow["points"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| (x + p["x"].as_f64().unwrap(), y + p["y"].as_f64().unwrap()))
+            .collect();
+        assert!(points.len() > 2, "{points:?}");
+        let wall = super::super::routing::Rect {
+            x: 200.0,
+            y: -100.0,
+            width: 80.0,
+            height: 260.0,
+        };
+        assert!(
+            !super::super::routing::crosses(&points, &wall),
+            "{points:?}"
+        );
+        // Every segment is horizontal or vertical.
+        assert!(points
+            .windows(2)
+            .all(|w| w[0].0 == w[1].0 || w[0].1 == w[1].1));
+        assert_eq!(arrow["startArrowhead"], "arrow");
+        assert_eq!(arrow["strokeStyle"], "dashed");
+        let label = of_type(&plan, "text")[0];
+        assert_eq!(label["containerId"], arrow["id"]);
+        assert_eq!(label["backgroundColor"], "#ffffff");
+        assert!(
+            plan.results[3]["warnings"].is_null()
+                || plan.results[3]["warnings"].as_array().unwrap().is_empty()
+        );
+    }
+
+    #[test]
+    fn connector_sides_are_honoured() {
+        let plan = plan(
+            vec![],
+            json!([
+                {"op": "shape", "ref": "a", "x": 0, "y": 0, "w": 100, "h": 60},
+                {"op": "shape", "ref": "b", "x": 400, "y": 0, "w": 100, "h": 60},
+                {"op": "connector", "ref": "e", "from": "a", "to": "b", "startSide": "bottom", "endSide": "bottom"}
+            ]),
+        )
+        .unwrap();
+        let arrow = upserted(&plan, &plan.refs["e"]);
+        assert_eq!(arrow["startBinding"]["side"], "s");
+        assert_eq!(arrow["endBinding"]["side"], "s");
+        assert_eq!(arrow["y"], json!(60.0));
+    }
+
+    #[test]
+    fn moving_a_shape_moves_its_label_and_icon_and_reroutes_its_arrows() {
+        let made = plan(
+            vec![],
+            json!([
+                {"op": "shape", "ref": "a", "x": 0, "y": 0, "w": 120, "h": 80, "label": "A", "icon": "generic/database"},
+                {"op": "shape", "ref": "b", "x": 400, "y": 0, "w": 120, "h": 80},
+                {"op": "connector", "ref": "e", "from": "a", "to": "b"}
+            ]),
+        )
+        .unwrap();
+        let a = made.refs["a"].clone();
+        let e = made.refs["e"].clone();
+        let board = made.upserts.clone();
+        let label_before = of_type(&made, "text")[0]["y"].as_f64().unwrap();
+        let icon_before = of_type(&made, "svg")[0]["x"].as_f64().unwrap();
+        let moved = plan(
+            board,
+            json!([{"op": "update", "id": a, "x": 100, "y": 300}]),
+        )
+        .unwrap();
+        let label = of_type(&moved, "text")[0];
+        let icon = of_type(&moved, "svg")[0];
+        assert_eq!(label["y"].as_f64().unwrap(), label_before + 300.0);
+        assert_eq!(icon["x"].as_f64().unwrap(), icon_before + 100.0);
+        let arrow = upserted(&moved, &e);
+        // Now below and left of b: still bound, starting at a's new box.
+        assert_eq!(arrow["startBinding"]["elementId"], json!(a));
+        assert!(arrow["y"].as_f64().unwrap() >= 300.0);
+    }
+
+    #[test]
+    fn labels_can_be_set_restyled_and_removed() {
+        let board = vec![existing("box", "rectangle", 0.0, 0.0)];
+        let set = plan(
+            board.clone(),
+            json!([{"op": "update", "id": "box", "label": "Hello", "fontSize": 12}]),
+        )
+        .unwrap();
+        let label = of_type(&set, "text")[0].clone();
+        assert_eq!(label["containerId"], "box");
+        assert_eq!(label["fontSize"], json!(12.0));
+        assert_eq!(set.results[0]["labelId"], label["id"]);
+
+        let mut with_label = board;
+        with_label.push(label.clone());
+        let removed = plan(
+            with_label,
+            json!([{"op": "update", "id": "box", "label": ""}]),
+        )
+        .unwrap();
+        assert_eq!(removed.deleted, [label["id"].as_str().unwrap()]);
+
+        let failure = plan(
+            vec![existing("box", "rectangle", 0.0, 0.0)],
+            json!([{"op": "update", "id": "box", "text": "Hi"}]),
+        )
+        .err()
+        .unwrap();
+        assert!(
+            failure.error.to_string().contains("label"),
+            "{}",
+            failure.error
+        );
+    }
+
+    #[test]
+    fn deleting_a_shape_deletes_its_icon() {
+        let made = plan(
+            vec![],
+            json!([{"op": "shape", "ref": "a", "x": 0, "y": 0, "w": 120, "h": 80, "label": "A", "icon": "generic/database"}]),
+        )
+        .unwrap();
+        let a = made.refs["a"].clone();
+        let deleted = plan(made.upserts.clone(), json!([{"op": "delete", "ids": [a]}])).unwrap();
+        assert_eq!(deleted.deleted.len(), 3);
+    }
+
+    /// The ad-click pipeline from the MCP brief, drawn in one batch: every
+    /// connector clears every box. Set SKETCHFLOW_PREVIEW to a .png path to
+    /// see it.
+    #[test]
+    fn the_ad_click_design_draws_in_one_batch_without_crossings() {
+        let shape = |r: &str, x: i32, y: i32, label: &str, icon: &str| {
+            json!({"op": "shape", "ref": r, "x": x, "y": y, "w": 220, "h": 96,
+                   "label": label, "icon": icon, "iconPosition": "left",
+                   "style": {"backgroundColor": "#ccfbf1", "fillStyle": "solid"}})
+        };
+        let edge = |from: &str, to: &str, label: &str| json!({"op": "connector", "from": from, "to": to, "label": label});
+        let ops = json!([
+            {"op": "frame", "ref": "f", "x": -40, "y": -80, "w": 1820, "h": 760, "name": "Ad click aggregation"},
+            shape("client", 0, 200, "Ad clients", "generic/smartphone"),
+            shape("lb", 300, 200, "Load balancer", "generic/network"),
+            shape("ingest", 600, 200, "Click ingest API", "generic/server"),
+            shape("kafka", 900, 200, "Kafka: click topic", "generic/layers"),
+            shape("flink", 1200, 200, "Flink aggregator", "generic/workflow"),
+            shape("redis", 1200, 20, "Redis dedup", "generic/database-zap"),
+            shape("olap", 1200, 420, "ClickHouse OLAP", "generic/database"),
+            shape("s3", 900, 420, "S3 raw archive", "generic/archive"),
+            shape("query", 600, 420, "Query service", "generic/search"),
+            shape("dash", 300, 420, "Advertiser dashboard", "generic/layout-dashboard"),
+            edge("client", "lb", "HTTPS"),
+            edge("lb", "ingest", ""),
+            edge("ingest", "kafka", "produce"),
+            edge("kafka", "flink", "consume"),
+            edge("flink", "redis", "dedup"),
+            edge("flink", "olap", "1-min rollups"),
+            edge("kafka", "s3", "archive"),
+            edge("olap", "query", "SQL"),
+            edge("query", "dash", "")
+        ]);
+        let mut ops = ops.as_array().unwrap().clone();
+        for op in &mut ops {
+            if op["label"] == "" {
+                op.as_object_mut().unwrap().remove("label");
+            }
+        }
+        let plan = plan(vec![], Value::Array(ops)).unwrap();
+        let warnings: Vec<_> = plan
+            .results
+            .iter()
+            .filter_map(|r| r["warnings"].as_array())
+            .flatten()
+            .collect();
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        let view = super::super::render::choose_view(&plan.upserts, None, None, Some(1.0)).unwrap();
+        let svg = super::super::render::board_svg(&plan.upserts, &view, &Default::default(), false);
+        let png = super::super::render::rasterize(&svg, &view).unwrap();
+        assert!(png.starts_with(b"\x89PNG"));
+        if let Ok(path) = std::env::var("SKETCHFLOW_PREVIEW") {
+            std::fs::write(path, png).unwrap();
         }
     }
 
