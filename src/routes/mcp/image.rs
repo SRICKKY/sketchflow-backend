@@ -19,19 +19,17 @@ use reqwest::{
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_json::{json, Map, Value};
+use serde_json::Value;
 
 use super::{
-    apply_mcp_batch, assign_mcp_identity, base_element, next_z_index, preserved_z_index,
-    validate_coordinate, validate_geometry, McpPrincipal, MCP_WRITE_SCOPE,
+    ops::{self, ImageOp, Operation, ResolvedImage},
+    validate_coordinate, validate_geometry, McpPrincipal,
 };
 use crate::{
     assets,
-    authz::{self, BoardRole},
     billing::limits,
     editor::store,
     error::{AppError, AppResult},
-    routes::collaboration,
     state::AppState,
 };
 
@@ -77,29 +75,56 @@ pub(super) async fn add_image(
     principal: &McpPrincipal,
     input: AddImageInput,
 ) -> AppResult<Value> {
-    if !principal.has_scope(MCP_WRITE_SCOPE) {
-        return Err(AppError::Forbidden(
-            "This authorization does not include boards:write.".into(),
-        ));
-    }
-    let access = authz::require_board_role(
-        &app.db,
+    let op = Operation::Image(ImageOp {
+        reference: None,
+        url: input.url,
+        data: input.data,
+        x: input.x,
+        y: input.y,
+        width: input.width,
+        height: input.height,
+    });
+    let outcome = ops::run(
+        app,
+        principal,
         &input.board_id,
-        &principal.user_id,
-        BoardRole::Editor,
+        input.base_revision,
+        &input.client_operation_id,
+        "add_image",
+        vec![op],
     )
-    .await?;
-    store::validate_client_operation_id(&input.client_operation_id)?;
-    validate_coordinate(input.x)?;
-    validate_coordinate(input.y)?;
-    for size in [input.width, input.height].into_iter().flatten() {
+    .await
+    .map_err(ops::RunError::into_single)?;
+    let mut result = outcome.result;
+    if let Some(image) = outcome.results[0].get("image") {
+        result["image"] = image.clone();
+    }
+    Ok(result)
+}
+
+/// Checks an image operation, fetches or decodes its bytes and stores them
+/// for the board. `nth_new` counts the new images in this batch, for the
+/// per-board image cap. Limits follow the board owner's plan, as browser
+/// uploads do.
+pub(super) async fn prepare(
+    app: &AppState,
+    principal: &McpPrincipal,
+    board_id: &str,
+    owner_id: &str,
+    board: &[Value],
+    nth_new: usize,
+    op: &ImageOp,
+) -> AppResult<ResolvedImage> {
+    validate_coordinate(op.x)?;
+    validate_coordinate(op.y)?;
+    for size in [op.width, op.height].into_iter().flatten() {
         if !size.is_finite() || size <= 0.0 {
             return Err(AppError::BadRequest(
                 "Image width and height must be positive.".into(),
             ));
         }
     }
-    let source = match (input.url.as_deref(), input.data.as_deref()) {
+    let source = match (op.url.as_deref(), op.data.as_deref()) {
         (Some(url), None) => Source::Url(url),
         (None, Some(data)) => Source::Data(data),
         _ => {
@@ -109,34 +134,13 @@ pub(super) async fn add_image(
         }
     };
 
-    let snapshot = collaboration::load_snapshot(app, &input.board_id).await?;
-    // A retried call whose image is already on the board is answered from the
-    // board, without fetching and storing the image a second time.
-    let mut probe = Map::new();
-    assign_mcp_identity(&mut probe, &input.client_operation_id, 0);
-    let element_id = probe["id"].as_str().unwrap_or_default().to_owned();
-    if snapshot
-        .elements
-        .iter()
-        .any(|element| element["id"].as_str() == Some(element_id.as_str()))
-    {
-        return Ok(json!({
-            "boardId": input.board_id,
-            "operationId": input.client_operation_id,
-            "revision": snapshot.revision,
-            "upsertedIds": [element_id],
-            "deletedIds": [],
-            "replayed": true,
-        }));
-    }
-
-    // Image limits follow the board owner's plan, as browser uploads do.
-    let owner_is_pro = store::owner_is_pro(&app.db, &access.owner_id).await?;
-    let image_count = snapshot
-        .elements
+    let owner_is_pro = store::owner_is_pro(&app.db, owner_id).await?;
+    let image_count = board
         .iter()
         .filter(|element| element["type"] == "image")
-        .count() as i64;
+        .count() as i64
+        + nth_new as i64
+        - 1;
     let count_cap = limits::image_count_cap(owner_is_pro);
     if image_count >= count_cap {
         return Err(AppError::BadRequest(if owner_is_pro {
@@ -161,13 +165,9 @@ pub(super) async fn add_image(
         })?,
     };
     let image = inspect_image(&bytes)?;
-    let (width, height) = display_size(
-        image.width as f64,
-        image.height as f64,
-        input.width,
-        input.height,
-    );
-    validate_geometry(input.x, input.y, width, height)?;
+    let (width, height) =
+        display_size(image.width as f64, image.height as f64, op.width, op.height);
+    validate_geometry(op.x, op.y, width, height)?;
 
     let asset = assets::save_asset(
         &app.db,
@@ -179,57 +179,23 @@ pub(super) async fn add_image(
     )
     .await?;
     // Tie the asset to the board so only board members can read it, and so
-    // the cleanup job removes it if the element below is never saved.
+    // the cleanup job removes it if the element is never saved.
     sqlx::query(
         "UPDATE assets SET owner_id = $2, board_id = $3, completed_at = now() WHERE id = $1",
     )
     .bind(&asset.id)
     .bind(&principal.user_id)
-    .bind(&input.board_id)
+    .bind(board_id)
     .execute(&app.db)
     .await?;
-
-    let mut element = base_element(
-        "image",
-        input.x,
-        input.y,
+    Ok(ResolvedImage {
+        asset_id: asset.id,
+        mime_type: image.mime_type.to_owned(),
+        natural_width: image.width as f64,
+        natural_height: image.height as f64,
         width,
         height,
-        next_z_index(&snapshot.elements),
-    );
-    assign_mcp_identity(&mut element, &input.client_operation_id, 0);
-    if let Some(z_index) = preserved_z_index(&snapshot.elements, &element) {
-        element.insert("zIndex".into(), json!(z_index));
-    }
-    // Match the editor's image defaults: no border or fill.
-    element.insert("strokeWidth".into(), json!(0));
-    element.insert("backgroundColor".into(), json!("transparent"));
-    element.insert("fillStyle".into(), json!("none"));
-    element.insert("assetId".into(), json!(asset.id));
-    element.insert("mimeType".into(), json!(image.mime_type));
-    element.insert("naturalWidth".into(), json!(image.width));
-    element.insert("naturalHeight".into(), json!(image.height));
-    let mut upserts = vec![Value::Object(element)];
-    super::frames::attach_new(&snapshot.elements, &mut upserts);
-    let mut result = apply_mcp_batch(
-        app,
-        principal,
-        &input.board_id,
-        "add_image",
-        &input.client_operation_id,
-        input.base_revision,
-        upserts,
-        Vec::new(),
-    )
-    .await?;
-    result["image"] = json!({
-        "mimeType": image.mime_type,
-        "naturalWidth": image.width,
-        "naturalHeight": image.height,
-        "width": width,
-        "height": height,
-    });
-    Ok(result)
+    })
 }
 
 enum Source<'a> {

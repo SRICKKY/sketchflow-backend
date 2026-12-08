@@ -1,0 +1,1201 @@
+//! `render_board`: draws a board to a PNG on the server so an agent can see
+//! what it drew. The board becomes SVG the way the editor's exporter builds
+//! it (`features/export/svg.ts`), with the canvas renderer's details where
+//! the two differ (corner radii, arrowheads, dashes, smooth lines), and
+//! resvg rasterises that SVG with the bundled canvas fonts.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+
+use base64::Engine;
+use resvg::{tiny_skia, usvg};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use super::{fonts, McpPrincipal};
+use crate::{
+    assets,
+    authz::{self, BoardRole},
+    error::{AppError, AppResult},
+    routes::collaboration,
+    state::AppState,
+};
+
+/// Longest side of a rendered image, in pixels.
+pub(super) const MAX_SIDE: f64 = 2048.0;
+/// Space kept around the drawing, as the editor's export (`PAD`).
+const PADDING: f64 = 48.0;
+/// Automatic scale never enlarges a small region more than this.
+const MAX_AUTO_SCALE: f64 = 2.0;
+const MAX_SCALE: f64 = 8.0;
+/// The editor's export background.
+const BACKGROUND: &str = "#f3efe7";
+const NOTE_PADDING: f64 = 14.0;
+const NOTE_DATE_SIZE: f64 = 11.0;
+const FRAME_LABEL_SIZE: f64 = 13.0;
+/// Images embedded in one render, to bound memory and time.
+const MAX_IMAGES: usize = 40;
+const MAX_IMAGE_BYTES: usize = 48 * 1024 * 1024;
+const DEBUG_COLOR: &str = "#e11d48";
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct RegionInput {
+    #[schemars(description = "Left edge in canvas world coordinates.")]
+    pub x: f64,
+    #[schemars(description = "Top edge in canvas world coordinates.")]
+    pub y: f64,
+    #[schemars(description = "Width in world units; must be positive.")]
+    pub width: f64,
+    #[schemars(description = "Height in world units; must be positive.")]
+    pub height: f64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct RenderBoardInput {
+    pub board_id: String,
+    #[schemars(
+        description = "World-coordinate area to draw. Omit to draw every element with 48 units of padding (or the area around elementIds)."
+    )]
+    pub region: Option<RegionInput>,
+    #[schemars(
+        description = "Pixels per world unit, up to 8. Omit to pick one automatically (at most 2). The image's long side is always capped at 2048 pixels, which lowers the scale when needed."
+    )]
+    #[serde(default, deserialize_with = "super::lenient_f64")]
+    pub scale: Option<f64>,
+    #[schemars(
+        description = "Draw only the area around these elements (and their labels), with 48 units of padding. Everything else in that area is drawn too, for context. Ignored when region is given."
+    )]
+    pub element_ids: Option<Vec<String>>,
+    #[schemars(
+        description = "Overlay each element's bounding box and ID in red, to match what you see to element IDs."
+    )]
+    pub debug: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Bounds {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl Bounds {
+    fn right(&self) -> f64 {
+        self.x + self.width
+    }
+    fn bottom(&self) -> f64 {
+        self.y + self.height
+    }
+    fn union(&self, other: &Bounds) -> Bounds {
+        let x = self.x.min(other.x);
+        let y = self.y.min(other.y);
+        Bounds {
+            x,
+            y,
+            width: self.right().max(other.right()) - x,
+            height: self.bottom().max(other.bottom()) - y,
+        }
+    }
+    fn intersects(&self, other: &Bounds) -> bool {
+        self.x <= other.right()
+            && other.x <= self.right()
+            && self.y <= other.bottom()
+            && other.y <= self.bottom()
+    }
+    fn padded(&self, padding: f64) -> Bounds {
+        Bounds {
+            x: self.x - padding,
+            y: self.y - padding,
+            width: self.width + padding * 2.0,
+            height: self.height + padding * 2.0,
+        }
+    }
+}
+
+fn number(element: &Value, key: &str) -> f64 {
+    element[key]
+        .as_f64()
+        .filter(|n| n.is_finite())
+        .unwrap_or(0.0)
+}
+
+fn text<'a>(element: &'a Value, key: &str) -> &'a str {
+    element[key].as_str().unwrap_or("")
+}
+
+fn points(element: &Value) -> Vec<(f64, f64)> {
+    let (x, y) = (number(element, "x"), number(element, "y"));
+    element["points"]
+        .as_array()
+        .map(|points| {
+            points
+                .iter()
+                .map(|p| (x + number(p, "x"), y + number(p, "y")))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn is_linear(element: &Value) -> bool {
+    matches!(text(element, "type"), "line" | "arrow" | "freehand")
+}
+
+/// The element's axis-aligned box, rotation included (`getAabb` plus
+/// rotated corners in the editor).
+pub(super) fn element_bounds(element: &Value) -> Bounds {
+    let base = if is_linear(element) {
+        let pts = points(element);
+        if pts.is_empty() {
+            return Bounds {
+                x: number(element, "x"),
+                y: number(element, "y"),
+                width: 1.0,
+                height: 1.0,
+            };
+        }
+        let pad = number(element, "strokeWidth") / 2.0;
+        let min_x = pts.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+        let min_y = pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+        let max_x = pts.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+        let max_y = pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+        Bounds {
+            x: min_x - pad,
+            y: min_y - pad,
+            width: (max_x - min_x + pad * 2.0).max(1.0),
+            height: (max_y - min_y + pad * 2.0).max(1.0),
+        }
+    } else {
+        Bounds {
+            x: number(element, "x"),
+            y: number(element, "y"),
+            width: number(element, "width").max(1.0),
+            height: number(element, "height").max(1.0),
+        }
+    };
+    let rotation = number(element, "rotation");
+    if rotation == 0.0 || is_linear(element) {
+        return base;
+    }
+    let (cx, cy) = (base.x + base.width / 2.0, base.y + base.height / 2.0);
+    let (sin, cos) = rotation.sin_cos();
+    let corners = [
+        (base.x, base.y),
+        (base.right(), base.y),
+        (base.right(), base.bottom()),
+        (base.x, base.bottom()),
+    ]
+    .map(|(x, y)| {
+        let (dx, dy) = (x - cx, y - cy);
+        (cx + dx * cos - dy * sin, cy + dx * sin + dy * cos)
+    });
+    let min_x = corners.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+    let min_y = corners.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+    let max_x = corners
+        .iter()
+        .map(|p| p.0)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let max_y = corners
+        .iter()
+        .map(|p| p.1)
+        .fold(f64::NEG_INFINITY, f64::max);
+    Bounds {
+        x: min_x,
+        y: min_y,
+        width: max_x - min_x,
+        height: max_y - min_y,
+    }
+}
+
+fn union_all<'a>(elements: impl IntoIterator<Item = &'a Value>) -> Option<Bounds> {
+    elements
+        .into_iter()
+        .map(element_bounds)
+        .reduce(|a, b| a.union(&b))
+}
+
+/// What to draw and how large.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct View {
+    pub bounds: Bounds,
+    pub scale: f64,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Picks the world area and the scale. A requested scale is honoured up to
+/// the size cap; an automatic one fills the cap, enlarging at most 2x.
+pub(super) fn choose_view(
+    elements: &[Value],
+    region: Option<&RegionInput>,
+    element_ids: Option<&[String]>,
+    scale: Option<f64>,
+) -> AppResult<View> {
+    let bounds = if let Some(region) = region {
+        let values = [region.x, region.y, region.width, region.height];
+        if values
+            .iter()
+            .any(|v| !v.is_finite() || v.abs() > super::MAX_COORDINATE)
+            || region.width <= 0.0
+            || region.height <= 0.0
+        {
+            return Err(AppError::BadRequest(
+                "region needs a finite x and y and a positive width and height.".into(),
+            ));
+        }
+        Bounds {
+            x: region.x,
+            y: region.y,
+            width: region.width,
+            height: region.height,
+        }
+    } else if let Some(ids) = element_ids.filter(|ids| !ids.is_empty()) {
+        let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        if let Some(missing) = ids.iter().find(|id| {
+            !elements
+                .iter()
+                .any(|e| e["id"].as_str() == Some(id.as_str()))
+        }) {
+            return Err(AppError::BadRequest(format!(
+                "No element on this board has the id \"{missing}\"."
+            )));
+        }
+        union_all(elements.iter().filter(|e| {
+            e["id"].as_str().is_some_and(|id| wanted.contains(id))
+                || e["containerId"]
+                    .as_str()
+                    .is_some_and(|id| wanted.contains(id))
+        }))
+        .expect("at least one element matched")
+        .padded(PADDING)
+    } else {
+        union_all(elements)
+            .map(|b| b.padded(PADDING))
+            .unwrap_or(Bounds {
+                x: 0.0,
+                y: 0.0,
+                width: 800.0,
+                height: 600.0,
+            })
+    };
+    let long_side = bounds.width.max(bounds.height);
+    let fit = MAX_SIDE / long_side;
+    let scale = match scale {
+        Some(scale) if !scale.is_finite() || scale <= 0.0 || scale > MAX_SCALE => {
+            return Err(AppError::BadRequest(format!(
+                "scale must be greater than 0 and at most {MAX_SCALE}."
+            )));
+        }
+        Some(scale) => scale.min(fit),
+        None => fit.min(MAX_AUTO_SCALE),
+    };
+    let width = (bounds.width * scale).round().clamp(1.0, MAX_SIDE) as u32;
+    let height = (bounds.height * scale).round().clamp(1.0, MAX_SIDE) as u32;
+    Ok(View {
+        bounds,
+        scale,
+        width,
+        height,
+    })
+}
+
+fn esc(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            // Characters XML 1.0 cannot hold.
+            c if (c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r') => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn dash(element: &Value) -> String {
+    let width = number(element, "strokeWidth");
+    match text(element, "strokeStyle") {
+        "dashed" => format!("{} {}", width * 5.0, width * 3.5),
+        "dotted" => format!("0.1 {}", width * 2.4),
+        _ => "none".into(),
+    }
+}
+
+fn rotate(element: &Value) -> String {
+    let rotation = number(element, "rotation");
+    if rotation == 0.0 {
+        return String::new();
+    }
+    let cx = number(element, "x") + number(element, "width") / 2.0;
+    let cy = number(element, "y") + number(element, "height") / 2.0;
+    format!(
+        r#" transform="rotate({} {cx} {cy})""#,
+        rotation.to_degrees()
+    )
+}
+
+fn has_fill(element: &Value) -> bool {
+    text(element, "fillStyle") != "none" && text(element, "backgroundColor") != "transparent"
+}
+
+fn fill(element: &Value, pattern_id: &str) -> String {
+    if !has_fill(element) {
+        return "none".into();
+    }
+    match text(element, "fillStyle") {
+        "hachure" | "cross-hatch" => format!("url(#{pattern_id})"),
+        _ => esc(text(element, "backgroundColor")),
+    }
+}
+
+fn fill_pattern(element: &Value, id: &str) -> String {
+    let style = text(element, "fillStyle");
+    if !matches!(style, "hachure" | "cross-hatch")
+        || !has_fill(element)
+        || matches!(text(element, "type"), "line" | "arrow")
+    {
+        return String::new();
+    }
+    let cross = if style == "cross-hatch" {
+        " M-2 5 5 -2 M2 9 9 2"
+    } else {
+        ""
+    };
+    format!(
+        r#"<pattern id="{id}" width="7" height="7" patternUnits="userSpaceOnUse"><path d="M-2 2 5 9 M2 -2 9 5{cross}" fill="none" stroke="{}" stroke-width="{}"/></pattern>"#,
+        esc(text(element, "backgroundColor")),
+        (number(element, "strokeWidth") * 0.45).max(1.0)
+    )
+}
+
+fn stroke(element: &Value) -> String {
+    format!(
+        r#"stroke="{}" stroke-width="{}" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="{}" opacity="{}""#,
+        esc(text(element, "strokeColor")),
+        number(element, "strokeWidth"),
+        dash(element),
+        element["opacity"].as_f64().unwrap_or(1.0)
+    )
+}
+
+/// The canvas's `cornerRadius` for shapes.
+fn corner_radius(width: f64, height: f64, roundness: &str) -> f64 {
+    let (scale, cap) = match roundness {
+        "sharp" => return 0.0,
+        "soft" => (0.22, 20.0),
+        _ => (0.12, 12.0),
+    };
+    (width.abs().min(height.abs()) * scale).min(cap)
+}
+
+/// Frames, notes and embeds use fixed radii.
+fn panel_radius(element: &Value) -> f64 {
+    match element["roundness"].as_str().unwrap_or("round") {
+        "sharp" => 0.0,
+        "soft" => 16.0,
+        _ => 10.0,
+    }
+}
+
+fn rect(element: &Value, radius: f64, pattern_id: &str) -> String {
+    format!(
+        r#"<rect x="{}" y="{}" width="{}" height="{}" rx="{radius}" fill="{}" {}{}/>"#,
+        number(element, "x"),
+        number(element, "y"),
+        number(element, "width").max(0.0),
+        number(element, "height").max(0.0),
+        fill(element, pattern_id),
+        stroke(element),
+        rotate(element)
+    )
+}
+
+/// The editor's `elbowCornerRadius`.
+fn elbow_radius(element: &Value) -> f64 {
+    let width = number(element, "strokeWidth");
+    match element["roundness"].as_str().unwrap_or("round") {
+        "sharp" => 0.0,
+        "soft" => (width * 14.0).max(36.0),
+        _ => (width * 9.0).max(22.0),
+    }
+}
+
+/// `elbowPathD`: an orthogonal polyline with quadratic corners.
+fn elbow_path(pts: &[(f64, f64)], radius: f64) -> String {
+    let Some(&(sx, sy)) = pts.first() else {
+        return String::new();
+    };
+    let mut d = format!("M {sx} {sy}");
+    if pts.len() == 1 {
+        let _ = write!(d, " L {} {sy}", sx + 0.1);
+        return d;
+    }
+    if pts.len() == 2 || radius <= 0.0 {
+        for (x, y) in &pts[1..] {
+            let _ = write!(d, " L {x} {y}");
+        }
+        return d;
+    }
+    for i in 1..pts.len() - 1 {
+        let (prev, curr, next) = (pts[i - 1], pts[i], pts[i + 1]);
+        let in_len = (curr.0 - prev.0).hypot(curr.1 - prev.1);
+        let out_len = (next.0 - curr.0).hypot(next.1 - curr.1);
+        let r = radius.min(in_len / 2.0).min(out_len / 2.0);
+        if r <= 0.5 {
+            let _ = write!(d, " L {} {}", curr.0, curr.1);
+            continue;
+        }
+        let _ = write!(
+            d,
+            " L {} {} Q {} {} {} {}",
+            curr.0 - (curr.0 - prev.0) / in_len * r,
+            curr.1 - (curr.1 - prev.1) / in_len * r,
+            curr.0,
+            curr.1,
+            curr.0 + (next.0 - curr.0) / out_len * r,
+            curr.1 + (next.1 - curr.1) / out_len * r
+        );
+    }
+    let (ex, ey) = pts[pts.len() - 1];
+    let _ = write!(d, " L {ex} {ey}");
+    d
+}
+
+/// `strokeSmoothPolyline`: quadratic curves through the midpoints.
+fn smooth_path(pts: &[(f64, f64)]) -> String {
+    let Some(&(sx, sy)) = pts.first() else {
+        return String::new();
+    };
+    let mut d = format!("M {sx} {sy}");
+    if pts.len() == 1 {
+        let _ = write!(d, " L {} {sy}", sx + 0.1);
+        return d;
+    }
+    for i in 1..pts.len().saturating_sub(1) {
+        let (x, y) = pts[i];
+        let (nx, ny) = pts[i + 1];
+        let _ = write!(d, " Q {x} {y} {} {}", (x + nx) / 2.0, (y + ny) / 2.0);
+    }
+    let (ex, ey) = pts[pts.len() - 1];
+    let _ = write!(d, " L {ex} {ey}");
+    d
+}
+
+fn sharp_path(pts: &[(f64, f64)]) -> String {
+    let mut d = String::new();
+    for (i, (x, y)) in pts.iter().enumerate() {
+        let _ = write!(d, "{}{x} {y} ", if i == 0 { "M " } else { "L " });
+    }
+    d
+}
+
+fn arrow_type(element: &Value) -> &str {
+    element["arrowType"]
+        .as_str()
+        .unwrap_or(if element["routing"].as_str() == Some("elbow") {
+            "elbow"
+        } else {
+            "round"
+        })
+}
+
+/// The canvas's `drawArrowhead`: an open chevron, or a dot.
+fn arrowhead(element: &Value, from: (f64, f64), to: (f64, f64), kind: &str) -> String {
+    let size = (number(element, "strokeWidth") * 4.0).max(10.0);
+    let color = esc(text(element, "strokeColor"));
+    if kind == "dot" {
+        return format!(
+            r#"<circle cx="{}" cy="{}" r="{}" fill="{color}" stroke="none"/>"#,
+            to.0,
+            to.1,
+            (size / 3.0).max(2.0)
+        );
+    }
+    let angle = (to.1 - from.1).atan2(to.0 - from.0);
+    let spread = std::f64::consts::PI / 7.0;
+    let a = (
+        to.0 - size * (angle - spread).cos(),
+        to.1 - size * (angle - spread).sin(),
+    );
+    let b = (
+        to.0 - size * (angle + spread).cos(),
+        to.1 - size * (angle + spread).sin(),
+    );
+    format!(
+        r#"<path d="M {} {} L {} {} M {} {} L {} {}" fill="none" stroke="{color}" stroke-width="{}" stroke-linecap="round"/>"#,
+        to.0,
+        to.1,
+        a.0,
+        a.1,
+        to.0,
+        to.1,
+        b.0,
+        b.1,
+        number(element, "strokeWidth")
+    )
+}
+
+fn linear(element: &Value) -> String {
+    let pts = points(element);
+    let is_arrow = text(element, "type") == "arrow";
+    let d = match (is_arrow, arrow_type(element)) {
+        (true, "elbow") => elbow_path(&pts, elbow_radius(element)),
+        (true, "sharp") => sharp_path(&pts),
+        _ => smooth_path(&pts),
+    };
+    let mut out = format!(
+        r#"<g{}><path d="{d}" fill="none" {}/>"#,
+        rotate(element),
+        stroke(element)
+    );
+    if is_arrow && pts.len() >= 2 {
+        let opacity = element["opacity"].as_f64().unwrap_or(1.0);
+        let _ = write!(out, r#"<g opacity="{opacity}">"#);
+        let end = element["endArrowhead"].as_str().unwrap_or("arrow");
+        if end != "none" {
+            out.push_str(&arrowhead(
+                element,
+                pts[pts.len() - 2],
+                pts[pts.len() - 1],
+                end,
+            ));
+        }
+        let start = element["startArrowhead"].as_str().unwrap_or("none");
+        if start != "none" {
+            out.push_str(&arrowhead(element, pts[1], pts[0], start));
+        }
+        out.push_str("</g>");
+    }
+    out.push_str("</g>");
+    out
+}
+
+fn freehand(element: &Value, pattern_id: &str) -> String {
+    let pts = points(element);
+    let list: Vec<String> = pts.iter().map(|(x, y)| format!("{x},{y}")).collect();
+    let list = list.join(" ");
+    if pts.len() >= 3 && has_fill(element) {
+        return format!(
+            r#"<polygon points="{list}" fill="{}" stroke="none" opacity="{}"{}/>"#,
+            fill(element, pattern_id),
+            element["opacity"].as_f64().unwrap_or(1.0),
+            rotate(element)
+        );
+    }
+    format!(
+        r#"<polyline points="{list}" fill="none" {}{}/>"#,
+        stroke(element),
+        rotate(element)
+    )
+}
+
+/// The editor's `textWrapWidth`: bound and fixed-width text wraps.
+fn wrap_width(element: &Value) -> Option<f64> {
+    let width = number(element, "width");
+    let bound = element["containerId"].as_str().is_some();
+    let fixed = element["autoResize"].as_bool() == Some(false);
+    ((bound || fixed) && width > 0.0).then_some(width)
+}
+
+struct TextStyle<'a> {
+    family: &'a str,
+    bold: bool,
+    italic: bool,
+    size: f64,
+    color: &'a str,
+    line_height: f64,
+}
+
+/// Lines of text drawn from the top of their box, as the canvas does with
+/// `textBaseline = "top"`.
+fn text_lines(
+    lines: &[String],
+    style: &TextStyle<'_>,
+    x: f64,
+    top: f64,
+    anchor: &str,
+    extra: &str,
+) -> String {
+    let baseline = top + style.size * fonts::ascent(style.family);
+    let mut out = format!(
+        r#"<text x="{x}" y="{baseline}" font-family="{}" font-size="{}" font-weight="{}" font-style="{}" fill="{}" text-anchor="{anchor}" xml:space="preserve"{extra}>"#,
+        esc(fonts::svg_family(style.family)),
+        style.size,
+        if style.bold { 700 } else { 400 },
+        if style.italic { "italic" } else { "normal" },
+        esc(style.color)
+    );
+    for (i, line) in lines.iter().enumerate() {
+        let dy = if i == 0 {
+            0.0
+        } else {
+            style.size * style.line_height
+        };
+        let _ = write!(out, r#"<tspan x="{x}" dy="{dy}">{}</tspan>"#, esc(line));
+    }
+    out.push_str("</text>");
+    out
+}
+
+fn text_element(element: &Value) -> String {
+    let family = element["fontFamily"].as_str().unwrap_or("sans");
+    let bold = text(element, "fontWeight") == "bold";
+    let size = element["fontSize"]
+        .as_f64()
+        .filter(|s| *s > 0.0)
+        .unwrap_or(20.0);
+    let layout = fonts::layout(
+        text(element, "text"),
+        family,
+        bold,
+        size,
+        wrap_width(element),
+    );
+    let (x, width) = (number(element, "x"), number(element, "width"));
+    let (anchor_x, anchor) = match text(element, "textAlign") {
+        "center" => (x + width / 2.0, "middle"),
+        "right" => (x + width, "end"),
+        _ => (x, "start"),
+    };
+    let style = TextStyle {
+        family,
+        bold,
+        italic: text(element, "fontStyle") == "italic",
+        size,
+        color: text(element, "strokeColor"),
+        line_height: fonts::LINE_HEIGHT,
+    };
+    let extra = format!(
+        r#" opacity="{}"{}"#,
+        element["opacity"].as_f64().unwrap_or(1.0),
+        rotate(element)
+    );
+    text_lines(
+        &layout.lines,
+        &style,
+        anchor_x,
+        number(element, "y"),
+        anchor,
+        &extra,
+    )
+}
+
+fn note(element: &Value, pattern_id: &str) -> String {
+    let mut out = rect(element, panel_radius(element), pattern_id);
+    let family = element["fontFamily"].as_str().unwrap_or("sans");
+    let bold = text(element, "fontWeight") == "bold";
+    let size = element["fontSize"]
+        .as_f64()
+        .filter(|s| *s > 0.0)
+        .unwrap_or(20.0);
+    let max_width = (number(element, "width") - NOTE_PADDING * 2.0).max(8.0);
+    let layout = fonts::layout(text(element, "text"), family, bold, size, Some(max_width));
+    let style = TextStyle {
+        family,
+        bold,
+        italic: text(element, "fontStyle") == "italic",
+        size,
+        color: "#1c1917",
+        line_height: 1.35,
+    };
+    out.push_str(&text_lines(
+        &layout.lines,
+        &style,
+        number(element, "x") + NOTE_PADDING,
+        number(element, "y") + NOTE_PADDING,
+        "start",
+        &rotate(element),
+    ));
+    if let Some(date) = element["createdAt"].as_str() {
+        let _ = write!(
+            out,
+            r##"<text x="{}" y="{}" font-family="Geist" font-size="{NOTE_DATE_SIZE}" fill="#1c1917" fill-opacity="0.55" text-anchor="end"{}>{}</text>"##,
+            number(element, "x") + number(element, "width") - NOTE_PADDING,
+            number(element, "y") + number(element, "height") - 10.0,
+            rotate(element),
+            esc(date)
+        );
+    }
+    out
+}
+
+fn frame(element: &Value, pattern_id: &str) -> String {
+    format!(
+        r#"{}<text x="{}" y="{}" font-family="Geist" font-size="{FRAME_LABEL_SIZE}" font-weight="500" fill="{}" opacity="{}"{}>{}</text>"#,
+        rect(element, panel_radius(element), pattern_id),
+        number(element, "x"),
+        number(element, "y") - 6.0 - FRAME_LABEL_SIZE * 0.2,
+        esc(text(element, "strokeColor")),
+        element["opacity"].as_f64().unwrap_or(1.0),
+        rotate(element),
+        esc(text(element, "name"))
+    )
+}
+
+fn image_href(mime: &str, bytes: &[u8]) -> String {
+    format!(
+        "data:{mime};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    )
+}
+
+/// `svgMarkup`: icons that follow the stroke colour resolve `currentColor`
+/// from a `color` on their root.
+fn svg_markup(element: &Value) -> String {
+    let svg = text(element, "svg");
+    if element["icon"]["color"].as_str() != Some("stroke") {
+        return svg.to_owned();
+    }
+    match svg.strip_prefix("<svg") {
+        Some(rest) => format!(
+            r#"<svg color="{}"{rest}"#,
+            esc(text(element, "strokeColor"))
+        ),
+        None => svg.to_owned(),
+    }
+}
+
+fn embedded_image(element: &Value, href: &str) -> String {
+    format!(
+        r#"<image x="{}" y="{}" width="{}" height="{}" preserveAspectRatio="none" href="{}" opacity="{}"{}/>"#,
+        number(element, "x"),
+        number(element, "y"),
+        number(element, "width").max(0.0),
+        number(element, "height").max(0.0),
+        esc(href),
+        element["opacity"].as_f64().unwrap_or(1.0),
+        rotate(element)
+    )
+}
+
+fn element_svg(element: &Value, pattern_id: &str, images: &HashMap<String, String>) -> String {
+    let (x, y) = (number(element, "x"), number(element, "y"));
+    let (w, h) = (number(element, "width"), number(element, "height"));
+    match text(element, "type") {
+        "rectangle" => rect(
+            element,
+            corner_radius(w, h, element["roundness"].as_str().unwrap_or("round")),
+            pattern_id,
+        ),
+        "ellipse" => format!(
+            r#"<ellipse cx="{}" cy="{}" rx="{}" ry="{}" fill="{}" {}{}/>"#,
+            x + w / 2.0,
+            y + h / 2.0,
+            (w / 2.0).abs(),
+            (h / 2.0).abs(),
+            fill(element, pattern_id),
+            stroke(element),
+            rotate(element)
+        ),
+        "diamond" => format!(
+            r#"<polygon points="{},{y} {},{} {},{} {x},{}" fill="{}" {}{}/>"#,
+            x + w / 2.0,
+            x + w,
+            y + h / 2.0,
+            x + w / 2.0,
+            y + h,
+            y + h / 2.0,
+            fill(element, pattern_id),
+            stroke(element),
+            rotate(element)
+        ),
+        "line" | "arrow" => linear(element),
+        "freehand" => freehand(element, pattern_id),
+        "text" => text_element(element),
+        "note" => note(element, pattern_id),
+        "frame" => frame(element, pattern_id),
+        "embed" => format!(
+            r#"{}<text x="{}" y="{}" font-family="Geist" font-size="12" font-weight="500" fill="{}"{}>{}</text>"#,
+            rect(element, panel_radius(element), pattern_id),
+            x + 8.0,
+            y + 18.0,
+            esc(text(element, "strokeColor")),
+            rotate(element),
+            esc(element["url"]
+                .as_str()
+                .filter(|u| !u.is_empty())
+                .unwrap_or("Web embed"))
+        ),
+        "image" => match images.get(text(element, "assetId")) {
+            Some(href) => embedded_image(element, href),
+            None => format!(
+                r##"<rect x="{x}" y="{y}" width="{}" height="{}" fill="#e7e5e4"{}/>"##,
+                w.max(0.0),
+                h.max(0.0),
+                rotate(element)
+            ),
+        },
+        "svg" => embedded_image(
+            element,
+            &image_href("image/svg+xml", svg_markup(element).as_bytes()),
+        ),
+        _ => String::new(),
+    }
+}
+
+/// Red boxes and IDs over every element, sized in screen pixels.
+fn debug_overlay(elements: &[&Value], scale: f64) -> String {
+    let px = 1.0 / scale;
+    let size = 11.0 * px;
+    let mut out = String::from(r#"<g data-debug="true">"#);
+    for element in elements {
+        let Some(id) = element["id"].as_str() else {
+            continue;
+        };
+        let b = element_bounds(element);
+        let _ = write!(
+            out,
+            r#"<rect x="{}" y="{}" width="{}" height="{}" fill="none" stroke="{DEBUG_COLOR}" stroke-width="{px}" stroke-dasharray="{} {}"/>"#,
+            b.x,
+            b.y,
+            b.width,
+            b.height,
+            4.0 * px,
+            3.0 * px
+        );
+        let label_width = fonts::Measure::new("mono", false, size).width(id) + 6.0 * px;
+        let (lx, ly) = (b.x, b.y - size * 1.4);
+        let _ = write!(
+            out,
+            r##"<rect x="{lx}" y="{ly}" width="{label_width}" height="{}" fill="{DEBUG_COLOR}" opacity="0.9"/><text x="{}" y="{}" font-family="Geist Mono" font-size="{size}" fill="#ffffff">{}</text>"##,
+            size * 1.4,
+            lx + 3.0 * px,
+            ly + size * 1.05,
+            esc(id)
+        );
+    }
+    out.push_str("</g>");
+    out
+}
+
+/// The board as an SVG document covering `view`, elements in z order.
+pub(super) fn board_svg(
+    elements: &[Value],
+    view: &View,
+    images: &HashMap<String, String>,
+    debug: bool,
+) -> String {
+    let b = view.bounds;
+    let mut visible: Vec<&Value> = elements
+        .iter()
+        .filter(|element| {
+            // Frame names sit above the frame.
+            let bounds = element_bounds(element).padded(24.0);
+            bounds.intersects(&b)
+        })
+        .collect();
+    visible.sort_by(|a, z| number(a, "zIndex").total_cmp(&number(z, "zIndex")));
+    let mut defs = String::new();
+    let mut body = String::new();
+    for (index, element) in visible.iter().enumerate() {
+        let pattern_id = format!("fill-pattern-{index}");
+        defs.push_str(&fill_pattern(element, &pattern_id));
+        body.push_str(&element_svg(element, &pattern_id, images));
+        body.push('\n');
+    }
+    let overlay = if debug {
+        debug_overlay(&visible, view.scale)
+    } else {
+        String::new()
+    };
+    format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="{} {} {} {}" width="{}" height="{}"><rect x="{}" y="{}" width="{}" height="{}" fill="{BACKGROUND}"/><defs>{defs}</defs>{body}{overlay}</svg>"#,
+        b.x, b.y, b.width, b.height, view.width, view.height, b.x, b.y, b.width, b.height
+    )
+}
+
+/// Rasterises SVG from [`board_svg`] to PNG bytes.
+pub(super) fn rasterize(svg: &str, view: &View) -> AppResult<Vec<u8>> {
+    let options = usvg::Options::default();
+    let resolvers = usvg::Resolvers {
+        font: &*fonts::RESOLVER,
+        ..usvg::Resolvers::default()
+    };
+    let tree = usvg::Tree::from_str(svg, &options, &resolvers)
+        .map_err(|error| AppError::Internal(anyhow::anyhow!("render_board SVG: {error}")))?;
+    let mut pixmap = tiny_skia::Pixmap::new(view.width, view.height)
+        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("render_board: empty image")))?;
+    let size = tree.size();
+    let transform = tiny_skia::Transform::from_scale(
+        view.width as f32 / size.width(),
+        view.height as f32 / size.height(),
+    );
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+    pixmap
+        .encode_png()
+        .map_err(|error| AppError::Internal(anyhow::anyhow!("render_board PNG: {error}")))
+}
+
+/// Loads the images on screen that belong to this board, as data URLs.
+async fn load_images(
+    app: &AppState,
+    board_id: &str,
+    elements: &[Value],
+    view: &View,
+) -> HashMap<String, String> {
+    let mut images = HashMap::new();
+    let mut total = 0;
+    let wanted: Vec<&str> = elements
+        .iter()
+        .filter(|e| e["type"] == "image" && element_bounds(e).intersects(&view.bounds))
+        .filter_map(|e| e["assetId"].as_str())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .take(MAX_IMAGES)
+        .collect();
+    for asset_id in wanted {
+        // Only assets stored for this board: an element cannot pull in an
+        // image from a board the caller cannot open.
+        let owned = assets::asset_board_ids(&app.db, asset_id)
+            .await
+            .is_ok_and(|boards| boards.iter().any(|id| id == board_id));
+        if !owned {
+            continue;
+        }
+        let Ok(Some(asset)) = assets::read_asset(&app.db, &app.config, asset_id).await else {
+            continue;
+        };
+        total += asset.buffer.len();
+        if total > MAX_IMAGE_BYTES {
+            break;
+        }
+        images.insert(
+            asset_id.to_owned(),
+            image_href(&asset.mime_type, &asset.buffer),
+        );
+    }
+    images
+}
+
+pub(super) struct Rendered {
+    pub png: Vec<u8>,
+    pub summary: Value,
+}
+
+pub(super) async fn render_board(
+    app: &AppState,
+    principal: &McpPrincipal,
+    input: RenderBoardInput,
+) -> AppResult<Rendered> {
+    authz::require_board_role(
+        &app.db,
+        &input.board_id,
+        &principal.user_id,
+        BoardRole::Viewer,
+    )
+    .await?;
+    let snapshot = collaboration::load_snapshot(app, &input.board_id).await?;
+    let view = choose_view(
+        &snapshot.elements,
+        input.region.as_ref(),
+        input.element_ids.as_deref(),
+        input.scale,
+    )?;
+    let images = load_images(app, &input.board_id, &snapshot.elements, &view).await;
+    let debug = input.debug.unwrap_or(false);
+    let elements = snapshot.elements;
+    let png = tokio::task::spawn_blocking(move || {
+        let svg = board_svg(&elements, &view, &images, debug);
+        rasterize(&svg, &view)
+    })
+    .await
+    .map_err(|error| AppError::Internal(anyhow::anyhow!(error)))??;
+    Ok(Rendered {
+        png,
+        summary: json!({
+            "boardId": input.board_id,
+            "revision": snapshot.revision,
+            "region": {
+                "x": view.bounds.x,
+                "y": view.bounds.y,
+                "width": view.bounds.width,
+                "height": view.bounds.height,
+            },
+            "scale": view.scale,
+            "width": view.width,
+            "height": view.height,
+        }),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shape(id: &str, kind: &str, x: f64, y: f64, w: f64, h: f64) -> Value {
+        json!({
+            "id": id, "type": kind, "x": x, "y": y, "width": w, "height": h,
+            "rotation": 0, "strokeColor": "#1c1917", "backgroundColor": "#ccfbf1",
+            "strokeWidth": 2, "opacity": 1, "fillStyle": "solid", "strokeStyle": "solid",
+            "roundness": "round", "roughness": 0, "seed": 1, "groupId": null,
+            "zIndex": 1, "locked": false,
+        })
+    }
+
+    fn label(id: &str, container: &str, text: &str, x: f64, y: f64, w: f64) -> Value {
+        let mut label = shape(id, "text", x, y, w, 26.0);
+        label["text"] = json!(text);
+        label["fontSize"] = json!(20);
+        label["fontFamily"] = json!("sans");
+        label["fontWeight"] = json!("normal");
+        label["fontStyle"] = json!("normal");
+        label["textAlign"] = json!("center");
+        label["containerId"] = json!(container);
+        label["zIndex"] = json!(2);
+        label
+    }
+
+    fn arrow(id: &str, from: (f64, f64), to: (f64, f64)) -> Value {
+        let mut arrow = shape(id, "arrow", from.0, from.1, to.0 - from.0, 1.0);
+        arrow["points"] = json!([{"x": 0, "y": 0}, {"x": to.0 - from.0, "y": to.1 - from.1}]);
+        arrow["startArrowhead"] = json!("none");
+        arrow["endArrowhead"] = json!("arrow");
+        arrow["startBinding"] = Value::Null;
+        arrow["endBinding"] = Value::Null;
+        arrow["zIndex"] = json!(3);
+        arrow
+    }
+
+    fn pixel(png: &[u8], x: u32, y: u32) -> [u8; 4] {
+        let pixmap = tiny_skia::Pixmap::decode_png(png).expect("valid PNG");
+        let p = pixmap.pixel(x, y).expect("pixel in range").demultiply();
+        [p.red(), p.green(), p.blue(), p.alpha()]
+    }
+
+    #[test]
+    fn the_default_view_is_the_drawing_plus_padding_at_up_to_2x() {
+        let elements = vec![shape("a", "rectangle", 100.0, 100.0, 200.0, 100.0)];
+        let view = choose_view(&elements, None, None, None).unwrap();
+        assert_eq!(
+            view.bounds,
+            Bounds {
+                x: 52.0,
+                y: 52.0,
+                width: 296.0,
+                height: 196.0
+            }
+        );
+        assert_eq!(view.scale, 2.0);
+        assert_eq!((view.width, view.height), (592, 392));
+    }
+
+    #[test]
+    fn large_boards_and_requested_scales_are_capped_at_2048_pixels() {
+        let elements = vec![shape("a", "rectangle", 0.0, 0.0, 10_000.0, 2_000.0)];
+        let view = choose_view(&elements, None, None, None).unwrap();
+        assert_eq!(view.width, 2048);
+        assert!(view.height < 2048);
+        let region = RegionInput {
+            x: 0.0,
+            y: 0.0,
+            width: 1000.0,
+            height: 500.0,
+        };
+        let view = choose_view(&elements, Some(&region), None, Some(4.0)).unwrap();
+        assert_eq!((view.width, view.height), (2048, 1024));
+        let view = choose_view(&elements, Some(&region), None, Some(0.5)).unwrap();
+        assert_eq!((view.width, view.height), (500, 250));
+        assert!(choose_view(&elements, Some(&region), None, Some(0.0)).is_err());
+        let empty = RegionInput {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 5.0,
+        };
+        assert!(choose_view(&elements, Some(&empty), None, None).is_err());
+    }
+
+    #[test]
+    fn element_ids_frame_those_elements_and_their_labels() {
+        let elements = vec![
+            shape("a", "rectangle", 0.0, 0.0, 100.0, 50.0),
+            shape("b", "rectangle", 1000.0, 1000.0, 100.0, 50.0),
+            label("a-label", "a", "Wide label under a", -50.0, 60.0, 200.0),
+        ];
+        let ids = vec!["a".to_owned()];
+        let view = choose_view(&elements, None, Some(&ids), None).unwrap();
+        assert_eq!(view.bounds.x, -50.0 - PADDING);
+        assert_eq!(view.bounds.bottom(), 86.0 + PADDING);
+        let missing = vec!["nope".to_owned()];
+        assert!(choose_view(&elements, None, Some(&missing), None).is_err());
+    }
+
+    #[test]
+    fn a_known_board_renders_its_fills_text_and_arrows() {
+        let elements = vec![
+            shape("kafka", "rectangle", 0.0, 0.0, 180.0, 90.0),
+            label("kafka-label", "kafka", "Regional Kafka", 16.0, 32.0, 148.0),
+            shape("flink", "ellipse", 300.0, 0.0, 180.0, 90.0),
+            arrow("edge", (180.0, 45.0), (300.0, 45.0)),
+        ];
+        let view = choose_view(&elements, None, None, Some(1.0)).unwrap();
+        let svg = board_svg(&elements, &view, &HashMap::new(), false);
+        assert!(svg.contains(">Regional Kafka</tspan>"));
+        let png = rasterize(&svg, &view).unwrap();
+        assert_eq!(&png[1..4], b"PNG");
+        assert_eq!((view.width, view.height), (576, 186));
+        let at =
+            |x: f64, y: f64| pixel(&png, (x - view.bounds.x) as u32, (y - view.bounds.y) as u32);
+        // Background outside the drawing, the shapes' fill inside them.
+        assert_eq!(at(-40.0, -40.0), [0xf3, 0xef, 0xe7, 255]);
+        assert_eq!(at(10.0, 80.0), [0xcc, 0xfb, 0xf1, 255]);
+        assert_eq!(at(390.0, 80.0), [0xcc, 0xfb, 0xf1, 255]);
+        // The arrow's line between the shapes is dark.
+        let line = at(240.0, 45.0);
+        assert!(line[0] < 80 && line[1] < 80, "{line:?}");
+        // The label draws dark glyph pixels in the middle of the box.
+        let mut dark = 0;
+        for x in 30..150 {
+            for y in 34..56 {
+                if at(f64::from(x), f64::from(y))[0] < 100 {
+                    dark += 1;
+                }
+            }
+        }
+        assert!(dark > 100, "label drew {dark} dark pixels");
+    }
+
+    #[test]
+    fn icons_render_from_their_svg_and_debug_draws_ids() {
+        let mut icon = shape("icon", "svg", 0.0, 0.0, 64.0, 64.0);
+        icon["svg"] = json!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="currentColor"/></svg>"#
+        );
+        icon["strokeColor"] = json!("#1971c2");
+        icon["icon"] = json!({"id": "x", "pack": "lucide", "color": "stroke"});
+        let elements = vec![icon];
+        let view = choose_view(&elements, None, None, Some(1.0)).unwrap();
+        let svg = board_svg(&elements, &view, &HashMap::new(), true);
+        assert!(svg.contains("data-debug"));
+        assert!(svg.contains(">icon</text>"));
+        let png = rasterize(&svg, &view).unwrap();
+        let centre = pixel(
+            &png,
+            (32.0 - view.bounds.x) as u32,
+            (32.0 - view.bounds.y) as u32,
+        );
+        assert_eq!(centre, [0x19, 0x71, 0xc2, 255]);
+    }
+
+    #[test]
+    fn hostile_text_is_escaped() {
+        let elements = vec![label(
+            "t",
+            "x",
+            "</text><script>alert(1)</script> & \u{1}",
+            0.0,
+            0.0,
+            300.0,
+        )];
+        let view = choose_view(&elements, None, None, Some(1.0)).unwrap();
+        let svg = board_svg(&elements, &view, &HashMap::new(), false);
+        assert!(!svg.contains("<script>"));
+        assert!(rasterize(&svg, &view).is_ok());
+    }
+}
