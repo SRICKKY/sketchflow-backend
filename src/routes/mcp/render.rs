@@ -676,15 +676,33 @@ fn text_element(element: &Value) -> String {
         element["opacity"].as_f64().unwrap_or(1.0),
         rotate(element)
     );
-    text_lines(
+    let mut out = String::new();
+    // A label with a background (connector labels have one) hides the line
+    // behind it.
+    if has_fill(element) {
+        let _ = write!(
+            out,
+            r#"<rect x="{}" y="{}" width="{}" height="{}" rx="3" fill="{}"{extra}/>"#,
+            x - TEXT_BACKGROUND_PADDING,
+            number(element, "y") - TEXT_BACKGROUND_PADDING / 2.0,
+            width + TEXT_BACKGROUND_PADDING * 2.0,
+            number(element, "height") + TEXT_BACKGROUND_PADDING,
+            esc(text(element, "backgroundColor")),
+        );
+    }
+    out.push_str(&text_lines(
         &layout.lines,
         &style,
         anchor_x,
         number(element, "y"),
         anchor,
         &extra,
-    )
+    ));
+    out
 }
+
+/// Space around a text background, as the editor draws it.
+const TEXT_BACKGROUND_PADDING: f64 = 4.0;
 
 fn note(element: &Value, pattern_id: &str) -> String {
     let mut out = rect(element, panel_radius(element), pattern_id);
