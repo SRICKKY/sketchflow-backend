@@ -218,21 +218,21 @@ async fn invalidate_template_cache(cache: &crate::cache::RedisCache, user_id: &s
     }
 }
 
-fn template_cache_key(user_id: &str, workspace_context: &str) -> String {
+pub(crate) fn template_cache_key(user_id: &str, workspace_context: &str) -> String {
     format!(
         "sketchflow:api-cache:v1:{}:saved-templates:{user_id}:{workspace_context}",
         crate::request_logging::app_environment()
     )
 }
 
-fn owned_boards_first_page_cache_key(user_id: &str) -> String {
+pub(crate) fn owned_boards_first_page_cache_key(user_id: &str) -> String {
     format!(
         "sketchflow:api-cache:v1:{}:owned-boards:first-page:{user_id}",
         crate::request_logging::app_environment()
     )
 }
 
-fn dashboard_counts_cache_key(user_id: &str) -> String {
+pub(crate) fn dashboard_counts_cache_key(user_id: &str) -> String {
     format!(
         "sketchflow:api-cache:v1:{}:dashboard-counts:{user_id}",
         crate::request_logging::app_environment()
