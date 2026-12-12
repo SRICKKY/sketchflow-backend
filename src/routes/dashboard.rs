@@ -218,10 +218,27 @@ async fn invalidate_template_cache(cache: &crate::cache::RedisCache, user_id: &s
     }
 }
 
+const BUILTIN_TEMPLATES_JSON: &str = include_str!("../data/builtin-templates.json");
+
+/// FNV-1a of the bundled templates. It is part of the template cache key, so
+/// a deploy that changes the built-ins stops serving lists cached before it.
+fn builtin_templates_fingerprint() -> &'static str {
+    static FINGERPRINT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    FINGERPRINT.get_or_init(|| {
+        let hash = BUILTIN_TEMPLATES_JSON
+            .bytes()
+            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+            });
+        format!("{hash:016x}")
+    })
+}
+
 fn template_cache_key(user_id: &str, workspace_context: &str) -> String {
     format!(
-        "sketchflow:api-cache:v1:{}:templates:{user_id}:{workspace_context}",
-        crate::request_logging::app_environment()
+        "sketchflow:api-cache:v1:{}:templates:{}:{user_id}:{workspace_context}",
+        crate::request_logging::app_environment(),
+        builtin_templates_fingerprint()
     )
 }
 
@@ -889,8 +906,7 @@ async fn get_board(
 
 fn builtin_templates() -> Vec<Template> {
     let mut templates: Vec<Template> =
-        serde_json::from_str(include_str!("../data/builtin-templates.json"))
-            .expect("valid bundled templates");
+        serde_json::from_str(BUILTIN_TEMPLATES_JSON).expect("valid bundled templates");
     for template in &mut templates {
         template.id = format!("builtin:{}", template.id);
         template.builtin = true;
