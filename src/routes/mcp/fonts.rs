@@ -47,6 +47,11 @@ const FAMILIES: &[Family] = &[
         name: "Dancing Script",
         data: include_bytes!("../../../assets/fonts/DancingScript.ttf"),
     },
+    Family {
+        key: "heading",
+        name: "Lilita One",
+        data: include_bytes!("../../../assets/fonts/LilitaOne.ttf"),
+    },
 ];
 
 fn family(key: &str) -> &'static Family {

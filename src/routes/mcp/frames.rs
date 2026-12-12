@@ -42,6 +42,12 @@ pub(super) struct CreateFrameInput {
     width: f64,
     #[schemars(description = "Height, at least 20.")]
     height: f64,
+    #[schemars(description = "Border and name colour, hex. Default teal (#0f766e).")]
+    stroke_color: Option<String>,
+    #[schemars(
+        description = "Fill, hex such as \"#e7f5ff\", or \"transparent\". Default a faint teal tint."
+    )]
+    background_color: Option<String>,
 }
 
 pub(super) async fn create_frame(
@@ -56,6 +62,8 @@ pub(super) async fn create_frame(
         y: input.y,
         width: input.width,
         height: input.height,
+        stroke_color: input.stroke_color,
+        background_color: input.background_color,
     });
     let outcome = ops::run(
         app,

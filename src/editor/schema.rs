@@ -19,11 +19,13 @@ const SVG_ELEMENT_MAX: usize = SVG_ELEMENT_PRO_MAX;
 const FILL_STYLES: &[&str] = &["solid", "hachure", "cross-hatch", "none"];
 const STROKE_STYLES: &[&str] = &["solid", "dashed", "dotted"];
 const ROUNDNESS: &[&str] = &["sharp", "round", "soft"];
-const ARROWHEADS: &[&str] = &["none", "arrow", "dot"];
+const ARROWHEADS: &[&str] = &["none", "arrow", "triangle", "dot"];
 const ARROW_TYPES: &[&str] = &["sharp", "round", "elbow"];
 const ROUTING: &[&str] = &["straight", "elbow"];
 const BINDING_SIDES: &[&str] = &["n", "s", "e", "w", "center"];
-const FONT_FAMILIES: &[&str] = &["sans", "serif", "mono", "sketch", "display", "script"];
+const FONT_FAMILIES: &[&str] = &[
+    "sans", "serif", "mono", "sketch", "display", "script", "heading",
+];
 const FONT_WEIGHTS: &[&str] = &["normal", "bold"];
 const FONT_STYLES: &[&str] = &["normal", "italic"];
 const TEXT_ALIGN: &[&str] = &["left", "center", "right"];
