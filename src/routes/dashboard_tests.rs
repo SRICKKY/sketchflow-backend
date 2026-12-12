@@ -36,6 +36,26 @@ fn validates_names_roles_and_template_input() {
 }
 
 #[test]
+fn board_input_accepts_client_elements_and_listing_can_skip_builtins() {
+    let input: BoardInput = serde_json::from_value(json!({
+        "name": "Kanban",
+        "elements": [{"id": "a", "type": "rectangle"}],
+    }))
+    .unwrap();
+    assert_eq!(input.elements.unwrap().len(), 1);
+    assert!(serde_json::from_value::<BoardInput>(json!({"element": []})).is_err());
+
+    let all = Items {
+        items: builtin_templates(),
+    };
+    assert_eq!(without_builtins(all, true).items.len(), 14);
+    let all = Items {
+        items: builtin_templates(),
+    };
+    assert!(without_builtins(all, false).items.is_empty());
+}
+
+#[test]
 fn validates_opaque_board_cursor() {
     let timestamp = "2026-10-24T09:00:00.123456Z";
     let encode = |value: Value| URL_SAFE_NO_PAD.encode(value.to_string());
@@ -849,6 +869,78 @@ async fn dashboard_http_flows_and_authorization() {
         snapshot["elements"].as_array().unwrap().len(),
         system_design_count
     );
+
+    // The UI ships built-ins itself and sends their elements on create.
+    let builtin_elements = builtin_templates()
+        .into_iter()
+        .find(|template| template.id == "builtin:system-design")
+        .unwrap()
+        .elements;
+    let from_elements = request(
+        &app,
+        Some(&pro),
+        "POST",
+        "/api/boards",
+        Some(json!({"name": "System Design", "elements": builtin_elements})),
+        201,
+    )
+    .await;
+    assert_eq!(from_elements["name"], "System Design");
+    let client_snapshot = request(
+        &app,
+        Some(&pro),
+        "GET",
+        &format!(
+            "/api/boards/{}/snapshot",
+            from_elements["id"].as_str().unwrap()
+        ),
+        None,
+        200,
+    )
+    .await;
+    let client_elements = client_snapshot["elements"].as_array().unwrap();
+    assert_eq!(client_elements.len(), system_design_count);
+    let original_ids: std::collections::HashSet<_> = builtin_elements
+        .iter()
+        .map(|element| element["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(client_elements
+        .iter()
+        .all(|element| !original_ids.contains(element["id"].as_str().unwrap())));
+    request(
+        &app,
+        Some(&pro),
+        "POST",
+        "/api/boards",
+        Some(json!({"templateId": "builtin:flowchart", "elements": []})),
+        400,
+    )
+    .await;
+    request(
+        &app,
+        Some(&pro),
+        "POST",
+        "/api/boards",
+        Some(json!({"elements": [{
+            "id": "img", "type": "image", "x": 0, "y": 0, "width": 10, "height": 10
+        }]})),
+        400,
+    )
+    .await;
+    let saved_only = request(
+        &app,
+        Some(&pro),
+        "GET",
+        "/api/templates?builtin=false",
+        None,
+        200,
+    )
+    .await;
+    assert!(saved_only["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|template| template["builtin"] == false));
     let duplicate = request(
         &app,
         Some(&pro),

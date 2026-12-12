@@ -339,6 +339,46 @@ struct BoardInput {
     name: Option<String>,
     workspace_id: Option<String>,
     template_id: Option<String>,
+    /// Starting elements, sent by the UI for built-in templates it ships
+    /// itself. Validated like any canvas write and given fresh ids.
+    elements: Option<Vec<Value>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TemplateListQuery {
+    /// `false` returns only saved templates; the UI ships the built-ins.
+    builtin: Option<bool>,
+}
+
+fn without_builtins(items: Items<Template>, include_builtins: bool) -> Items<Template> {
+    if include_builtins {
+        return items;
+    }
+    Items {
+        items: items.items.into_iter().filter(|t| !t.builtin).collect(),
+    }
+}
+
+/// Checks starting elements a client sends with a new board: no images
+/// (they reference uploaded assets, which belong in the editor's upload
+/// flow), the plan's SVG cap, and the canvas element schema.
+async fn client_board_elements(
+    state: &AppState,
+    user_id: &str,
+    elements: Vec<Value>,
+) -> AppResult<Vec<Value>> {
+    if elements.iter().any(|element| element["type"] == "image") {
+        return Err(AppError::BadRequest(
+            "Images can't be included when creating a board. Add them in the editor.".into(),
+        ));
+    }
+    let svg_limit = if crate::editor::schema::contains_svg(&elements) {
+        crate::editor::schema::svg_element_limit(is_pro(&state.db, user_id).await?)
+    } else {
+        crate::editor::schema::SVG_ELEMENT_PRO_MAX
+    };
+    crate::editor::schema::elements_with_svg_limit(&elements, "Invalid board data", svg_limit)
 }
 
 #[derive(Deserialize)]
@@ -1080,16 +1120,28 @@ async fn insert_board(
 async fn create_board(
     State(state): State<AppState>,
     cookies: Cookies,
-    AppJson(input): AppJson<BoardInput>,
+    AppJson(mut input): AppJson<BoardInput>,
 ) -> AppResult<(StatusCode, Json<BoardSummary>)> {
     let user = session::require_current_user(&cookies, &state).await?;
-    let selected = match input.template_id.as_deref() {
-        Some(template_id) => Some(template(&state.db, template_id, &user.id).await?),
-        None => None,
+    if input.template_id.is_some() && input.elements.is_some() {
+        return Err(AppError::BadRequest(
+            "Choose a template or send elements, not both.".into(),
+        ));
+    }
+    let (elements, default_name) = if let Some(elements) = input.elements.take() {
+        (
+            client_board_elements(&state, &user.id, elements).await?,
+            "Untitled board".to_owned(),
+        )
+    } else {
+        let selected = match input.template_id.as_deref() {
+            Some(template_id) => Some(template(&state.db, template_id, &user.id).await?),
+            None => None,
+        };
+        selected
+            .map(|t| (t.elements, t.name))
+            .unwrap_or((vec![], "Untitled board".into()))
     };
-    let (elements, default_name) = selected
-        .map(|t| (t.elements, t.name))
-        .unwrap_or((vec![], "Untitled board".into()));
     Ok((
         StatusCode::CREATED,
         Json(insert_board(&state, &user.id, input, elements, &default_name).await?),
@@ -1108,6 +1160,7 @@ pub(crate) async fn create_empty_board(
         name,
         workspace_id,
         template_id: None,
+        elements: None,
     };
     insert_board(state, user_id, input, vec![], "Untitled board").await
 }
@@ -1413,7 +1466,9 @@ async fn remove_board_from_collection(
 async fn list_templates(
     State(state): State<AppState>,
     cookies: Cookies,
+    Query(query): Query<TemplateListQuery>,
 ) -> AppResult<Json<Items<Template>>> {
+    let include_builtins = query.builtin.unwrap_or(true);
     let user = session::require_current_user(&cookies, &state).await?;
     let active_workspace_access = billing::get_billing_state(&state.db, &user.id)
         .await?
@@ -1443,7 +1498,7 @@ async fn list_templates(
     let cache_key = template_cache_key(&user.id, &workspace_context);
     if cacheable {
         match state.cache.get_json::<Items<Template>>(&cache_key).await {
-            Ok(Some(items)) => return Ok(Json(items)),
+            Ok(Some(items)) => return Ok(Json(without_builtins(items, include_builtins))),
             Ok(None) => {}
             Err(error) => tracing::warn!(
                 subsystem = "cache",
@@ -1531,7 +1586,7 @@ async fn list_templates(
             );
         }
     }
-    Ok(Json(items))
+    Ok(Json(without_builtins(items, include_builtins)))
 }
 
 async fn save_template(

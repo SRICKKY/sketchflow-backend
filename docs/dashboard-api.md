@@ -96,7 +96,7 @@ preventing concurrent requests from bypassing limits or owner protections.
 | Method / endpoint | Request | Response / permission |
 | --- | --- | --- |
 | `GET /api/boards` | Query below | `{items: BoardSummary[], nextCursor: string \| null}` |
-| `POST /api/boards` | `{name?, workspaceId?, templateId?}` | 201 `BoardSummary` |
+| `POST /api/boards` | `{name?, workspaceId?, templateId?, elements?}` | 201 `BoardSummary`. Send `templateId` or `elements`, not both. `elements` are validated like canvas writes (plan SVG cap, no images) and get fresh ids |
 | `GET /api/boards/{id}` | — | `BoardSummary`; viewer or higher |
 | `PATCH /api/boards/{id}` | `{name}` | `BoardSummary`; owner only |
 | `DELETE /api/boards/{id}` | — | Move to Trash; owner only |
@@ -217,13 +217,17 @@ referenced by that board. Public responses and assets are not cacheable.
 
 | Method / endpoint | Request | Response |
 | --- | --- | --- |
-| `GET /api/templates` | — | `{items: TemplateSummary[]}` |
+| `GET /api/templates` | `?builtin=false` for saved templates only | `{items: TemplateSummary[]}` |
 | `POST /api/templates` | `{name, description?, elements: SketchElement[]}` | 201 `TemplateSummary`; active Pro only |
 | `POST /api/boards/{id}/template` | `{name, description?}` | 201 `TemplateSummary`; board owner and active Pro only |
 | `DELETE /api/templates/{id}` | — | `{success:true}`; saved-template creator only |
 
-The list contains actual bundled Next.js catalog content, followed by the
-caller's saved templates (newest first). Builtin IDs:
+The list contains the bundled built-in templates, followed by the caller's
+saved templates (newest first). The UI now ships the built-ins itself
+(`sketchflow-ui/src/data/builtinTemplates.json`), lists only saved templates
+with `?builtin=false`, and creates boards from a built-in by sending its
+`elements`. The server-side built-ins and `builtin:` ids stay for older
+clients during the transition. Builtin IDs:
 
 - `builtin:system-design`
 - `builtin:flowchart`
