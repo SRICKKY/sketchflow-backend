@@ -193,6 +193,92 @@ async fn flush_cache(
 mod tests {
     use super::*;
 
+    /// Redis-style glob match supporting `*` only, which is all the clear
+    /// patterns use (ids are checked to be alphanumeric first).
+    fn glob_matches(pattern: &str, key: &str) -> bool {
+        let parts: Vec<&str> = pattern.split('*').collect();
+        let (first, rest) = parts.split_first().expect("split yields one part");
+        let Some(mut remaining) = key.strip_prefix(first) else {
+            return false;
+        };
+        let Some((last, middle)) = rest.split_last() else {
+            return remaining.is_empty();
+        };
+        for part in middle {
+            match remaining.find(part) {
+                Some(index) => remaining = &remaining[index + part.len()..],
+                None => return false,
+            }
+        }
+        remaining.len() >= last.len() && remaining.ends_with(last)
+    }
+
+    fn cleared_by(user_id: &str, key: &str) -> bool {
+        let environment = crate::request_logging::app_environment();
+        user_cache_patterns(environment, user_id)
+            .expect("valid user id")
+            .iter()
+            .any(|pattern| glob_matches(pattern, key))
+    }
+
+    /// Every per-user cache key must be found by the user's "clear cached data"
+    /// action. If this fails after adding a cache key, make the key end with the
+    /// user id or continue with `:` after it (see docs/redis-caching.md).
+    #[test]
+    fn clear_patterns_cover_every_per_user_cache_key() {
+        use crate::routes::{billing, collaboration, dashboard};
+
+        let user = "y3m1vi6knvdog968d0fvdg8j";
+        let other = "k2c9qx7zpl0m4tw8rbn5ehds";
+        let user_keys = |id: &str| {
+            vec![
+                billing::billing_overview_cache_key(id),
+                billing::invoice_list_cache_key(id),
+                dashboard::dashboard_counts_cache_key(id),
+                dashboard::owned_boards_first_page_cache_key(id),
+                dashboard::template_cache_key(id, ""),
+                dashboard::template_cache_key(id, "ws_a1:editor"),
+            ]
+        };
+
+        for key in user_keys(user) {
+            assert!(
+                cleared_by(user, &key),
+                "clear misses the user's own key {key}"
+            );
+        }
+        for key in user_keys(other) {
+            assert!(
+                !cleared_by(user, &key),
+                "clear would delete another user's key {key}"
+            );
+        }
+
+        // Board snapshots are shared by everyone on a board, never per user.
+        let board = "b7n2fq0zx3k9ma5tc8wdlr1e";
+        let snapshot = collaboration::snapshot_cache_key(board, 42);
+        assert!(
+            !cleared_by(user, &snapshot),
+            "clear would delete {snapshot}"
+        );
+    }
+
+    #[test]
+    fn clear_patterns_need_a_whole_id_segment() {
+        let user = "abc123";
+        let environment = crate::request_logging::app_environment();
+        let key = |tail: &str| format!("sketchflow:api-cache:v1:{environment}:{tail}");
+        assert!(cleared_by(user, &key("dashboard-counts:abc123")));
+        assert!(cleared_by(user, &key("saved-templates:abc123:")));
+        assert!(!cleared_by(user, &key("dashboard-counts:xabc123")));
+        assert!(!cleared_by(user, &key("dashboard-counts:abc1234")));
+        assert!(!cleared_by(user, &key("dashboard-counts:abc123-extra")));
+        assert!(!cleared_by(
+            user,
+            &format!("sketchflow:api-cache:v1:other-env:dashboard-counts:{user}")
+        ));
+    }
+
     fn at(hours_ago: i64) -> DateTime<Utc> {
         Utc::now() - Duration::hours(hours_ago)
     }

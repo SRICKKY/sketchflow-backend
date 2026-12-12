@@ -770,7 +770,7 @@ pub async fn snapshot(
     Ok(Json(result))
 }
 
-fn snapshot_cache_key(board_id: &str, revision: i64) -> String {
+pub(crate) fn snapshot_cache_key(board_id: &str, revision: i64) -> String {
     format!(
         "sketchflow:api-cache:v1:{}:board-snapshot:{board_id}:{revision}",
         crate::request_logging::app_environment()
