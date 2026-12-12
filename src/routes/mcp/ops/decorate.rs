@@ -34,6 +34,23 @@ fn is_obstacle(element: &Value) -> bool {
     )
 }
 
+/// Whether `panel` holds a connector end: its whole shape, or its point.
+fn encloses(panel: &Rect, end: &End) -> bool {
+    let inner = match end {
+        End::Attached(rect, _) => *rect,
+        End::Free((x, y)) => Rect {
+            x: *x,
+            y: *y,
+            width: 0.0,
+            height: 0.0,
+        },
+    };
+    inner.x >= panel.x - 0.5
+        && inner.y >= panel.y - 0.5
+        && inner.right() <= panel.right() + 0.5
+        && inner.bottom() <= panel.bottom() + 0.5
+}
+
 fn geometry(element: &Value) -> [f64; 5] {
     ["x", "y", "width", "height", "rotation"].map(|k| element[k].as_f64().unwrap_or(0.0))
 }
@@ -342,11 +359,12 @@ impl Planner<'_> {
             element.insert("strokeStyle".into(), json!("solid"));
         }
         if is_arrow {
+            let head = op.arrowhead_style.map_or("arrow", |style| style.as_str());
             let (start_head, end_head) = match op.arrowheads.unwrap_or(ArrowheadsInput::End) {
                 ArrowheadsInput::None => ("none", "none"),
-                ArrowheadsInput::Start => ("arrow", "none"),
-                ArrowheadsInput::End => ("none", "arrow"),
-                ArrowheadsInput::Both => ("arrow", "arrow"),
+                ArrowheadsInput::Start => (head, "none"),
+                ArrowheadsInput::End => ("none", head),
+                ArrowheadsInput::Both => (head, head),
             };
             element.insert("startArrowhead".into(), json!(start_head));
             element.insert("endArrowhead".into(), json!(end_head));
@@ -379,10 +397,13 @@ impl Planner<'_> {
             check_label(text)?;
             let mut label = base_element("text", 0.0, 0.0, 10.0, 10.0, z + 1);
             label.insert("text".into(), json!(text));
-            label.insert(
-                "fontSize".into(),
-                json!(labels::DEFAULT_CONNECTOR_LABEL_SIZE),
-            );
+            let size = op.font_size.unwrap_or(labels::DEFAULT_CONNECTOR_LABEL_SIZE);
+            if !size.is_finite() || !(8.0..=200.0).contains(&size) {
+                return Err(AppError::BadRequest(
+                    "fontSize must be between 8 and 200.".into(),
+                ));
+            }
+            label.insert("fontSize".into(), json!(size));
             label.insert("fontFamily".into(), json!("sans"));
             label.insert("fontWeight".into(), json!("normal"));
             label.insert("fontStyle".into(), json!("normal"));
@@ -691,6 +712,10 @@ impl Planner<'_> {
                         && r.bottom() <= a.bottom() + 0.5
                 })
             })
+            // A background panel holding either end is not in the way: the
+            // connector runs on top of it, or has to enter it to reach a
+            // shape inside.
+            .filter(|(_, r)| !(encloses(r, &start) || encloses(r, &end)))
             .collect();
         let rects: Vec<Rect> = obstacles.iter().map(|(_, r)| *r).collect();
 

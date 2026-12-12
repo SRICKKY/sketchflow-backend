@@ -8,6 +8,7 @@ pub mod oauth;
 mod ops;
 mod presentation;
 mod render;
+mod rough;
 mod routing;
 
 use std::{sync::Arc, time::Duration};
@@ -250,13 +251,23 @@ enum ShapeKind {
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ElementStyle {
+    #[schemars(description = "Outline or text colour, hex such as \"#1e1e1e\".")]
     stroke_color: Option<String>,
+    #[schemars(description = "Fill colour, hex such as \"#a5d8ff\", or \"transparent\".")]
     background_color: Option<String>,
+    #[schemars(description = "Outline width: 1 thin, 2 (default), 4 bold.")]
     stroke_width: Option<f64>,
+    #[schemars(description = "0 (transparent) to 1 (default).")]
     opacity: Option<f64>,
+    #[schemars(description = "solid (default), hachure, cross-hatch or none.")]
     fill_style: Option<String>,
+    #[schemars(description = "solid (default), dashed or dotted.")]
     stroke_style: Option<String>,
+    #[schemars(description = "Corners: sharp, round or soft (default).")]
     roundness: Option<String>,
+    #[schemars(
+        description = "How hand-drawn outlines look: 0 clean (default), 1 sketchy, 2 very sketchy. Pair 1 with fontFamily \"sketch\" for a whiteboard look."
+    )]
     roughness: Option<f64>,
 }
 
@@ -354,6 +365,9 @@ struct DrawConnectorInput {
     style: Option<ElementStyle>,
     #[schemars(description = "Text on the arrow, on a white background; it moves with the arrow.")]
     label: Option<String>,
+    #[schemars(description = "Label font size, 8-200. Default 16.")]
+    #[serde(default, deserialize_with = "lenient_f64")]
+    font_size: Option<f64>,
     #[schemars(description = "Where the label sits along the path, 0-1. Default: the middle.")]
     #[serde(default, deserialize_with = "lenient_f64")]
     label_position: Option<f64>,
@@ -367,6 +381,10 @@ struct DrawConnectorInput {
     end_side: Option<ops::SideInput>,
     #[schemars(description = "end (default for arrows), start, both or none.")]
     arrowheads: Option<ops::ArrowheadsInput>,
+    #[schemars(
+        description = "Arrowhead shape: arrow (open chevron, default), triangle (filled) or dot."
+    )]
+    arrowhead_style: Option<ops::ArrowheadStyleInput>,
     #[schemars(description = "Draw the connector dashed.")]
     dashed: Option<bool>,
 }
@@ -464,6 +482,8 @@ enum FontFamily {
     Sketch,
     Display,
     Script,
+    /// Lilita One: a chunky display face for titles.
+    Heading,
 }
 
 impl FontFamily {
@@ -475,6 +495,7 @@ impl FontFamily {
             Self::Sketch => "sketch",
             Self::Display => "display",
             Self::Script => "script",
+            Self::Heading => "heading",
         }
     }
 }
@@ -544,6 +565,18 @@ struct UpdateElementInput {
     stroke_color: Option<String>,
     background_color: Option<String>,
     opacity: Option<f64>,
+    #[schemars(description = "Outline width: 1 thin, 2, 4 bold.")]
+    #[serde(default, deserialize_with = "lenient_f64")]
+    stroke_width: Option<f64>,
+    #[schemars(description = "solid, hachure, cross-hatch or none.")]
+    fill_style: Option<String>,
+    #[schemars(description = "solid, dashed or dotted.")]
+    stroke_style: Option<String>,
+    #[schemars(description = "Corners: sharp, round or soft.")]
+    roundness: Option<String>,
+    #[schemars(description = "0 clean, 1 sketchy, 2 very sketchy.")]
+    #[serde(default, deserialize_with = "lenient_f64")]
+    roughness: Option<f64>,
     text: Option<String>,
     #[schemars(
         description = "Label of a shape, arrow or icon: sets or replaces it (refitted to the shape), or \"\" removes it. Font fields then style the label."
@@ -779,7 +812,7 @@ impl McpServer {
 
     #[tool(
         name = "apply_operations",
-        description = "Apply many drawing operations in one atomic call: one revision bump, all or nothing. Each op has an \"op\" kind: shape, text, icon, connector, freehand, frame, image, update, delete, group or ungroup, with the same fields as the matching single tool. Give created elements a \"ref\" and use it in later ops wherever an element ID goes (connector from/to, update id, delete/group ids), so a whole diagram needs one call. Using a ref before the op that defines it is an error. On failure nothing is saved and the error names the failing op, as ops[i]. The result has revision, refs ({ref: elementId}) and one entry per op in results. Shapes take a label (wrapped and shrunk to fit) and an icon from search_icons; connectors take a label and route around shapes, and arrows bound to a moved shape re-route. Example ops: [{\"op\":\"shape\",\"ref\":\"kafka\",\"x\":320,\"y\":200,\"w\":200,\"h\":96,\"label\":\"Kafka\",\"icon\":\"generic/layers\"}, {\"op\":\"shape\",\"ref\":\"flink\",\"x\":620,\"y\":200,\"w\":200,\"h\":96,\"label\":\"Flink\"}, {\"op\":\"connector\",\"from\":\"kafka\",\"to\":\"flink\",\"label\":\"consume\"}]. Warnings such as label_overflow or connector_crosses_shape come back on the op's result. Check the result with render_board."
+        description = "Apply many drawing operations in one atomic call: one revision bump, all or nothing. Each op has an \"op\" kind: shape, text, icon, connector, freehand, frame, image, update, delete, group or ungroup, with the same fields as the matching single tool. Give created elements a \"ref\" and use it in later ops wherever an element ID goes (connector from/to, update id, delete/group ids), so a whole diagram needs one call. Using a ref before the op that defines it is an error. On failure nothing is saved and the error names the failing op, as ops[i]. The result has revision, refs ({ref: elementId}) and one entry per op in results. Shapes take a label (wrapped and shrunk to fit) and an icon from search_icons; connectors take a label and route around shapes, and arrows bound to a moved shape re-route. Example ops: [{\"op\":\"shape\",\"ref\":\"kafka\",\"x\":320,\"y\":200,\"w\":200,\"h\":96,\"label\":\"Kafka\",\"icon\":\"generic/layers\"}, {\"op\":\"shape\",\"ref\":\"flink\",\"x\":620,\"y\":200,\"w\":200,\"h\":96,\"label\":\"Flink\"}, {\"op\":\"connector\",\"from\":\"kafka\",\"to\":\"flink\",\"label\":\"consume\"}]. Warnings such as label_overflow or connector_crosses_shape come back on the op's result. Check the result with render_board. Design tips: for a hand-drawn whiteboard look give shapes style.roughness 1 and labels fontFamily \"sketch\"; keep 60-120 units between shapes in a row; use one accent colour plus neutrals, with pale fills (#e7f5ff, #ebfbee, #fff9db) and darker strokes of the same hue; give headings fontFamily \"heading\" (a chunky display face) at fontSize 32-48 and body 18-24; connectors take arrowheadStyle \"triangle\" for filled heads; put \\n\\n in text for a blank line; draw a pale background panel or frame to group related shapes."
     )]
     async fn apply_operations(
         &self,
@@ -1398,11 +1431,13 @@ async fn draw_connector(
         end: Some(input.end),
         style: input.style,
         label: input.label,
+        font_size: input.font_size,
         label_position: input.label_position,
         routing: input.routing,
         start_side: input.start_side,
         end_side: input.end_side,
         arrowheads: input.arrowheads,
+        arrowhead_style: input.arrowhead_style,
         dashed: input.dashed,
     });
     let key = (

@@ -236,6 +236,45 @@ pub(super) enum ArrowheadsInput {
     Both,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum ArrowheadStyleInput {
+    Arrow,
+    Triangle,
+    Dot,
+}
+
+impl ArrowheadStyleInput {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Arrow => "arrow",
+            Self::Triangle => "triangle",
+            Self::Dot => "dot",
+        }
+    }
+}
+
+/// A filled freehand stroke outlines a shape: end it where it starts, so the
+/// editor fills it (it leaves open strokes unfilled) and draws its outline.
+fn close_filled_stroke(element: &mut Map<String, Value>) {
+    let filled = element.get("backgroundColor").and_then(Value::as_str) != Some("transparent")
+        && element.get("fillStyle").and_then(Value::as_str) != Some("none");
+    let Some(Value::Array(points)) = element.get_mut("points") else {
+        return;
+    };
+    if !filled || points.len() < 3 {
+        return;
+    }
+    let (Some(first), Some(last)) = (points.first(), points.last()) else {
+        return;
+    };
+    let gap = |key: &str| first[key].as_f64().unwrap_or(0.0) - last[key].as_f64().unwrap_or(0.0);
+    if gap("x").hypot(gap("y")) > 0.5 {
+        let first = first.clone();
+        points.push(first);
+    }
+}
+
 /// The label and icon fields of a shape, shared by `draw_shapes` and
 /// `apply_operations`.
 #[derive(Debug, Clone, Default)]
@@ -353,6 +392,9 @@ pub(super) struct ConnectorOp {
         description = "Text on the connector, on a white background so the line does not run through it. Arrows only; it moves with the arrow."
     )]
     pub label: Option<String>,
+    #[schemars(description = "Label font size, 8-200. Default 16.")]
+    #[serde(default, deserialize_with = "lenient_f64")]
+    pub font_size: Option<f64>,
     #[schemars(
         description = "Where the label sits along the path, 0 (start) to 1 (end). Default: the middle, where the editor keeps it after a move."
     )]
@@ -372,6 +414,10 @@ pub(super) struct ConnectorOp {
     pub end_side: Option<SideInput>,
     #[schemars(description = "Arrowheads: end (default for arrows), start, both or none.")]
     pub arrowheads: Option<ArrowheadsInput>,
+    #[schemars(
+        description = "Arrowhead shape: arrow (open chevron, default), triangle (filled) or dot."
+    )]
+    pub arrowhead_style: Option<ArrowheadStyleInput>,
     #[schemars(description = "Draw the connector dashed (same as style.strokeStyle \"dashed\").")]
     pub dashed: Option<bool>,
 }
@@ -405,6 +451,12 @@ pub(super) struct FrameOp {
     #[serde(alias = "h")]
     #[schemars(description = "Height (alias h), at least 20.")]
     pub height: f64,
+    #[schemars(description = "Border and name colour, hex. Default teal (#0f766e).")]
+    pub stroke_color: Option<String>,
+    #[schemars(
+        description = "Fill, hex such as \"#e7f5ff\", or \"transparent\". Default a faint teal tint."
+    )]
+    pub background_color: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -890,6 +942,7 @@ impl<'a> Planner<'a> {
         let id = self.identify(&mut element);
         element.insert("points".into(), Value::Array(points));
         apply_style(&mut element, op.style);
+        close_filled_stroke(&mut element);
         self.place(element);
         Ok(json!({ "elementId": id }))
     }
@@ -915,8 +968,14 @@ impl<'a> Planner<'a> {
         let mut frame = base_element("frame", op.x, op.y, op.width, op.height, z);
         let id = self.identify(&mut frame);
         frame.insert("name".into(), json!(name));
-        frame.insert("backgroundColor".into(), json!(frames::FRAME_FILL));
-        frame.insert("strokeColor".into(), json!(frames::FRAME_STROKE));
+        frame.insert(
+            "backgroundColor".into(),
+            json!(op.background_color.as_deref().unwrap_or(frames::FRAME_FILL)),
+        );
+        frame.insert(
+            "strokeColor".into(),
+            json!(op.stroke_color.as_deref().unwrap_or(frames::FRAME_STROKE)),
+        );
         frame.insert("strokeWidth".into(), json!(1.5));
         frame.insert("fillStyle".into(), json!("solid"));
         let captured = frames::capture(&self.board, &id, op.x, op.y, op.width, op.height);
@@ -1005,6 +1064,11 @@ impl<'a> Planner<'a> {
             && update.stroke_color.is_none()
             && update.background_color.is_none()
             && update.opacity.is_none()
+            && update.stroke_width.is_none()
+            && update.fill_style.is_none()
+            && update.stroke_style.is_none()
+            && update.roundness.is_none()
+            && update.roughness.is_none()
             && update.text.is_none()
             && update.label.is_none()
             && font.is_empty()
@@ -1022,6 +1086,11 @@ impl<'a> Planner<'a> {
         set_optional_string(&mut element, "strokeColor", update.stroke_color);
         set_optional_string(&mut element, "backgroundColor", update.background_color);
         set_optional(&mut element, "opacity", update.opacity);
+        set_optional(&mut element, "strokeWidth", update.stroke_width);
+        set_optional_string(&mut element, "fillStyle", update.fill_style);
+        set_optional_string(&mut element, "strokeStyle", update.stroke_style);
+        set_optional_string(&mut element, "roundness", update.roundness);
+        set_optional(&mut element, "roughness", update.roughness);
         let kind = element.get("type").and_then(Value::as_str).unwrap_or("");
         let is_text = matches!(kind, "text" | "note");
         let text_changed = update.text.is_some();
@@ -1438,6 +1507,75 @@ mod tests {
         assert_eq!(plan.results[2]["ref"], "edge");
         assert_eq!(plan.results[2]["index"], 2);
         assert_eq!(plan.upserts.len(), 3);
+    }
+
+    #[test]
+    fn a_panel_holding_a_connector_end_is_not_a_crossing() {
+        let plan = plan(
+            vec![],
+            json!([
+                {"op": "shape", "ref": "panel", "x": 0, "y": 0, "w": 900, "h": 400,
+                 "style": {"backgroundColor": "#f1f3f5"}},
+                {"op": "shape", "ref": "a", "x": 60, "y": 150, "w": 180, "h": 90},
+                {"op": "shape", "ref": "b", "x": 600, "y": 150, "w": 180, "h": 90},
+                {"op": "connector", "from": "a", "to": "b"},
+                // Into the panel from outside, to a shape inside it.
+                {"op": "shape", "ref": "c", "x": 1000, "y": 150, "w": 180, "h": 90},
+                {"op": "connector", "from": "c", "to": "b"}
+            ]),
+        )
+        .unwrap();
+        let warnings = &plan.results[5]["warnings"];
+        assert!(
+            warnings.is_null() || warnings.as_array().unwrap().is_empty(),
+            "{warnings}"
+        );
+        let warnings = &plan.results[3]["warnings"];
+        assert!(
+            warnings.is_null() || warnings.as_array().unwrap().is_empty(),
+            "{warnings}"
+        );
+    }
+
+    #[test]
+    fn connector_labels_take_a_font_size_and_frames_a_colour() {
+        let plan = plan(
+            vec![],
+            json!([
+                {"op": "shape", "ref": "a", "x": 0, "y": 0, "w": 180, "h": 90},
+                {"op": "shape", "ref": "b", "x": 500, "y": 0, "w": 180, "h": 90},
+                {"op": "connector", "ref": "e", "from": "a", "to": "b", "label": "yes", "fontSize": 22},
+                {"op": "frame", "ref": "f", "x": -40, "y": -40, "w": 800, "h": 200,
+                 "strokeColor": "#1971c2", "backgroundColor": "#e7f5ff"}
+            ]),
+        )
+        .unwrap();
+        let arrow = &plan.refs["e"];
+        let label = plan
+            .upserts
+            .iter()
+            .find(|e| e["containerId"].as_str() == Some(arrow.as_str()))
+            .unwrap();
+        assert_eq!(label["fontSize"], json!(22.0));
+        let frame = upserted(&plan, &plan.refs["f"]);
+        assert_eq!(frame["strokeColor"], "#1971c2");
+        assert_eq!(frame["backgroundColor"], "#e7f5ff");
+    }
+
+    #[test]
+    fn update_changes_outline_style() {
+        let plan = plan(
+            vec![existing("box", "rectangle", 0.0, 0.0)],
+            json!([{"op": "update", "id": "box", "roughness": 1, "strokeWidth": 4,
+                    "fillStyle": "hachure", "strokeStyle": "dashed", "roundness": "sharp"}]),
+        )
+        .unwrap();
+        let box_ = upserted(&plan, "box");
+        assert_eq!(box_["roughness"], json!(1.0));
+        assert_eq!(box_["strokeWidth"], json!(4.0));
+        assert_eq!(box_["fillStyle"], "hachure");
+        assert_eq!(box_["strokeStyle"], "dashed");
+        assert_eq!(box_["roundness"], "sharp");
     }
 
     #[test]

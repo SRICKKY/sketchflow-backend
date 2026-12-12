@@ -13,7 +13,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::{fonts, McpPrincipal};
+use super::{fonts, labels, rough, McpPrincipal};
 use crate::{
     assets,
     authz::{self, BoardRole},
@@ -416,6 +416,96 @@ fn rect(element: &Value, radius: f64, pattern_id: &str) -> String {
     )
 }
 
+/// The pen passes of a rough rectangle, ellipse or diamond (see
+/// [`rough`]), or `None` when it has no roughness and draws with clean
+/// geometry. The editor's `roughShapePasses`.
+fn rough_passes(element: &Value) -> Option<Vec<Vec<rough::Point>>> {
+    let roughness = number(element, "roughness");
+    if roughness <= 0.0 {
+        return None;
+    }
+    let (x, y) = (number(element, "x"), number(element, "y"));
+    let (w, h) = (number(element, "width"), number(element, "height"));
+    let outline = match text(element, "type") {
+        "rectangle" => {
+            let roundness = element["roundness"].as_str().unwrap_or("round");
+            rough::rounded_rect(x, y, w, h, corner_radius(w, h, roundness))
+        }
+        "ellipse" => rough::ellipse(
+            x + w / 2.0,
+            y + h / 2.0,
+            (w / 2.0).max(0.5),
+            (h / 2.0).max(0.5),
+        ),
+        "diamond" => rough::polygon(&[
+            (x + w / 2.0, y),
+            (x + w, y + h / 2.0),
+            (x + w / 2.0, y + h),
+            (x, y + h / 2.0),
+        ]),
+        _ => return None,
+    };
+    Some(rough::roughen(
+        &outline,
+        number(element, "seed"),
+        rough::amplitude(roughness, w, h),
+    ))
+}
+
+/// A rough shape: the first pass filled and stroked, the rest stroked, like
+/// a marker going round twice.
+fn rough_shape(element: &Value, passes: &[Vec<rough::Point>], pattern_id: &str) -> String {
+    passes
+        .iter()
+        .enumerate()
+        .map(|(i, pass)| {
+            let paint = if i == 0 {
+                fill(element, pattern_id)
+            } else {
+                "none".into()
+            };
+            format!(
+                r#"<path d="{}" fill="{paint}" {}{}/>"#,
+                rough::path_data(pass),
+                stroke(element),
+                rotate(element)
+            )
+        })
+        .collect()
+}
+
+fn ellipse(element: &Value, pattern_id: &str) -> String {
+    let (x, y) = (number(element, "x"), number(element, "y"));
+    let (w, h) = (number(element, "width"), number(element, "height"));
+    format!(
+        r#"<ellipse cx="{}" cy="{}" rx="{}" ry="{}" fill="{}" {}{}/>"#,
+        x + w / 2.0,
+        y + h / 2.0,
+        (w / 2.0).max(0.5),
+        (h / 2.0).max(0.5),
+        fill(element, pattern_id),
+        stroke(element),
+        rotate(element)
+    )
+}
+
+fn diamond(element: &Value, pattern_id: &str) -> String {
+    let (x, y) = (number(element, "x"), number(element, "y"));
+    let (w, h) = (number(element, "width"), number(element, "height"));
+    format!(
+        r#"<path d="M{} {y} L{} {} L{} {} L{x} {} Z" fill="{}" {}{}/>"#,
+        x + w / 2.0,
+        x + w,
+        y + h / 2.0,
+        x + w / 2.0,
+        y + h,
+        y + h / 2.0,
+        fill(element, pattern_id),
+        stroke(element),
+        rotate(element)
+    )
+}
+
 /// The editor's `elbowCornerRadius`.
 fn elbow_radius(element: &Value) -> f64 {
     let width = number(element, "strokeWidth");
@@ -505,7 +595,8 @@ fn arrow_type(element: &Value) -> &str {
         })
 }
 
-/// The canvas's `drawArrowhead`: an open chevron, or a dot.
+/// The canvas's `drawArrowhead`: an open chevron, a filled triangle or a
+/// dot.
 fn arrowhead(element: &Value, from: (f64, f64), to: (f64, f64), kind: &str) -> String {
     let size = (number(element, "strokeWidth") * 4.0).max(10.0);
     let color = esc(text(element, "strokeColor"));
@@ -527,6 +618,18 @@ fn arrowhead(element: &Value, from: (f64, f64), to: (f64, f64), kind: &str) -> S
         to.0 - size * (angle + spread).cos(),
         to.1 - size * (angle + spread).sin(),
     );
+    if kind == "triangle" {
+        return format!(
+            r#"<path d="M {} {} L {} {} L {} {} Z" fill="{color}" stroke="{color}" stroke-width="{}" stroke-linejoin="round"/>"#,
+            to.0,
+            to.1,
+            a.0,
+            a.1,
+            b.0,
+            b.1,
+            number(element, "strokeWidth")
+        );
+    }
     format!(
         r#"<path d="M {} {} L {} {} M {} {} L {} {}" fill="none" stroke="{color}" stroke-width="{}" stroke-linecap="round"/>"#,
         to.0,
@@ -576,31 +679,69 @@ fn linear(element: &Value) -> String {
     out
 }
 
+/// Whether a stroke ends where it starts, so it outlines a closed shape.
+/// The editor's `isClosedStroke`.
+fn is_closed_stroke(pts: &[(f64, f64)]) -> bool {
+    match (pts.first(), pts.last()) {
+        (Some(first), Some(last)) if pts.len() >= 4 => {
+            (last.0 - first.0).hypot(last.1 - first.1) <= 0.5
+        }
+        _ => false,
+    }
+}
+
 fn freehand(element: &Value, pattern_id: &str) -> String {
     let pts = points(element);
     let list: Vec<String> = pts.iter().map(|(x, y)| format!("{x},{y}")).collect();
     let list = list.join(" ");
-    if pts.len() >= 3 && has_fill(element) {
-        return format!(
-            r#"<polygon points="{list}" fill="{}" stroke="none" opacity="{}"{}/>"#,
-            fill(element, pattern_id),
-            element["opacity"].as_f64().unwrap_or(1.0),
-            rotate(element)
-        );
-    }
-    format!(
+    let outline = format!(
         r#"<polyline points="{list}" fill="none" {}{}/>"#,
         stroke(element),
         rotate(element)
-    )
+    );
+    if pts.len() < 3 || !has_fill(element) {
+        return outline;
+    }
+    // Bucket-fill regions are fill only: their edges are other shapes'
+    // lines. A closed shape is filled and keeps its outline; an open pencil
+    // stroke stays open even with an inherited fill colour.
+    let region = element["fillParentId"].is_string() || element["fillClip"].is_object();
+    if !region && !is_closed_stroke(&pts) {
+        return outline;
+    }
+    let polygon = format!(
+        r#"<polygon points="{list}" fill="{}" stroke="none" opacity="{}"{}/>"#,
+        fill(element, pattern_id),
+        element["opacity"].as_f64().unwrap_or(1.0),
+        rotate(element)
+    );
+    if region {
+        polygon
+    } else {
+        polygon + &outline
+    }
 }
 
-/// The editor's `textWrapWidth`: bound and fixed-width text wraps.
-fn wrap_width(element: &Value) -> Option<f64> {
+/// Elements by ID, so a label can find its container.
+type ById<'a> = HashMap<&'a str, &'a Value>;
+
+/// Where text wraps: the editor's `textWrapWidth`, with slack. A stored
+/// width is the measured width of the widest line, so wrapping at exactly
+/// that width breaks lines on rounding or on a browser that measured a
+/// little narrower. Bound text wraps where the editor's `layoutBoundText`
+/// wraps it, at its container's label width.
+fn wrap_width(element: &Value, by_id: &ById<'_>) -> Option<f64> {
     let width = number(element, "width");
-    let bound = element["containerId"].as_str().is_some();
+    if let Some(container_id) = element["containerId"].as_str() {
+        let room = by_id
+            .get(container_id)
+            .map(|container| labels::max_width(container))
+            .unwrap_or(0.0);
+        let wrap = room.max(width + 1.0);
+        return (wrap > 1.0).then_some(wrap);
+    }
     let fixed = element["autoResize"].as_bool() == Some(false);
-    ((bound || fixed) && width > 0.0).then_some(width)
+    (fixed && width > 0.0).then_some(width + 1.0)
 }
 
 struct TextStyle<'a> {
@@ -622,7 +763,11 @@ fn text_lines(
     anchor: &str,
     extra: &str,
 ) -> String {
-    let baseline = top + style.size * fonts::ascent(style.family);
+    // The canvas centres each line in its line box (half-leading), as the
+    // editor's text box does.
+    let baseline = top
+        + style.size * (style.line_height - 1.0) / 2.0
+        + style.size * fonts::ascent(style.family);
     let mut out = format!(
         r#"<text x="{x}" y="{baseline}" font-family="{}" font-size="{}" font-weight="{}" font-style="{}" fill="{}" text-anchor="{anchor}" xml:space="preserve"{extra}>"#,
         esc(fonts::svg_family(style.family)),
@@ -631,19 +776,20 @@ fn text_lines(
         if style.italic { "italic" } else { "normal" },
         esc(style.color)
     );
+    // Each line gets its own `y`: an empty `<tspan>` loses a relative `dy`,
+    // which dropped blank lines.
     for (i, line) in lines.iter().enumerate() {
-        let dy = if i == 0 {
-            0.0
-        } else {
-            style.size * style.line_height
-        };
-        let _ = write!(out, r#"<tspan x="{x}" dy="{dy}">{}</tspan>"#, esc(line));
+        if line.is_empty() {
+            continue;
+        }
+        let y = baseline + i as f64 * style.size * style.line_height;
+        let _ = write!(out, r#"<tspan x="{x}" y="{y}">{}</tspan>"#, esc(line));
     }
     out.push_str("</text>");
     out
 }
 
-fn text_element(element: &Value) -> String {
+fn text_element(element: &Value, by_id: &ById<'_>) -> String {
     let family = element["fontFamily"].as_str().unwrap_or("sans");
     let bold = text(element, "fontWeight") == "bold";
     let size = element["fontSize"]
@@ -655,7 +801,7 @@ fn text_element(element: &Value) -> String {
         family,
         bold,
         size,
-        wrap_width(element),
+        wrap_width(element, by_id),
     );
     let (x, width) = (number(element, "x"), number(element, "width"));
     let (anchor_x, anchor) = match text(element, "textAlign") {
@@ -792,40 +938,27 @@ fn embedded_image(element: &Value, href: &str) -> String {
     )
 }
 
-fn element_svg(element: &Value, pattern_id: &str, images: &HashMap<String, String>) -> String {
+fn element_svg(
+    element: &Value,
+    pattern_id: &str,
+    images: &HashMap<String, String>,
+    by_id: &ById<'_>,
+) -> String {
     let (x, y) = (number(element, "x"), number(element, "y"));
     let (w, h) = (number(element, "width"), number(element, "height"));
+    if let Some(passes) = rough_passes(element) {
+        return rough_shape(element, &passes, pattern_id);
+    }
     match text(element, "type") {
-        "rectangle" => rect(
-            element,
-            corner_radius(w, h, element["roundness"].as_str().unwrap_or("round")),
-            pattern_id,
-        ),
-        "ellipse" => format!(
-            r#"<ellipse cx="{}" cy="{}" rx="{}" ry="{}" fill="{}" {}{}/>"#,
-            x + w / 2.0,
-            y + h / 2.0,
-            (w / 2.0).abs(),
-            (h / 2.0).abs(),
-            fill(element, pattern_id),
-            stroke(element),
-            rotate(element)
-        ),
-        "diamond" => format!(
-            r#"<polygon points="{},{y} {},{} {},{} {x},{}" fill="{}" {}{}/>"#,
-            x + w / 2.0,
-            x + w,
-            y + h / 2.0,
-            x + w / 2.0,
-            y + h,
-            y + h / 2.0,
-            fill(element, pattern_id),
-            stroke(element),
-            rotate(element)
-        ),
+        "rectangle" => {
+            let roundness = element["roundness"].as_str().unwrap_or("round");
+            rect(element, corner_radius(w, h, roundness), pattern_id)
+        }
+        "ellipse" => ellipse(element, pattern_id),
+        "diamond" => diamond(element, pattern_id),
         "line" | "arrow" => linear(element),
         "freehand" => freehand(element, pattern_id),
-        "text" => text_element(element),
+        "text" => text_element(element, by_id),
         "note" => note(element, pattern_id),
         "frame" => frame(element, pattern_id),
         "embed" => format!(
@@ -855,6 +988,42 @@ fn element_svg(element: &Value, pattern_id: &str, images: &HashMap<String, Strin
         ),
         _ => String::new(),
     }
+}
+
+/// The frame that clips `element`, as in Excalidraw: its contents are cut
+/// off at its edge. An arrow bound to something outside its frame is left
+/// whole, so connectors between frames still reach both ends. The editor's
+/// `clippingFrame`.
+fn clipping_frame<'a>(element: &Value, by_id: &ById<'a>) -> Option<&'a Value> {
+    if text(element, "type") == "frame" {
+        return None;
+    }
+    let frame = *by_id.get(element["frameId"].as_str()?)?;
+    if text(frame, "type") != "frame" {
+        return None;
+    }
+    if text(element, "type") == "arrow" {
+        for key in ["startBinding", "endBinding"] {
+            let Some(target_id) = element[key]["elementId"].as_str() else {
+                continue;
+            };
+            if let Some(target) = by_id.get(target_id) {
+                if target["frameId"].as_str() != frame["id"].as_str() {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(frame)
+}
+
+/// A clip path id for a frame: its element id with anything unsafe removed.
+fn frame_clip_id(frame: &Value) -> String {
+    let id: String = text(frame, "id")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .collect();
+    format!("frame-clip-{id}")
 }
 
 /// Red boxes and IDs over every element, sized in screen pixels.
@@ -909,12 +1078,36 @@ pub(super) fn board_svg(
         })
         .collect();
     visible.sort_by(|a, z| number(a, "zIndex").total_cmp(&number(z, "zIndex")));
+    let by_id: ById<'_> = elements
+        .iter()
+        .filter_map(|element| Some((element["id"].as_str()?, element)))
+        .collect();
     let mut defs = String::new();
     let mut body = String::new();
+    let mut clips = HashSet::new();
     for (index, element) in visible.iter().enumerate() {
         let pattern_id = format!("fill-pattern-{index}");
         defs.push_str(&fill_pattern(element, &pattern_id));
-        body.push_str(&element_svg(element, &pattern_id, images));
+        let svg = element_svg(element, &pattern_id, images, &by_id);
+        match clipping_frame(element, &by_id) {
+            Some(frame) if !svg.is_empty() => {
+                let id = frame_clip_id(frame);
+                if clips.insert(id.clone()) {
+                    let _ = write!(
+                        defs,
+                        r#"<clipPath id="{id}"><rect x="{}" y="{}" width="{}" height="{}" rx="{}"{}/></clipPath>"#,
+                        number(frame, "x"),
+                        number(frame, "y"),
+                        number(frame, "width").max(0.0),
+                        number(frame, "height").max(0.0),
+                        panel_radius(frame),
+                        rotate(frame)
+                    );
+                }
+                let _ = write!(body, r#"<g clip-path="url(#{id})">{svg}</g>"#);
+            }
+            _ => body.push_str(&svg),
+        }
         body.push('\n');
     }
     let overlay = if debug {
@@ -1199,6 +1392,109 @@ mod tests {
             (32.0 - view.bounds.y) as u32,
         );
         assert_eq!(centre, [0x19, 0x71, 0xc2, 255]);
+    }
+
+    #[test]
+    fn blank_lines_keep_their_space() {
+        let mut text = label("t", "none", "One\n\nThree", 0.0, 0.0, 200.0);
+        text["containerId"] = Value::Null;
+        let svg = text_element(&text, &HashMap::new());
+        let ys: Vec<f64> = svg
+            .split("<tspan")
+            .skip(1)
+            .map(|t| {
+                let y = t.split("y=\"").nth(1).unwrap();
+                y[..y.find('"').unwrap()].parse().unwrap()
+            })
+            .collect();
+        assert_eq!(ys.len(), 2);
+        assert!((ys[1] - ys[0] - 2.0 * 20.0 * fonts::LINE_HEIGHT).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bound_labels_wrap_at_their_container_not_their_measured_width() {
+        let width = fonts::Measure::new("sans", false, 24.0).width("Try it!");
+        let mut text = label("t", "box", "Try it!", 0.0, 0.0, width);
+        text["fontSize"] = json!(24);
+        let container = shape("box", "rectangle", 0.0, 0.0, 200.0, 80.0);
+        let by_id: ById<'_> = [("box", &container)].into_iter().collect();
+        assert_eq!(text_element(&text, &by_id).matches("<tspan").count(), 1);
+    }
+
+    #[test]
+    fn rough_shapes_wobble_and_clean_ones_do_not() {
+        let clean = shape("a", "rectangle", 0.0, 0.0, 200.0, 100.0);
+        let svg = element_svg(&clean, "p", &HashMap::new(), &HashMap::new());
+        assert!(svg.starts_with("<rect"));
+        for kind in ["rectangle", "ellipse", "diamond"] {
+            let mut rough = shape("a", kind, 0.0, 0.0, 200.0, 100.0);
+            rough["roughness"] = json!(1);
+            rough["seed"] = json!(42);
+            let svg = element_svg(&rough, "p", &HashMap::new(), &HashMap::new());
+            // Drawn round twice: a filled pass, then a stroke-only pass.
+            assert_eq!(svg.matches("<path").count(), rough::PASSES, "{kind}: {svg}");
+            assert_eq!(svg.matches(r#"fill="none""#).count(), 1, "{kind}: {svg}");
+            // The same seed draws the same wobble.
+            assert_eq!(
+                svg,
+                element_svg(&rough, "p", &HashMap::new(), &HashMap::new())
+            );
+        }
+    }
+
+    #[test]
+    fn closed_freehand_keeps_its_outline_and_open_strokes_stay_open() {
+        let mut stroke = shape("f", "freehand", 0.0, 0.0, 40.0, 30.0);
+        let closed =
+            json!([{"x": 0, "y": 0}, {"x": 40, "y": 0}, {"x": 40, "y": 30}, {"x": 0, "y": 0}]);
+        stroke["points"] = closed;
+        let svg = freehand(&stroke, "p");
+        assert!(
+            svg.contains("<polygon") && svg.contains("<polyline"),
+            "{svg}"
+        );
+
+        stroke["points"] = json!([{"x": 0, "y": 0}, {"x": 40, "y": 0}, {"x": 40, "y": 30}]);
+        let svg = freehand(&stroke, "p");
+        assert!(
+            !svg.contains("<polygon") && svg.contains("<polyline"),
+            "{svg}"
+        );
+
+        // A bucket-fill region is fill only.
+        stroke["fillParentId"] = json!("box");
+        let svg = freehand(&stroke, "p");
+        assert!(
+            svg.contains("<polygon") && !svg.contains("<polyline"),
+            "{svg}"
+        );
+    }
+
+    #[test]
+    fn triangle_arrowheads_are_filled() {
+        let mut a = arrow("a", (0.0, 0.0), (100.0, 0.0));
+        a["endArrowhead"] = json!("triangle");
+        let svg = linear(&a);
+        assert!(svg.contains(r##"Z" fill="#1c1917""##), "{svg}");
+    }
+
+    #[test]
+    fn frame_contents_are_clipped_but_arrows_leaving_the_frame_are_not() {
+        let mut frame = shape("f", "frame", 0.0, 0.0, 200.0, 200.0);
+        frame["name"] = json!("Slide");
+        let mut inside = shape("in", "rectangle", 150.0, 20.0, 100.0, 40.0);
+        inside["frameId"] = json!("f");
+        let outside = shape("out", "rectangle", 400.0, 20.0, 100.0, 40.0);
+        let mut leaving = arrow("leaving", (180.0, 40.0), (400.0, 40.0));
+        leaving["frameId"] = json!("f");
+        leaving["startBinding"] = json!({"elementId": "in", "focus": 0.5});
+        leaving["endBinding"] = json!({"elementId": "out", "focus": 0.5});
+        let elements = vec![frame, inside, outside, leaving];
+        let view = choose_view(&elements, None, None, Some(1.0)).unwrap();
+        let svg = board_svg(&elements, &view, &HashMap::new(), false);
+        assert_eq!(svg.matches(r#"<clipPath id="frame-clip-f">"#).count(), 1);
+        assert_eq!(svg.matches(r#"clip-path="url(#frame-clip-f)""#).count(), 1);
+        assert!(rasterize(&svg, &view).is_ok());
     }
 
     #[test]

@@ -22,7 +22,7 @@ const ICON_LABEL_GAP: f64 = 8.0;
 pub(super) const ICON_GAP: f64 = 6.0;
 pub(super) const DEFAULT_LABEL_SIZE: f64 = 16.0;
 pub(super) const DEFAULT_MIN_LABEL_SIZE: f64 = 10.0;
-pub(super) const DEFAULT_CONNECTOR_LABEL_SIZE: f64 = 14.0;
+pub(super) const DEFAULT_CONNECTOR_LABEL_SIZE: f64 = 16.0;
 /// Background behind connector labels so the line does not run through them.
 pub(super) const CONNECTOR_LABEL_BACKGROUND: &str = "#ffffff";
 pub(super) const MAX_LABEL_CHARS: usize = 2000;
@@ -306,7 +306,9 @@ pub(super) fn layout_bound_text(
     let content = value["text"].as_str().unwrap_or("").to_owned();
     let max_w = max_width(container);
     let layout = fonts::layout(&content, &family, bold, size, Some(max_w));
-    let width = layout.width.min(max_w);
+    // A pixel of slack: the editor wraps bound text at its stored width,
+    // and the exact measured width breaks lines on rounding.
+    let width = (layout.width.ceil() + 1.0).min(max_w);
     let min_height = size * fonts::LINE_HEIGHT;
     let (x, y, height) = match container["type"].as_str() {
         Some("arrow") => {
