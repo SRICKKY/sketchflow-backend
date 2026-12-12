@@ -220,7 +220,7 @@ async fn invalidate_template_cache(cache: &crate::cache::RedisCache, user_id: &s
 
 fn template_cache_key(user_id: &str, workspace_context: &str) -> String {
     format!(
-        "sketchflow:api-cache:v1:{}:templates:{user_id}:{workspace_context}",
+        "sketchflow:api-cache:v1:{}:saved-templates:{user_id}:{workspace_context}",
         crate::request_logging::app_environment()
     )
 }
@@ -339,6 +339,31 @@ struct BoardInput {
     name: Option<String>,
     workspace_id: Option<String>,
     template_id: Option<String>,
+    /// Starting elements. The UI ships the built-in templates and sends their
+    /// elements here; they are validated like any canvas write and get fresh
+    /// ids.
+    elements: Option<Vec<Value>>,
+}
+
+/// Checks starting elements a client sends with a new board: no images
+/// (they reference uploaded assets, which belong in the editor's upload
+/// flow), the plan's SVG cap, and the canvas element schema.
+async fn client_board_elements(
+    state: &AppState,
+    user_id: &str,
+    elements: Vec<Value>,
+) -> AppResult<Vec<Value>> {
+    if elements.iter().any(|element| element["type"] == "image") {
+        return Err(AppError::BadRequest(
+            "Images can't be included when creating a board. Add them in the editor.".into(),
+        ));
+    }
+    let svg_limit = if crate::editor::schema::contains_svg(&elements) {
+        crate::editor::schema::svg_element_limit(is_pro(&state.db, user_id).await?)
+    } else {
+        crate::editor::schema::SVG_ELEMENT_PRO_MAX
+    };
+    crate::editor::schema::elements_with_svg_limit(&elements, "Invalid board data", svg_limit)
 }
 
 #[derive(Deserialize)]
@@ -887,27 +912,7 @@ async fn get_board(
     Ok(Json(board_summary(&state.db, &board_id, &user.id).await?))
 }
 
-fn builtin_templates() -> Vec<Template> {
-    let mut templates: Vec<Template> =
-        serde_json::from_str(include_str!("../data/builtin-templates.json"))
-            .expect("valid bundled templates");
-    for template in &mut templates {
-        template.id = format!("builtin:{}", template.id);
-        template.builtin = true;
-        template.element_count = template.elements.len();
-        template.thumbnail.get_or_insert_with(|| "generated".into());
-        template.preview_elements = template.elements.clone();
-    }
-    templates
-}
-
 async fn template(db: &PgPool, template_id: &str, user_id: &str) -> AppResult<Template> {
-    if template_id.starts_with("builtin:") {
-        return builtin_templates()
-            .into_iter()
-            .find(|t| t.id == template_id)
-            .ok_or_else(|| AppError::NotFound("Template not found".into()));
-    }
     let active_workspace_access =
         billing::get_billing_state(db, user_id).await?.status == BillingStatus::Active;
     let row: Option<(
@@ -1080,16 +1085,28 @@ async fn insert_board(
 async fn create_board(
     State(state): State<AppState>,
     cookies: Cookies,
-    AppJson(input): AppJson<BoardInput>,
+    AppJson(mut input): AppJson<BoardInput>,
 ) -> AppResult<(StatusCode, Json<BoardSummary>)> {
     let user = session::require_current_user(&cookies, &state).await?;
-    let selected = match input.template_id.as_deref() {
-        Some(template_id) => Some(template(&state.db, template_id, &user.id).await?),
-        None => None,
+    if input.template_id.is_some() && input.elements.is_some() {
+        return Err(AppError::BadRequest(
+            "Choose a template or send elements, not both.".into(),
+        ));
+    }
+    let (elements, default_name) = if let Some(elements) = input.elements.take() {
+        (
+            client_board_elements(&state, &user.id, elements).await?,
+            "Untitled board".to_owned(),
+        )
+    } else {
+        let selected = match input.template_id.as_deref() {
+            Some(template_id) => Some(template(&state.db, template_id, &user.id).await?),
+            None => None,
+        };
+        selected
+            .map(|t| (t.elements, t.name))
+            .unwrap_or((vec![], "Untitled board".into()))
     };
-    let (elements, default_name) = selected
-        .map(|t| (t.elements, t.name))
-        .unwrap_or((vec![], "Untitled board".into()));
     Ok((
         StatusCode::CREATED,
         Json(insert_board(&state, &user.id, input, elements, &default_name).await?),
@@ -1108,6 +1125,7 @@ pub(crate) async fn create_empty_board(
         name,
         workspace_id,
         template_id: None,
+        elements: None,
     };
     insert_board(state, user_id, input, vec![], "Untitled board").await
 }
@@ -1455,7 +1473,8 @@ async fn list_templates(
         }
     }
 
-    let mut items = builtin_templates();
+    // Only saved templates: the UI ships the built-ins.
+    let mut items = Vec::new();
     let rows: Vec<(
         String,
         String,
@@ -1597,12 +1616,6 @@ async fn delete_template(
     Path(template_id): Path<String>,
 ) -> AppResult<Json<Value>> {
     let user = session::require_current_user(&cookies, &state).await?;
-    if template_id.starts_with("builtin:") {
-        return Err(AppError::BadRequest(
-            "Built-in templates cannot be deleted.".into(),
-        ));
-    }
-
     let result = sqlx::query(
         "DELETE FROM board_templates bt
          WHERE bt.id=$1 AND (

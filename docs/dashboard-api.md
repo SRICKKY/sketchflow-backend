@@ -96,7 +96,7 @@ preventing concurrent requests from bypassing limits or owner protections.
 | Method / endpoint | Request | Response / permission |
 | --- | --- | --- |
 | `GET /api/boards` | Query below | `{items: BoardSummary[], nextCursor: string \| null}` |
-| `POST /api/boards` | `{name?, workspaceId?, templateId?}` | 201 `BoardSummary` |
+| `POST /api/boards` | `{name?, workspaceId?, templateId?, elements?}` | 201 `BoardSummary`. Send `templateId` or `elements`, not both. `elements` are validated like canvas writes (plan SVG cap, no images) and get fresh ids |
 | `GET /api/boards/{id}` | — | `BoardSummary`; viewer or higher |
 | `PATCH /api/boards/{id}` | `{name}` | `BoardSummary`; owner only |
 | `DELETE /api/boards/{id}` | — | Move to Trash; owner only |
@@ -217,27 +217,20 @@ referenced by that board. Public responses and assets are not cacheable.
 
 | Method / endpoint | Request | Response |
 | --- | --- | --- |
-| `GET /api/templates` | — | `{items: TemplateSummary[]}` |
+| `GET /api/templates` | — | `{items: TemplateSummary[]}`: saved templates only |
 | `POST /api/templates` | `{name, description?, elements: SketchElement[]}` | 201 `TemplateSummary`; active Pro only |
 | `POST /api/boards/{id}/template` | `{name, description?}` | 201 `TemplateSummary`; board owner and active Pro only |
 | `DELETE /api/templates/{id}` | — | `{success:true}`; saved-template creator only |
 
-The list contains actual bundled Next.js catalog content, followed by the
-caller's saved templates (newest first). Builtin IDs:
-
-- `builtin:system-design`
-- `builtin:flowchart`
-- `builtin:database-schema`
-- `builtin:aws-architecture`
-- `builtin:brainstorming`
-- `builtin:uml`
-- `builtin:sequence-diagram`
+The list contains the caller's saved templates (newest first). Built-in
+templates ship with the UI (`sketchflow-ui/src/data/builtinTemplates.json`);
+the UI creates a board from one by sending its `elements` to
+`POST /api/boards`, so the API has no built-in catalogue.
 
 Saved templates have `builtin:false` and category `Yours`. Names are 1–80
 characters; descriptions at most 200. Blank descriptions normalize to `null`.
 Saved templates remain visible/usable/deletable after Pro expires; only saving
 requires Pro. Accessing or deleting someone else's saved template returns 404.
-Builtins cannot be deleted (400).
 
 Document JSON import is supported by extracting its `elements` array into the
 POST body. Elements require unique nonempty IDs (at most 128 bytes) and canvas
