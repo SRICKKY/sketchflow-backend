@@ -69,6 +69,36 @@ impl RedisCache {
         let _: usize = connection.del(key).await?;
         Ok(())
     }
+
+    /// Deletes every key matching a Redis glob `pattern`, walking the
+    /// keyspace with SCAN so Redis is never blocked. Returns how many keys
+    /// were deleted; a disabled cache deletes nothing.
+    pub async fn delete_matching(&self, pattern: &str) -> Result<u64, CacheError> {
+        let Some(connection) = &self.connection else {
+            return Ok(0);
+        };
+        let mut connection = connection.clone();
+        let mut cursor: u64 = 0;
+        let mut deleted: u64 = 0;
+        loop {
+            let (next, keys): (u64, Vec<String>) = redis::cmd("SCAN")
+                .arg(cursor)
+                .arg("MATCH")
+                .arg(pattern)
+                .arg("COUNT")
+                .arg(500)
+                .query_async(&mut connection)
+                .await?;
+            if !keys.is_empty() {
+                let removed: u64 = connection.del(&keys).await?;
+                deleted += removed;
+            }
+            if next == 0 {
+                return Ok(deleted);
+            }
+            cursor = next;
+        }
+    }
 }
 
 #[cfg(test)]

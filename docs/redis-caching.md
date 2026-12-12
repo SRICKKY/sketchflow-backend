@@ -15,6 +15,22 @@ for credentials; never commit the connection URL.
 | Invoice list | User | 5 hours | Successful payment and lifetime-purchase adjustment events invalidate it. |
 | Collaboration snapshot elements | Board and current revision | 5 hours | Authorization and current revision are checked before a cache hit is used; revision changes make older entries unreachable, and they expire by TTL. |
 
+## Clearing a user's cached data
+
+Signed-in users can clear their own cached data from the Profile page, at most
+5 times in any 24 hours (recorded in the `cache_flushes` table):
+
+| Method / endpoint | Response |
+| --- | --- |
+| `GET /api/profile/cache` | `{limit, used, remaining, nextAvailableAt}`; `nextAvailableAt` is set only when no clears are left |
+| `POST /api/profile/cache/flush` | `{deletedKeys, limit, used, remaining, nextAvailableAt}`; 429 with a user-facing message once the limit is reached |
+
+A clear deletes the caller's keys in the current environment with SCAN and
+DEL: dashboard counts, the owned board list, saved templates, the billing
+overview and invoices. Board snapshots are per board and checked against the
+board's revision, so they are left alone. Per-user keys must end with the user
+id, or continue with `:` after it, so that a clear finds them.
+
 Values larger than 1 MiB are not cached. If Redis cache reads or writes fail
 after startup, the handler logs a warning and continues with PostgreSQL. With
 `REDIS_URL` configured, Redis initialization at startup remains required by
