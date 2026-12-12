@@ -220,7 +220,7 @@ async fn invalidate_template_cache(cache: &crate::cache::RedisCache, user_id: &s
 
 fn template_cache_key(user_id: &str, workspace_context: &str) -> String {
     format!(
-        "sketchflow:api-cache:v1:{}:templates:{user_id}:{workspace_context}",
+        "sketchflow:api-cache:v1:{}:saved-templates:{user_id}:{workspace_context}",
         crate::request_logging::app_environment()
     )
 }
@@ -339,25 +339,10 @@ struct BoardInput {
     name: Option<String>,
     workspace_id: Option<String>,
     template_id: Option<String>,
-    /// Starting elements, sent by the UI for built-in templates it ships
-    /// itself. Validated like any canvas write and given fresh ids.
+    /// Starting elements. The UI ships the built-in templates and sends their
+    /// elements here; they are validated like any canvas write and get fresh
+    /// ids.
     elements: Option<Vec<Value>>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct TemplateListQuery {
-    /// `false` returns only saved templates; the UI ships the built-ins.
-    builtin: Option<bool>,
-}
-
-fn without_builtins(items: Items<Template>, include_builtins: bool) -> Items<Template> {
-    if include_builtins {
-        return items;
-    }
-    Items {
-        items: items.items.into_iter().filter(|t| !t.builtin).collect(),
-    }
 }
 
 /// Checks starting elements a client sends with a new board: no images
@@ -927,27 +912,7 @@ async fn get_board(
     Ok(Json(board_summary(&state.db, &board_id, &user.id).await?))
 }
 
-fn builtin_templates() -> Vec<Template> {
-    let mut templates: Vec<Template> =
-        serde_json::from_str(include_str!("../data/builtin-templates.json"))
-            .expect("valid bundled templates");
-    for template in &mut templates {
-        template.id = format!("builtin:{}", template.id);
-        template.builtin = true;
-        template.element_count = template.elements.len();
-        template.thumbnail.get_or_insert_with(|| "generated".into());
-        template.preview_elements = template.elements.clone();
-    }
-    templates
-}
-
 async fn template(db: &PgPool, template_id: &str, user_id: &str) -> AppResult<Template> {
-    if template_id.starts_with("builtin:") {
-        return builtin_templates()
-            .into_iter()
-            .find(|t| t.id == template_id)
-            .ok_or_else(|| AppError::NotFound("Template not found".into()));
-    }
     let active_workspace_access =
         billing::get_billing_state(db, user_id).await?.status == BillingStatus::Active;
     let row: Option<(
@@ -1466,9 +1431,7 @@ async fn remove_board_from_collection(
 async fn list_templates(
     State(state): State<AppState>,
     cookies: Cookies,
-    Query(query): Query<TemplateListQuery>,
 ) -> AppResult<Json<Items<Template>>> {
-    let include_builtins = query.builtin.unwrap_or(true);
     let user = session::require_current_user(&cookies, &state).await?;
     let active_workspace_access = billing::get_billing_state(&state.db, &user.id)
         .await?
@@ -1498,7 +1461,7 @@ async fn list_templates(
     let cache_key = template_cache_key(&user.id, &workspace_context);
     if cacheable {
         match state.cache.get_json::<Items<Template>>(&cache_key).await {
-            Ok(Some(items)) => return Ok(Json(without_builtins(items, include_builtins))),
+            Ok(Some(items)) => return Ok(Json(items)),
             Ok(None) => {}
             Err(error) => tracing::warn!(
                 subsystem = "cache",
@@ -1510,7 +1473,8 @@ async fn list_templates(
         }
     }
 
-    let mut items = builtin_templates();
+    // Only saved templates: the UI ships the built-ins.
+    let mut items = Vec::new();
     let rows: Vec<(
         String,
         String,
@@ -1586,7 +1550,7 @@ async fn list_templates(
             );
         }
     }
-    Ok(Json(without_builtins(items, include_builtins)))
+    Ok(Json(items))
 }
 
 async fn save_template(
@@ -1652,12 +1616,6 @@ async fn delete_template(
     Path(template_id): Path<String>,
 ) -> AppResult<Json<Value>> {
     let user = session::require_current_user(&cookies, &state).await?;
-    if template_id.starts_with("builtin:") {
-        return Err(AppError::BadRequest(
-            "Built-in templates cannot be deleted.".into(),
-        ));
-    }
-
     let result = sqlx::query(
         "DELETE FROM board_templates bt
          WHERE bt.id=$1 AND (

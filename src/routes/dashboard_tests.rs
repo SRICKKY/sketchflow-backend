@@ -8,6 +8,12 @@ use std::{str::FromStr, sync::Arc};
 use tower::ServiceExt;
 use tower_cookies::CookieManagerLayer;
 
+/// A real diagram (the UI's flowchart template): shapes, bound labels and
+/// bound arrows, as the UI sends when creating a board from a built-in.
+fn starter_elements() -> Vec<Value> {
+    serde_json::from_str(include_str!("testdata/flowchart-elements.json")).unwrap()
+}
+
 #[test]
 fn validates_names_roles_and_template_input() {
     assert!(name(" ", 80).is_err());
@@ -36,23 +42,14 @@ fn validates_names_roles_and_template_input() {
 }
 
 #[test]
-fn board_input_accepts_client_elements_and_listing_can_skip_builtins() {
+fn board_input_accepts_client_elements() {
     let input: BoardInput = serde_json::from_value(json!({
-        "name": "Kanban",
-        "elements": [{"id": "a", "type": "rectangle"}],
+        "name": "Flowchart",
+        "elements": starter_elements(),
     }))
     .unwrap();
-    assert_eq!(input.elements.unwrap().len(), 1);
+    assert_eq!(input.elements.unwrap().len(), starter_elements().len());
     assert!(serde_json::from_value::<BoardInput>(json!({"element": []})).is_err());
-
-    let all = Items {
-        items: builtin_templates(),
-    };
-    assert_eq!(without_builtins(all, true).items.len(), 14);
-    let all = Items {
-        items: builtin_templates(),
-    };
-    assert!(without_builtins(all, false).items.is_empty());
 }
 
 #[test]
@@ -120,24 +117,23 @@ fn dashboard_counts_cache_is_user_scoped_and_serializable() {
 }
 
 #[test]
-fn actual_builtins_remint_ids_and_bindings() {
-    let templates = builtin_templates();
-    assert_eq!(templates.len(), 14);
-    for template in templates {
-        assert!(template.builtin);
-        assert!(template.element_count > 0);
-        assert!(template.id.starts_with("builtin:"));
-        assert_eq!(template.thumbnail.as_deref(), Some("generated"));
-        let response = serde_json::to_value(&template).unwrap();
-        assert!(response.get("elements").is_none());
-        assert_eq!(
-            response["previewElements"].as_array().unwrap().len(),
-            template.element_count
-        );
-        let old_ids: Vec<_> = template.elements.iter().map(|e| e["id"].clone()).collect();
-        let new_elements = remint_elements(template.elements).unwrap();
-        for element in new_elements {
-            assert!(!old_ids.contains(&element["id"]));
+fn starter_elements_remint_ids_and_keep_bindings() {
+    let elements = starter_elements();
+    let old_ids: Vec<_> = elements.iter().map(|e| e["id"].clone()).collect();
+    let new_elements = remint_elements(elements.clone()).unwrap();
+    assert_eq!(new_elements.len(), elements.len());
+    let new_ids: std::collections::HashSet<_> =
+        new_elements.iter().map(|e| e["id"].clone()).collect();
+    for element in &new_elements {
+        assert!(!old_ids.contains(&element["id"]));
+        for reference in [
+            &element["containerId"],
+            &element["startBinding"]["elementId"],
+            &element["endBinding"]["elementId"],
+        ] {
+            if !reference.is_null() {
+                assert!(new_ids.contains(reference));
+            }
         }
     }
     let result = remint_elements(vec![
@@ -835,25 +831,30 @@ async fn dashboard_http_flows_and_authorization() {
     )
     .await;
 
+    // Built-ins ship with the UI: the API lists only saved templates and
+    // boards start from the elements the UI sends.
     let templates = request(&app, Some(&pro), "GET", "/api/templates", None, 200).await;
-    assert_eq!(templates["items"].as_array().unwrap().len(), 14);
-    let system_design_count = templates["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|template| template["id"] == "builtin:system-design")
-        .unwrap()["elementCount"]
-        .as_u64()
-        .unwrap() as usize;
-    let from_template = request(
+    assert!(templates["items"].as_array().unwrap().is_empty());
+    request(
         &app,
         Some(&pro),
         "POST",
         "/api/boards",
         Some(json!({"templateId":"builtin:system-design"})),
+        404,
+    )
+    .await;
+    let system_design_count = starter_elements().len();
+    let from_template = request(
+        &app,
+        Some(&pro),
+        "POST",
+        "/api/boards",
+        Some(json!({"name": "Flowchart", "elements": starter_elements()})),
         201,
     )
     .await;
+    assert_eq!(from_template["name"], "Flowchart");
     let template_board_id = from_template["id"].as_str().unwrap();
     let snapshot = request(
         &app,
@@ -870,41 +871,13 @@ async fn dashboard_http_flows_and_authorization() {
         system_design_count
     );
 
-    // The UI ships built-ins itself and sends their elements on create.
-    let builtin_elements = builtin_templates()
-        .into_iter()
-        .find(|template| template.id == "builtin:system-design")
-        .unwrap()
-        .elements;
-    let from_elements = request(
-        &app,
-        Some(&pro),
-        "POST",
-        "/api/boards",
-        Some(json!({"name": "System Design", "elements": builtin_elements})),
-        201,
-    )
-    .await;
-    assert_eq!(from_elements["name"], "System Design");
-    let client_snapshot = request(
-        &app,
-        Some(&pro),
-        "GET",
-        &format!(
-            "/api/boards/{}/snapshot",
-            from_elements["id"].as_str().unwrap()
-        ),
-        None,
-        200,
-    )
-    .await;
-    let client_elements = client_snapshot["elements"].as_array().unwrap();
-    assert_eq!(client_elements.len(), system_design_count);
-    let original_ids: std::collections::HashSet<_> = builtin_elements
+    let original_ids: std::collections::HashSet<_> = starter_elements()
         .iter()
         .map(|element| element["id"].as_str().unwrap().to_owned())
         .collect();
-    assert!(client_elements
+    assert!(snapshot["elements"]
+        .as_array()
+        .unwrap()
         .iter()
         .all(|element| !original_ids.contains(element["id"].as_str().unwrap())));
     request(
@@ -912,7 +885,7 @@ async fn dashboard_http_flows_and_authorization() {
         Some(&pro),
         "POST",
         "/api/boards",
-        Some(json!({"templateId": "builtin:flowchart", "elements": []})),
+        Some(json!({"templateId": "saved", "elements": []})),
         400,
     )
     .await;
@@ -927,20 +900,7 @@ async fn dashboard_http_flows_and_authorization() {
         400,
     )
     .await;
-    let saved_only = request(
-        &app,
-        Some(&pro),
-        "GET",
-        "/api/templates?builtin=false",
-        None,
-        200,
-    )
-    .await;
-    assert!(saved_only["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|template| template["builtin"] == false));
+
     let duplicate = request(
         &app,
         Some(&pro),
@@ -1053,7 +1013,7 @@ async fn dashboard_http_flows_and_authorization() {
         "DELETE",
         "/api/templates/builtin:flowchart",
         None,
-        400,
+        404,
     )
     .await;
 
@@ -1173,7 +1133,15 @@ async fn dashboard_http_flows_and_authorization() {
         200,
     )
     .await;
-    let team_board=request(&app,Some(&member_token),"POST","/api/boards",Some(json!({"name":"Team board","workspaceId":workspace_id,"templateId":"builtin:flowchart"})),201).await;
+    let team_board = request(
+        &app,
+        Some(&member_token),
+        "POST",
+        "/api/boards",
+        Some(json!({"name":"Team board","workspaceId":workspace_id,"elements":starter_elements()})),
+        201,
+    )
+    .await;
     let team_board_id = team_board["id"].as_str().unwrap();
     let shared_template = request(
         &app,
@@ -1258,9 +1226,16 @@ async fn dashboard_http_flows_and_authorization() {
         200,
     )
     .await;
-    assert_eq!(team_list["items"][0]["role"], "EDITOR");
-    assert_eq!(team_list["items"][0]["elementCount"], 18);
-    assert_eq!(team_list["items"][0]["ownerName"], "member");
+    // Boards created in the same millisecond have no fixed order: find it.
+    let team_entry = team_list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == team_board_id)
+        .unwrap();
+    assert_eq!(team_entry["role"], "EDITOR");
+    assert_eq!(team_entry["elementCount"], starter_elements().len());
+    assert_eq!(team_entry["ownerName"], "member");
     sqlx::query("INSERT INTO boards(id,name,owner_id,workspace_id,updated_at)
         SELECT 'workspace-page-'||lpad(n::text,3,'0'),'Workspace pagination','member',$1,'2026-10-24T09:00:00.123456Z'::timestamptz FROM generate_series(1,3) n")
         .bind(workspace_id).execute(&db).await.unwrap();
