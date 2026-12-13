@@ -491,6 +491,48 @@ fn frame(value: &Value, path: String) -> Check<Value> {
         "must be an integer from 1 to 86400",
     )?;
     obj.string("speakerNotes", false, 0, Some(10_000))?;
+    // The canvas frame this slide follows.
+    obj.string("elementId", false, 1, Some(100))?;
+    if let Some(value) = obj.field("animations", false)? {
+        let items = value
+            .as_array()
+            .ok_or_else(|| format!("{path}.animations must be an array"))?;
+        if items.len() > 200 {
+            return Err(format!("{path}.animations supports at most 200 steps"));
+        }
+        let parsed = items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| animation(item, format!("{path}.animations[{index}]")))
+            .collect::<Check<Vec<_>>>()?;
+        obj.out.insert("animations".into(), Value::Array(parsed));
+    }
+    Ok(obj.finish())
+}
+
+/// One build step on a slide: elements that appear together with an effect.
+fn animation(value: &Value, path: String) -> Check<Value> {
+    let mut obj = Obj::new(value, path.clone())?;
+    obj.string("id", true, 1, Some(100))?;
+    let ids = obj
+        .field("elementIds", true)?
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("{path}.elementIds must be an array"))?;
+    if ids.is_empty() || ids.len() > 500 {
+        return Err(format!("{path}.elementIds must list 1 to 500 elements"));
+    }
+    if !ids
+        .iter()
+        .all(|id| id.as_str().is_some_and(|id| (1..=100).contains(&js_len(id))))
+    {
+        return Err(format!("{path}.elementIds must be element ids"));
+    }
+    obj.out.insert("elementIds".into(), Value::Array(ids.clone()));
+    obj.one_of(
+        "effect",
+        true,
+        &["fade-in", "slide-up", "slide-down", "slide-left", "slide-right"],
+    )?;
     Ok(obj.finish())
 }
 
@@ -767,7 +809,7 @@ mod tests {
     fn validates_presentation_config() {
         let valid = json!({
             "frames":[{"id":"f","name":"  Intro ","order":0,"x":0,"y":0,"width":100,"height":50,
-                "background":"#fff","transition":"fade","durationSeconds":5,"speakerNotes":"hi","junk":1}],
+                "background":"#fff","transition":"fade","durationSeconds":5,"speakerNotes":"hi","elementId":"frame-1","junk":1}],
             "autoPlay": true,
             "flow": {"animation":"dissolve","easing":"custom","easingCurve":{"x1":0,"y1":0,"x2":1,"y2":1},
                 "transitionDurationSeconds":0.5,"delaySeconds":0,"navigationMode":"timed-auto","navigationIntervalSeconds":3}
@@ -775,6 +817,22 @@ mod tests {
         let parsed = presentation(&valid).unwrap();
         assert_eq!(parsed["frames"][0]["name"], "Intro");
         assert!(parsed["frames"][0].get("junk").is_none());
+        assert_eq!(parsed["frames"][0]["elementId"], "frame-1");
+        let animated = json!({"frames":[{"id":"f","name":"A","order":0,"x":0,"y":0,"width":1,"height":1,
+            "animations":[{"id":"a1","elementIds":["e1","e2"],"effect":"slide-up","junk":true}]}]});
+        let parsed = presentation(&animated).unwrap();
+        assert_eq!(
+            parsed["frames"][0]["animations"],
+            json!([{"id":"a1","elementIds":["e1","e2"],"effect":"slide-up"}])
+        );
+        for invalid in [
+            json!([{"id":"a","elementIds":[],"effect":"fade-in"}]),
+            json!([{"id":"a","elementIds":["e"],"effect":"spin"}]),
+            json!([{"id":"a","elementIds":[3],"effect":"fade-in"}]),
+        ] {
+            let config = json!({"frames":[{"id":"f","name":"A","order":0,"x":0,"y":0,"width":1,"height":1,"animations":invalid}]});
+            assert!(presentation(&config).is_err(), "{config}");
+        }
         for invalid in [
             json!({}),
             json!({"frames":[{"id":"f","name":" ","order":0,"x":0,"y":0,"width":1,"height":1}]}),

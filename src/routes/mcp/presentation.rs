@@ -1,8 +1,10 @@
-//! Presentation (slideshow) tools. A board's slides are rectangles in its
-//! `presentation` config, separate from its canvas elements; presenting a
-//! slide shows whatever is drawn inside its rectangle.
+//! Presentation (slideshow) tools. A board's slides live in its
+//! `presentation` config. A slide normally follows a canvas frame
+//! (`elementId`): the editor shows every frame as a slide, taking its
+//! position, size and name from the frame. Slides with no frame are plain
+//! rectangles; presenting a slide shows whatever is drawn inside it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -37,7 +39,7 @@ pub(super) struct SetPresentationInput {
     base_revision: i64,
     client_operation_id: String,
     #[schemars(
-        description = "The complete slide list, in presentation order (at most 100). Slides left out are removed; an empty list removes every slide. Keep a slide by passing its id; omit id to add a slide."
+        description = "The complete slide list, in presentation order (at most 100). Keep a slide by passing its id; omit id to add a slide. Slides left out are removed, but every frame on the board still shows as a slide in the editor (after the listed ones), so delete a frame to remove its slide."
     )]
     slides: Vec<SlideInput>,
     #[schemars(description = "Advance slides automatically. Omit to keep the current setting.")]
@@ -55,6 +57,10 @@ struct SlideInput {
         description = "ID of an existing slide to keep. Fields left out keep their current values. Omit to create a slide."
     )]
     id: Option<String>,
+    #[schemars(
+        description = "ID of a frame element on the board. The slide then follows that frame: its position, size and name come from the frame, so x, y, width, height and name can be left out. Preferred over a bare rectangle."
+    )]
+    frame_id: Option<String>,
     #[schemars(description = "Slide name, 1-80 characters. New slides default to \"Slide N\".")]
     name: Option<String>,
     #[schemars(description = "Left edge in canvas world coordinates. Required for a new slide.")]
@@ -256,7 +262,12 @@ pub(super) async fn set_presentation(
     require_mcp_write_access(app, principal, &input.board_id).await?;
     store::validate_client_operation_id(&input.client_operation_id)?;
     let (current, _) = load_presentation(app, &input.board_id).await?;
-    let next = build_presentation(&current, &input)?;
+    let frames = if input.slides.iter().any(|slide| slide.frame_id.is_some()) {
+        load_frames(app, &input.board_id).await?
+    } else {
+        HashMap::new()
+    };
+    let next = build_presentation(&current, &input, &frames)?;
     let next = schema::presentation(&next)?;
     let operation = store::save_presentation(
         &app.db,
@@ -297,10 +308,50 @@ pub(super) async fn set_presentation(
     Ok(result)
 }
 
+/// A frame element's rectangle and name.
+#[derive(Debug, Clone)]
+struct FrameRect {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    name: String,
+}
+
+/// The board's frame elements by id.
+async fn load_frames(app: &AppState, board_id: &str) -> AppResult<HashMap<String, FrameRect>> {
+    let rows: Vec<Value> = sqlx::query_scalar(
+        "SELECT data FROM board_elements WHERE board_id = $1 AND type = 'frame'",
+    )
+    .bind(board_id)
+    .fetch_all(&app.db)
+    .await?;
+    Ok(rows
+        .iter()
+        .filter_map(|data| {
+            let number = |key: &str| data[key].as_f64();
+            Some((
+                data["id"].as_str()?.to_owned(),
+                FrameRect {
+                    x: number("x")?,
+                    y: number("y")?,
+                    width: number("width")?,
+                    height: number("height")?,
+                    name: data["name"].as_str().unwrap_or_default().to_owned(),
+                },
+            ))
+        })
+        .collect())
+}
+
 /// Applies the requested slide list and settings to the current config.
 /// Applying the same input to its own result changes nothing, so a retried
 /// call saves exactly what the first call saved and is replayed, not refused.
-fn build_presentation(current: &Value, input: &SetPresentationInput) -> AppResult<Value> {
+fn build_presentation(
+    current: &Value,
+    input: &SetPresentationInput,
+    frames: &HashMap<String, FrameRect>,
+) -> AppResult<Value> {
     if input.slides.len() > MAX_SLIDES {
         return Err(AppError::BadRequest(format!(
             "A presentation supports at most {MAX_SLIDES} slides."
@@ -338,11 +389,27 @@ fn build_presentation(current: &Value, input: &SetPresentationInput) -> AppResul
             return Err(AppError::BadRequest(format!("Slide {id} is listed twice.")));
         }
         let is_new = slide.id.is_none();
+        let frame = match &slide.frame_id {
+            Some(frame_id) => {
+                let frame = frames.get(frame_id).ok_or_else(|| {
+                    AppError::NotFound(format!(
+                        "Frame {frame_id} is not on this board (slide {}).",
+                        index + 1
+                    ))
+                })?;
+                out.insert("elementId".into(), json!(frame_id));
+                Some(frame)
+            }
+            None => None,
+        };
+        let frame_name = frame
+            .map(|frame| frame.name.trim())
+            .filter(|name| !name.is_empty());
         for (key, value) in [
-            ("x", slide.x),
-            ("y", slide.y),
-            ("width", slide.width),
-            ("height", slide.height),
+            ("x", slide.x.or(frame.map(|frame| frame.x))),
+            ("y", slide.y.or(frame.map(|frame| frame.y))),
+            ("width", slide.width.or(frame.map(|frame| frame.width))),
+            ("height", slide.height.or(frame.map(|frame| frame.height))),
         ] {
             match value {
                 Some(value) => {
@@ -350,7 +417,7 @@ fn build_presentation(current: &Value, input: &SetPresentationInput) -> AppResul
                 }
                 None if is_new => {
                     return Err(AppError::BadRequest(format!(
-                        "New slides need x, y, width and height (slide {}).",
+                        "New slides need a frameId, or x, y, width and height (slide {}).",
                         index + 1
                     )));
                 }
@@ -366,7 +433,7 @@ fn build_presentation(current: &Value, input: &SetPresentationInput) -> AppResul
                 index + 1
             )));
         }
-        match &slide.name {
+        match slide.name.as_deref().or(frame_name) {
             Some(name) => {
                 out.insert("name".into(), json!(name));
             }
@@ -461,17 +528,48 @@ mod tests {
     }
 
     #[test]
+    fn slides_can_follow_a_frame() {
+        let frames = HashMap::from([(
+            "frame-1".to_owned(),
+            FrameRect {
+                x: 40.0,
+                y: 50.0,
+                width: 1600.0,
+                height: 900.0,
+                name: "Agenda".into(),
+            },
+        )]);
+        let request = input(
+            json!({"slides": [{"frameId": "frame-1"}, {"id": "a", "frameId": "frame-1", "name": "Kept"}]}),
+        );
+        let built = build_presentation(&current(), &request, &frames).unwrap();
+        let slides = built["frames"].as_array().unwrap();
+        assert_eq!(slides[0]["elementId"], "frame-1");
+        assert_eq!(slides[0]["name"], "Agenda");
+        assert_eq!(slides[0]["x"], 40.0);
+        assert_eq!(slides[0]["height"], 900.0);
+        assert_eq!(slides[1]["name"], "Kept");
+        assert_eq!(slides[1]["x"], 40.0);
+        schema::presentation(&built).unwrap();
+        let missing = input(json!({"slides": [{"frameId": "nope"}]}));
+        assert!(build_presentation(&current(), &missing, &frames).is_err());
+    }
+
+    #[test]
     fn new_slides_get_stable_ids_default_names_and_fade() {
         let request = input(json!({"slides": [
             {"id": "a"},
             {"x": 3400, "y": 0, "width": 1600, "height": 900},
             {"x": 5100, "y": 0, "width": 1600, "height": 900, "name": "Outro"}
         ]}));
-        let built = build_presentation(&current(), &request).unwrap();
-        let again = build_presentation(&current(), &request).unwrap();
+        let built = build_presentation(&current(), &request, &HashMap::new()).unwrap();
+        let again = build_presentation(&current(), &request, &HashMap::new()).unwrap();
         assert_eq!(built, again);
         // A retry sees the saved result as the current state.
-        assert_eq!(build_presentation(&built, &request).unwrap(), built);
+        assert_eq!(
+            build_presentation(&built, &request, &HashMap::new()).unwrap(),
+            built
+        );
         let slides = built["frames"].as_array().unwrap();
         assert_eq!(slides.len(), 2 + 1);
         assert_eq!(slides[0]["name"], "Intro");
@@ -503,7 +601,7 @@ mod tests {
             "autoPlay": false,
             "flow": {"easing": "linear"}
         }));
-        let built = build_presentation(&current(), &request).unwrap();
+        let built = build_presentation(&current(), &request, &HashMap::new()).unwrap();
         let slides = built["frames"].as_array().unwrap();
         assert_eq!(slides[0]["id"], "b");
         assert_eq!(slides[0]["x"], 10.0);
@@ -513,7 +611,10 @@ mod tests {
         assert!(slides[1].get("speakerNotes").is_none());
         assert_eq!(slides[1]["transition"], "slide");
         assert_eq!(built["autoPlay"], false);
-        assert_eq!(build_presentation(&built, &request).unwrap(), built);
+        assert_eq!(
+            build_presentation(&built, &request, &HashMap::new()).unwrap(),
+            built
+        );
         assert_eq!(
             built["flow"],
             json!({"animation": "dissolve", "delaySeconds": 1, "easing": "linear"})
@@ -532,11 +633,12 @@ mod tests {
         ];
         for case in cases {
             assert!(
-                build_presentation(&current(), &input(case.clone())).is_err(),
+                build_presentation(&current(), &input(case.clone()), &HashMap::new()).is_err(),
                 "{case}"
             );
         }
-        let empty = build_presentation(&current(), &input(json!({"slides": []}))).unwrap();
+        let empty =
+            build_presentation(&current(), &input(json!({"slides": []})), &HashMap::new()).unwrap();
         assert_eq!(empty["frames"], json!([]));
     }
 

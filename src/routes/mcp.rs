@@ -1149,7 +1149,7 @@ impl McpServer {
 
     #[tool(
         name = "get_presentation",
-        description = "Read a board's slideshow: its slides in presentation order (each a rectangle in canvas world coordinates, with name, transition, duration and speaker notes), auto-play and animation settings, and the board revision to pass to set_presentation."
+        description = "Read a board's saved slideshow: its slides in presentation order (each a rectangle in canvas world coordinates with name, transition, duration and speaker notes; elementId is the frame a slide follows), auto-play and animation settings, and the board revision to pass to set_presentation. Frames not listed here still show as slides in the editor, after the listed ones."
     )]
     async fn get_presentation(
         &self,
@@ -1178,7 +1178,7 @@ impl McpServer {
 
     #[tool(
         name = "set_presentation",
-        description = "Create, reorder, edit or remove a board's slides. A slide is a rectangle on the canvas: presenting it shows whatever is drawn inside, so draw each slide's content first, then place slides over it (1600x900 side by side works well). Pass the complete slide list in order; keep a slide by its id, omit id to add one. Call get_presentation first and pass its revision as baseRevision."
+        description = "Create, reorder, edit or remove a board's slides. Every frame on the board is a slide in the editor, so the usual way to build a deck is one frame per slide (create_frame or the frame op; 1600x900 side by side works well) with its content inside, then pass each frame's id as frameId here to set the order, transitions and speaker notes. A slide without frameId is a bare rectangle. Pass the complete slide list in order; keep a slide by its id, omit id to add one. Call get_presentation first and pass its revision as baseRevision."
     )]
     async fn set_presentation(
         &self,
