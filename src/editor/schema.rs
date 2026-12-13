@@ -521,17 +521,24 @@ fn animation(value: &Value, path: String) -> Check<Value> {
     if ids.is_empty() || ids.len() > 500 {
         return Err(format!("{path}.elementIds must list 1 to 500 elements"));
     }
-    if !ids
-        .iter()
-        .all(|id| id.as_str().is_some_and(|id| (1..=100).contains(&js_len(id))))
-    {
+    if !ids.iter().all(|id| {
+        id.as_str()
+            .is_some_and(|id| (1..=100).contains(&js_len(id)))
+    }) {
         return Err(format!("{path}.elementIds must be element ids"));
     }
-    obj.out.insert("elementIds".into(), Value::Array(ids.clone()));
+    obj.out
+        .insert("elementIds".into(), Value::Array(ids.clone()));
     obj.one_of(
         "effect",
         true,
-        &["fade-in", "slide-up", "slide-down", "slide-left", "slide-right"],
+        &[
+            "fade-in",
+            "slide-up",
+            "slide-down",
+            "slide-left",
+            "slide-right",
+        ],
     )?;
     Ok(obj.finish())
 }
@@ -726,7 +733,10 @@ mod tests {
         let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><path d="M0 0h1"/></svg>"#;
         let icon = json!({"id": "k8s/pod", "pack": "kubernetes", "color": "official", "extra": 1});
         let parsed = element(&with("svg", json!({"svg": svg, "icon": icon})), "el").unwrap();
-        assert_eq!(parsed["icon"], json!({"id": "k8s/pod", "pack": "kubernetes", "color": "official"}));
+        assert_eq!(
+            parsed["icon"],
+            json!({"id": "k8s/pod", "pack": "kubernetes", "color": "official"})
+        );
 
         let without = element(&with("svg", json!({"svg": svg})), "el").unwrap();
         assert!(without.get("icon").is_none());

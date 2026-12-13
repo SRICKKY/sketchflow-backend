@@ -22,7 +22,7 @@ use super::{
     UpdateElementInput, MAX_COORDINATE, MCP_WRITE_SCOPE,
 };
 use crate::{
-    authz::{self, BoardRole},
+    authz::BoardRole,
     editor::store,
     error::{AppError, AppResult},
     routes::collaboration,
@@ -1326,8 +1326,13 @@ pub(super) async fn run(
         )
         .into());
     }
-    let access =
-        authz::require_board_role(&app.db, board_id, &principal.user_id, BoardRole::Editor).await?;
+    let access = crate::routes::mcp::require_ai_board_role(
+        &app.db,
+        board_id,
+        &principal.user_id,
+        BoardRole::Editor,
+    )
+    .await?;
     store::validate_client_operation_id(client_operation_id)?;
     if ops.is_empty() || ops.len() > MAX_OPERATIONS {
         return Err(AppError::BadRequest(format!(

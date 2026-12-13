@@ -125,6 +125,9 @@ struct BoardDetail {
     presentation: Option<Value>,
     members: Vec<BoardMember>,
     owner_is_pro: bool,
+    /// Read-only because the workspace went back to Free and this board isn't
+    /// one of the ones kept editable.
+    locked: bool,
     revision: i64,
 }
 
@@ -216,7 +219,7 @@ async fn board_detail(
     .collect();
     let elements = store::current_elements(&mut snapshot, &board_id).await?;
     snapshot.commit().await?;
-    let owner_is_pro = store::owner_is_pro(&state.db, &access.owner_id).await?;
+    let owner_is_pro = store::board_is_pro(&state.db, &board_id).await?;
     Ok(Json(BoardDetail {
         id: row.0,
         name: row.1,
@@ -231,6 +234,7 @@ async fn board_detail(
         elements,
         role: role_name(access.role),
         owner_is_pro,
+        locked: access.locked,
     }))
 }
 
@@ -255,7 +259,7 @@ async fn patch_elements(
     authz::require_board_role(&state.db, &board_id, &user.id, BoardRole::Editor).await?;
     store::validate_client_operation_id(&input.client_operation_id)?;
     let svg_limit = if schema::contains_svg(&input.upserts) {
-        schema::svg_element_limit(store::user_is_pro(&state.db, &user.id).await?)
+        schema::svg_element_limit(store::board_is_pro(&state.db, &board_id).await?)
     } else {
         schema::SVG_ELEMENT_PRO_MAX
     };
@@ -310,7 +314,7 @@ async fn put_document(
     authz::require_board_role(&state.db, &board_id, &user.id, BoardRole::Editor).await?;
     store::validate_client_operation_id(&input.client_operation_id)?;
     let svg_limit = if schema::contains_svg(&input.elements) {
-        schema::svg_element_limit(store::user_is_pro(&state.db, &user.id).await?)
+        schema::svg_element_limit(store::board_is_pro(&state.db, &board_id).await?)
     } else {
         schema::SVG_ELEMENT_PRO_MAX
     };
@@ -425,9 +429,10 @@ async fn list_versions(
     Path(board_id): Path<String>,
 ) -> AppResult<Json<Vec<Value>>> {
     let user = session::require_current_user(&cookies, &state).await?;
-    let access =
-        authz::require_board_role(&state.db, &board_id, &user.id, BoardRole::Viewer).await?;
-    let cap = store::version_cap(store::owner_is_pro(&state.db, &access.owner_id).await?) as i64;
+    authz::require_board_role(&state.db, &board_id, &user.id, BoardRole::Viewer).await?;
+    let is_pro = store::board_is_pro(&state.db, &board_id).await?;
+    crate::workspaces::require_feature(is_pro, crate::workspaces::Feature::VersionHistory)?;
+    let cap = store::version_cap(is_pro) as i64;
     let rows = sqlx::query_as::<
         _,
         (
@@ -472,6 +477,10 @@ async fn create_version(
 ) -> AppResult<StatusCode> {
     let user = session::require_current_user(&cookies, &state).await?;
     authz::require_board_role(&state.db, &board_id, &user.id, BoardRole::Editor).await?;
+    crate::workspaces::require_feature(
+        store::board_is_pro(&state.db, &board_id).await?,
+        crate::workspaces::Feature::VersionHistory,
+    )?;
     let label = input.label.map(|label| label.trim().to_owned());
     if label
         .as_ref()
@@ -515,10 +524,11 @@ async fn restore_version(
 ) -> AppResult<Json<Value>> {
     let request_id = request_id_value(request_id);
     let user = session::require_current_user(&cookies, &state).await?;
-    let access =
-        authz::require_board_role(&state.db, &board_id, &user.id, BoardRole::Editor).await?;
+    authz::require_board_role(&state.db, &board_id, &user.id, BoardRole::Editor).await?;
     store::validate_client_operation_id(&input.client_operation_id)?;
-    let cap = store::version_cap(store::owner_is_pro(&state.db, &access.owner_id).await?) as i64;
+    let is_pro = store::board_is_pro(&state.db, &board_id).await?;
+    crate::workspaces::require_feature(is_pro, crate::workspaces::Feature::VersionHistory)?;
+    let cap = store::version_cap(is_pro) as i64;
     let version = sqlx::query_as::<_, (sqlx::types::Json<Vec<Value>>, Option<Value>)>(
         "SELECT elements, presentation FROM board_versions
          WHERE id = $1 AND board_id = $2
@@ -531,7 +541,7 @@ async fn restore_version(
     .await?
     .ok_or_else(|| AppError::NotFound("Version not found".into()))?;
     let svg_limit = if schema::contains_svg(&version.0 .0) {
-        schema::svg_element_limit(store::user_is_pro(&state.db, &user.id).await?)
+        schema::svg_element_limit(store::board_is_pro(&state.db, &board_id).await?)
     } else {
         schema::SVG_ELEMENT_PRO_MAX
     };

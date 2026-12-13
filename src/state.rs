@@ -5,6 +5,7 @@ use sqlx::PgPool;
 use crate::cache::RedisCache;
 use crate::config::AppConfig;
 use crate::routes::collaboration::CollaborationHub;
+use crate::workspaces::{billing::SeatBilling, notifier::Mailer};
 
 /// Shared application state injected into every handler via `State`.
 #[derive(Clone)]
@@ -13,4 +14,8 @@ pub struct AppState {
     pub config: Arc<AppConfig>,
     pub collaboration: CollaborationHub,
     pub cache: RedisCache,
+    /// Paddle per-seat subscriptions (a recorder in tests).
+    pub seat_billing: Arc<dyn SeatBilling>,
+    /// Billing and invitation email (a recorder in tests).
+    pub mailer: Arc<dyn Mailer>,
 }

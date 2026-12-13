@@ -24,9 +24,6 @@ pub struct AppConfig {
     pub s3_access_key_id: Option<String>,
     pub s3_secret_access_key: Option<String>,
     pub s3_session_token: Option<String>,
-    pub payment_gateway: String,
-    pub razorpay_key_id: Option<String>,
-    pub razorpay_key_secret: Option<String>,
     pub paddle_environment: String,
     pub paddle_api_key: Option<String>,
     pub paddle_client_token: Option<String>,
@@ -37,7 +34,6 @@ pub struct AppConfig {
     pub plan_price_month_minor: i64,
     pub plan_price_year_minor: i64,
     pub plan_price_lifetime_minor: i64,
-    pub checkout_currency: String,
     pub public_base_url: String,
     /// `ses` sends through Amazon SES; `log` writes each email to the log
     /// instead (local development); `off` drops it.
@@ -106,13 +102,6 @@ impl AppConfig {
             s3_access_key_id: preferred_env("S3_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID"),
             s3_secret_access_key: preferred_env("S3_SECRET_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY"),
             s3_session_token: preferred_env("S3_SESSION_TOKEN", "AWS_SESSION_TOKEN"),
-            payment_gateway: env_var("PAYMENT_GATEWAY", "razorpay")
-                .trim()
-                .to_ascii_lowercase(),
-            razorpay_key_id: env::var("RAZORPAY_KEY_ID").ok().filter(|s| !s.is_empty()),
-            razorpay_key_secret: env::var("RAZORPAY_KEY_SECRET")
-                .ok()
-                .filter(|s| !s.is_empty()),
             paddle_environment: env_var("PADDLE_ENV", "sandbox").trim().to_ascii_lowercase(),
             paddle_api_key: env::var("PADDLE_API_KEY").ok().filter(|s| !s.is_empty()),
             paddle_client_token: env::var("PADDLE_CLIENT_TOKEN")
@@ -139,7 +128,6 @@ impl AppConfig {
             plan_price_lifetime_minor: env_var("PLAN_PRICE_LIFETIME_MINOR", "3000000")
                 .parse()
                 .unwrap_or(3000000),
-            checkout_currency: env_var("CHECKOUT_CURRENCY", "INR"),
             public_base_url: env_var("PUBLIC_BASE_URL", "http://localhost:8080"),
             email_delivery: env_var("EMAIL_DELIVERY", "ses").trim().to_ascii_lowercase(),
             email_from: env_var("EMAIL_FROM", "SketchFlow <help@sketchflow.online>"),

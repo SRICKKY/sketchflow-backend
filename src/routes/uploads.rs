@@ -13,7 +13,7 @@ use crate::{
     assets,
     auth::session,
     authz::{self, BoardRole},
-    billing::{get_billing_state, limits, BillingStatus},
+    billing::limits,
     error::{AppError, AppResult},
     state::AppState,
 };
@@ -112,10 +112,8 @@ pub async fn presign_upload(
         return Err(AppError::BadRequest("Image is empty.".to_string()));
     }
 
-    let access =
-        authz::require_board_role(&state.db, board_id, &user.id, BoardRole::Editor).await?;
-    let billing = get_billing_state(&state.db, &access.owner_id).await?;
-    let is_pro = billing.status == BillingStatus::Active;
+    authz::require_board_role(&state.db, board_id, &user.id, BoardRole::Editor).await?;
+    let is_pro = crate::workspaces::board_is_pro(&state.db, board_id).await?;
     let plan_max = limits::image_byte_cap(is_pro);
     let max_bytes = plan_max.min(limits::PRO_MAX_IMAGE_BYTES);
     if request.byte_size > max_bytes {
@@ -488,7 +486,7 @@ pub async fn get_asset(
         let mut authorized = false;
         for board_id in board_ids {
             if let Some(access) = authz::get_board_access(&state.db, &board_id, &user.id).await? {
-                if access.role >= BoardRole::Viewer && !access.locked {
+                if access.role >= BoardRole::Viewer {
                     authorized = true;
                     break;
                 }

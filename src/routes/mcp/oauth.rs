@@ -351,7 +351,7 @@ async fn authorize(
     let Some(user) = session::optional_current_user(&cookies, &state).await? else {
         return Ok(redirect_to_login(&state, &authorize_url(&state, &query)?)?.into_response());
     };
-    if !store::user_is_pro(&state.db, &user.id).await? {
+    if !store::user_has_pro_workspace(&state.db, &user.id).await? {
         tracing::info!(
             subsystem = "mcp_oauth",
             event = "oauth_pro_required",
@@ -520,7 +520,7 @@ async fn consent(
         return Err(AppError::Forbidden("Invalid consent origin.".into()));
     }
     let user = session::require_current_user(&cookies, &state).await?;
-    if !store::user_is_pro(&state.db, &user.id).await? {
+    if !store::user_has_pro_workspace(&state.db, &user.id).await? {
         return Err(AppError::Forbidden(pro_required_message(
             &state.config.frontend_base_url,
         )));

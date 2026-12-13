@@ -19,8 +19,8 @@ fn validates_names_roles_and_template_input() {
     assert!(name(" ", 80).is_err());
     assert_eq!(name(" Board ", 80).unwrap(), "Board");
     assert!(name(&"a".repeat(81), 80).is_err());
-    assert!(workspace_name("a").is_err());
-    assert!(workspace_name(&"a".repeat(41)).is_err());
+    assert!(crate::workspaces::onboarding::workspace_name("a").is_err());
+    assert!(crate::workspaces::onboarding::workspace_name(&"a".repeat(41)).is_err());
     assert!(member_role("OWNER", true).is_err());
     assert!(member_role("OWNER", false).is_err());
     assert!(member_role("admin", true).is_err());
@@ -98,25 +98,6 @@ fn owned_board_list_cache_is_user_scoped_and_serializable() {
 }
 
 #[test]
-fn dashboard_counts_cache_is_user_scoped_and_serializable() {
-    let user_a_key = dashboard_counts_cache_key("user-a");
-    let user_b_key = dashboard_counts_cache_key("user-b");
-    assert_ne!(user_a_key, user_b_key);
-
-    let counts = CachedDashboardCounts {
-        owned_boards: 3,
-        favorites: 4,
-        trash: 1,
-    };
-    let serialized = serde_json::to_string(&counts).unwrap();
-    let cached: CachedDashboardCounts = serde_json::from_str(&serialized).unwrap();
-    assert_eq!(cached.owned_boards, counts.owned_boards);
-    assert_eq!(cached.favorites, counts.favorites);
-    assert_eq!(cached.trash, counts.trash);
-    assert_eq!(DASHBOARD_COUNTS_CACHE_TTL_SECONDS, 60 * 60);
-}
-
-#[test]
 fn starter_elements_remint_ids_and_keep_bindings() {
     let elements = starter_elements();
     let old_ids: Vec<_> = elements.iter().map(|e| e["id"].clone()).collect();
@@ -178,8 +159,8 @@ async fn request(
     let bytes = to_bytes(response.into_body(), 4 * 1024 * 1024)
         .await
         .unwrap();
-    let value: Value =
-        serde_json::from_slice(&bytes).unwrap_or_else(|_| panic!("non-JSON response: {status}"));
+    let value: Value = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| panic!("non-JSON response: {status} for {method} {path}"));
     assert_eq!(status.as_u16(), expected, "{method} {path}: {value}");
     if expected >= 400 {
         assert!(value["error"].is_string(), "{value}");
@@ -190,6 +171,51 @@ async fn request(
 async fn user(db: &PgPool, user_id: &str, plan: &str, expired: bool) {
     sqlx::query("INSERT INTO users(id,name,email,plan,plan_expires_at) VALUES($1,$1,$2,$3,CASE WHEN $4 THEN now()-interval '1 day' ELSE now()+interval '30 days' END)")
         .bind(user_id).bind(format!("{user_id}@test.invalid")).bind(plan).bind(expired).execute(db).await.unwrap();
+    crate::workspaces::testing::personal_workspace(db, user_id, plan == "pro" && !expired).await;
+}
+
+/// Invites `user` to the workspace at `wp` and accepts as them; returns
+/// their membership row.
+async fn join_workspace(
+    app: &Router,
+    owner: &str,
+    wp: &str,
+    user: &str,
+    role: &str,
+    user_token: &str,
+) -> Value {
+    let invite = request(
+        app,
+        Some(owner),
+        "POST",
+        &format!("{wp}/invitations"),
+        Some(json!({"email":format!("{user}@test.invalid"),"role":role})),
+        201,
+    )
+    .await;
+    let token = invite["inviteUrl"]
+        .as_str()
+        .unwrap()
+        .rsplit('/')
+        .next()
+        .unwrap();
+    request(
+        app,
+        Some(user_token),
+        "POST",
+        &format!("/api/invitations/{token}/accept"),
+        None,
+        200,
+    )
+    .await;
+    let detail = request(app, Some(owner), "GET", wp, None, 200).await;
+    detail["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|member| member["userId"] == user)
+        .unwrap()
+        .clone()
 }
 
 #[tokio::test]
@@ -219,6 +245,7 @@ async fn dashboard_http_flows_and_authorization() {
         .await
         .unwrap();
     sqlx::migrate!("./migrations").run(&db).await.unwrap();
+    crate::workspaces::testing::default_boards_to_personal_workspace(&db).await;
     let config = crate::config::AppConfig::from_env();
     let secret = config.jwt_secret.clone();
     let state = AppState {
@@ -226,8 +253,11 @@ async fn dashboard_http_flows_and_authorization() {
         config: Arc::new(config),
         collaboration: super::super::collaboration::CollaborationHub::default(),
         cache: crate::cache::RedisCache::default(),
+        seat_billing: Arc::new(crate::workspaces::testing::RecordingSeatBilling::default()),
+        mailer: Arc::new(crate::workspaces::testing::RecordingMailer::default()),
     };
     let app = router()
+        .merge(super::super::workspaces::router())
         .merge(super::super::editor::router())
         .merge(super::super::public_links::router())
         .route(
@@ -255,15 +285,25 @@ async fn dashboard_http_flows_and_authorization() {
     let admin_token = token("admin");
     let member_token = token("member");
     let expired = token("expired");
+    // A workspace that fell back to Free keeps its three most recently
+    // updated boards editable and makes the rest read-only.
     sqlx::query(
-        "INSERT INTO boards(id,name,owner_id,created_at)
+        "INSERT INTO boards(id,name,owner_id,created_at,updated_at)
          SELECT 'expired-board-'||n,'Expired board','expired',
+                '2020-01-01T00:00:00Z'::timestamptz+n*interval '1 minute',
                 '2020-01-01T00:00:00Z'::timestamptz+n*interval '1 minute'
          FROM generate_series(1,6) n",
     )
     .execute(&db)
     .await
     .unwrap();
+    {
+        let mut tx = db.begin().await.unwrap();
+        crate::workspaces::lifecycle::lock_boards_beyond_free_limit(&mut tx, "pwexpired")
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
     let expired_boards = request(
         &app,
         Some(&expired),
@@ -273,7 +313,7 @@ async fn dashboard_http_flows_and_authorization() {
         200,
     )
     .await;
-    for (number, locked) in [(1, false), (5, false), (6, true)] {
+    for (number, locked) in [(1, true), (3, true), (4, false), (6, false)] {
         let board = expired_boards["items"]
             .as_array()
             .unwrap()
@@ -282,15 +322,48 @@ async fn dashboard_http_flows_and_authorization() {
             .unwrap();
         assert_eq!(board["locked"], locked);
     }
+    // Locked boards stay readable but can't be edited.
     request(
         &app,
         Some(&expired),
         "GET",
-        "/api/boards/expired-board-6",
+        "/api/boards/expired-board-1",
         None,
+        200,
+    )
+    .await;
+    // The editor opens it read-only: its detail says it's locked.
+    let detail = request(
+        &app,
+        Some(&expired),
+        "GET",
+        "/api/boards/expired-board-1/detail",
+        None,
+        200,
+    )
+    .await;
+    assert_eq!(detail["locked"], true);
+    let blocked = request(
+        &app,
+        Some(&expired),
+        "PATCH",
+        "/api/boards/expired-board-1",
+        Some(json!({"name":"Renamed"})),
         403,
     )
     .await;
+    assert_eq!(blocked["code"], "BOARD_LOCKED_BY_PLAN");
+    // Free workspaces are capped at three boards.
+    let capped = request(
+        &app,
+        Some(&expired),
+        "POST",
+        "/api/boards",
+        Some(json!({"name":"One too many"})),
+        402,
+    )
+    .await;
+    assert_eq!(capped["code"], "UPGRADE_REQUIRED");
     sqlx::query(
         "INSERT INTO board_members(id,board_id,user_id,role)
          VALUES('expired-board-collaborator','expired-board-6','member','VIEWER')",
@@ -508,7 +581,7 @@ async fn dashboard_http_flows_and_authorization() {
     request(&app, None, "GET", "/api/dashboard", None, 401).await;
     request(&app, Some("invalid"), "GET", "/api/boards", None, 401).await;
     let caps = request(&app, Some(&free), "GET", "/api/dashboard", None, 200).await;
-    assert_eq!(caps["capabilities"]["maxOwnedBoards"], 5);
+    assert_eq!(caps["capabilities"]["maxOwnedBoards"], 3);
     assert_eq!(caps["capabilities"]["canCreateBoard"], true);
     request(
         &app,
@@ -519,24 +592,28 @@ async fn dashboard_http_flows_and_authorization() {
         400,
     )
     .await;
-    request(
+    // Each user may own one Free workspace; their personal one counts.
+    let second_free = request(
         &app,
         Some(&free),
         "POST",
         "/api/workspaces",
         Some(json!({"name":"Team"})),
-        403,
+        402,
     )
     .await;
-    request(
+    assert_eq!(second_free["code"], "UPGRADE_REQUIRED");
+    // Each user may own one Free workspace; their personal one counts.
+    let second_free = request(
         &app,
         Some(&expired),
         "POST",
         "/api/workspaces",
         Some(json!({"name":"Team"})),
-        403,
+        402,
     )
     .await;
+    assert_eq!(second_free["code"], "UPGRADE_REQUIRED");
     let board = request(
         &app,
         Some(&free),
@@ -548,7 +625,8 @@ async fn dashboard_http_flows_and_authorization() {
     .await;
     let board_id = board["id"].as_str().unwrap();
     assert_eq!(board["role"], "OWNER");
-    assert_eq!(board["workspaceId"], Value::Null);
+    // Every board belongs to a workspace: here, the creator's personal one.
+    assert_eq!(board["workspaceId"], "pwfree");
     let path = format!("/api/boards/{board_id}");
     request(&app, Some(&other), "GET", &path, None, 404).await;
     request(
@@ -661,8 +739,8 @@ async fn dashboard_http_flows_and_authorization() {
         .as_i64()
         .unwrap();
     assert_eq!(favorites_after_removal, favorites_before);
-    request(&app, Some(&free), "GET", "/api/collections", None, 403).await;
-    request(&app, Some(&expired), "GET", "/api/collections", None, 403).await;
+    request(&app, Some(&free), "GET", "/api/collections", None, 402).await;
+    request(&app, Some(&expired), "GET", "/api/collections", None, 402).await;
     let collection = request(
         &app,
         Some(&pro),
@@ -713,7 +791,7 @@ async fn dashboard_http_flows_and_authorization() {
         "POST",
         "/api/collections",
         Some(json!({"name":"Locked"})),
-        403,
+        402,
     )
     .await;
     request(&app, Some(&pro), "DELETE", &collection_path, None, 200).await;
@@ -781,17 +859,16 @@ async fn dashboard_http_flows_and_authorization() {
     request(&app, Some(&guest), "GET", &path, None, 404).await;
     let searches = request(&app, Some(&free), "GET", "/api/boards?q=%25", None, 200).await;
     assert_eq!(searches["items"].as_array().unwrap().len(), 0);
-    for _ in 0..3 {
-        request(
-            &app,
-            Some(&free),
-            "POST",
-            "/api/boards",
-            Some(json!({})),
-            201,
-        )
-        .await;
-    }
+    // Free workspaces hold three boards; "free" has one already.
+    request(
+        &app,
+        Some(&free),
+        "POST",
+        "/api/boards",
+        Some(json!({})),
+        201,
+    )
+    .await;
     let (one, two) = tokio::join!(
         app.clone().oneshot(
             Request::builder()
@@ -817,9 +894,9 @@ async fn dashboard_http_flows_and_authorization() {
         two.unwrap().status().as_u16(),
     ];
     statuses.sort();
-    assert_eq!(statuses, [201, 403]);
+    assert_eq!(statuses, [201, 402]);
     let caps = request(&app, Some(&free), "GET", "/api/dashboard", None, 200).await;
-    assert_eq!(caps["capabilities"]["ownedBoards"], 5);
+    assert_eq!(caps["capabilities"]["ownedBoards"], 3);
     assert_eq!(caps["capabilities"]["canCreateBoard"], false);
     request(
         &app,
@@ -827,7 +904,7 @@ async fn dashboard_http_flows_and_authorization() {
         "POST",
         &format!("{path}/duplicate"),
         Some(json!({})),
-        403,
+        402,
     )
     .await;
 
@@ -1028,54 +1105,48 @@ async fn dashboard_http_flows_and_authorization() {
     .await;
     let workspace_id = workspace["id"].as_str().unwrap();
     let wp = format!("/api/workspaces/{workspace_id}");
-    request(&app, Some(&free), "GET", &wp, None, 403).await;
+    // A new workspace starts on Free: it can't take paid members yet.
+    let free_invite = request(
+        &app,
+        Some(&pro),
+        "POST",
+        &format!("{wp}/invitations"),
+        Some(json!({"email":"member@test.invalid","role":"MEMBER"})),
+        402,
+    )
+    .await;
+    assert_eq!(free_invite["code"], "UPGRADE_REQUIRED");
+    // Checkout completed (the webhook's effect, applied directly here).
+    sqlx::query(
+        "UPDATE workspaces SET plan_tier='PRO',billing_status='ACTIVE',seat_limit=1,
+                billing_interval='MONTH',paddle_subscription_id='sub_team'
+         WHERE id=$1",
+    )
+    .bind(workspace_id)
+    .execute(&db)
+    .await
+    .unwrap();
+    request(&app, Some(&free), "GET", &wp, None, 404).await;
     request(&app, Some(&admin_token), "GET", &wp, None, 404).await;
     request(
         &app,
         Some(&pro),
         "POST",
-        &format!("{wp}/members"),
-        Some(json!({"email":"guest@test.invalid","role":"MEMBER"})),
-        403,
-    )
-    .await;
-    request(
-        &app,
-        Some(&pro),
-        "POST",
-        &format!("{wp}/members"),
-        Some(json!({"email":"expired@test.invalid","role":"MEMBER"})),
-        403,
-    )
-    .await;
-    let admin_member = request(
-        &app,
-        Some(&pro),
-        "POST",
-        &format!("{wp}/members"),
-        Some(json!({"email":"admin@test.invalid","role":"ADMIN"})),
-        201,
-    )
-    .await;
-    let added = request(
-        &app,
-        Some(&pro),
-        "POST",
-        &format!("{wp}/members"),
-        Some(json!({"email":"member@test.invalid","role":"MEMBER"})),
-        201,
-    )
-    .await;
-    let added_id = added["id"].as_str().unwrap();
-    request(
-        &app,
-        Some(&pro),
-        "POST",
-        &format!("{wp}/members"),
+        &format!("{wp}/invitations"),
         Some(json!({"email":"member@test.invalid","role":"OWNER"})),
         400,
     )
     .await;
+    let admin_member = join_workspace(&app, &pro, &wp, "admin", "ADMIN", &admin_token).await;
+    let added = join_workspace(&app, &pro, &wp, "member", "MEMBER", &member_token).await;
+    let added_id = added["id"].as_str().unwrap();
+    // Each paid join raised the Paddle seat quantity by one.
+    let billed: i32 = sqlx::query_scalar("SELECT seat_limit FROM workspaces WHERE id=$1")
+        .bind(workspace_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(billed, 3);
     let detail = request(&app, Some(&member_token), "GET", &wp, None, 200).await;
     assert_eq!(detail["members"].as_array().unwrap().len(), 3);
     assert_eq!(detail["role"], "MEMBER");
@@ -1282,7 +1353,7 @@ async fn dashboard_http_flows_and_authorization() {
         "POST",
         "/api/boards",
         Some(json!({"workspaceId":workspace_id})),
-        403,
+        404,
     )
     .await;
     request(&app, Some(&pro), "POST", &format!("{wp}/leave"), None, 403).await;
@@ -1324,6 +1395,31 @@ async fn dashboard_http_flows_and_authorization() {
     )
     .await;
     request(&app, Some(&admin_token), "GET", &wp, None, 404).await;
+    // A personal workspace can't be deleted; its boards can.
+    let personal = request(
+        &app,
+        Some(&pro),
+        "DELETE",
+        "/api/workspaces/pwpro",
+        None,
+        409,
+    )
+    .await;
+    assert_eq!(
+        personal["error"],
+        "Your personal workspace can't be deleted. Delete its boards instead."
+    );
+    // A paying workspace has to stop billing before it can be deleted.
+    request(&app, Some(&pro), "DELETE", &wp, None, 409).await;
+    request(
+        &app,
+        Some(&pro),
+        "POST",
+        &format!("{wp}/billing/cancel"),
+        None,
+        200,
+    )
+    .await;
     request(&app, Some(&pro), "DELETE", &wp, None, 200).await;
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM boards WHERE id=$1")
@@ -1507,7 +1603,7 @@ async fn dashboard_http_flows_and_authorization() {
         "PUT",
         "/api/boards/public-free-board/public-link",
         None,
-        403,
+        402,
     )
     .await;
     let disabled = request(

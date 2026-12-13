@@ -15,6 +15,7 @@ mod profile;
 mod request_logging;
 mod routes;
 mod state;
+mod workspaces;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -139,12 +140,24 @@ async fn main() {
         None => RedisCache::default(),
     };
 
+    let shared_config = Arc::new(config.clone());
     let state = AppState {
         db: pool,
-        config: Arc::new(config.clone()),
+        config: shared_config.clone(),
         collaboration,
         cache,
+        seat_billing: Arc::new(workspaces::billing::PaddleSeatBilling {
+            config: shared_config.clone(),
+        }),
+        mailer: Arc::new(workspaces::notifier::ConfiguredMailer {
+            config: shared_config,
+        }),
     };
+    workspaces::notifier::spawn_daily_worker(
+        state.db.clone(),
+        state.mailer.clone(),
+        state.config.frontend_base_url.clone(),
+    );
 
     let cleanup_db = state.db.clone();
     let cleanup_config = state.config.clone();
@@ -215,21 +228,11 @@ async fn main() {
             "/api/billing/invoices",
             get(routes::invoices::list_invoices),
         )
-        .route(
-            "/api/billing/annual-upgrade-quote",
-            get(routes::billing::annual_upgrade_quote),
-        )
-        .route(
-            "/api/billing/lifetime-upgrade-quote",
-            get(routes::billing::lifetime_upgrade_quote),
-        )
-        .route("/api/create-order", post(routes::billing::create_order))
-        .route("/api/verify-payment", post(routes::billing::verify_payment))
-        .route(
-            "/api/paddle/verify-payment",
-            post(routes::billing::verify_paddle_payment),
-        )
         .route("/api/paddle/webhook", post(routes::billing::paddle_webhook))
+        .route(
+            "/api/webhooks/paddle",
+            post(routes::billing::paddle_webhook),
+        )
         .route(
             "/api/profile/avatar",
             post(routes::profile::upload_avatar)
@@ -268,6 +271,7 @@ async fn main() {
         .merge(routes::notifications::router())
         .merge(routes::public_links::router())
         .merge(routes::slide_templates::router())
+        .merge(routes::workspaces::router())
         .with_state(state.clone())
         .merge(routes::mcp::oauth::router(state.clone()))
         .merge(routes::mcp::router(state.clone()))

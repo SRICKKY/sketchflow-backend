@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use sha2::Sha256;
 use sqlx::PgPool;
 use subtle::ConstantTimeEq;
@@ -36,19 +36,6 @@ pub struct PaddleCompletion {
     #[serde(rename = "amountMinor")]
     pub amount_minor: i64,
     pub currency: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct PaddlePrice {
-    id: String,
-    billing_cycle: Value,
-    unit_price: PaddleUnitPrice,
-}
-
-#[derive(Debug, Deserialize)]
-struct PaddleUnitPrice {
-    amount: String,
-    currency_code: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -100,14 +87,17 @@ fn api_base(config: &AppConfig) -> Result<&'static str, AppError> {
     }
 }
 
-fn required_config<'a>(value: Option<&'a str>, name: &str) -> Result<&'a str, AppError> {
+pub(crate) fn required_config<'a>(value: Option<&'a str>, name: &str) -> Result<&'a str, AppError> {
     value
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| AppError::ServiceUnavailable(format!("{name} is not configured.")))
 }
 
-fn configured_price_id(config: &AppConfig, interval: BillingInterval) -> Result<&str, AppError> {
+pub(crate) fn configured_price_id(
+    config: &AppConfig,
+    interval: BillingInterval,
+) -> Result<&str, AppError> {
     let (value, name) = match interval {
         BillingInterval::Month => (
             config.paddle_price_id_monthly.as_deref(),
@@ -138,7 +128,7 @@ fn configured_lifetime_price_id(config: &AppConfig) -> Result<&str, AppError> {
     Ok(id)
 }
 
-fn valid_path_id(value: &str) -> bool {
+pub(crate) fn valid_path_id(value: &str) -> bool {
     !value.is_empty()
         && value
             .bytes()
@@ -170,7 +160,7 @@ fn paddle_client() -> Result<reqwest::Client, AppError> {
         .map_err(|_| AppError::Internal(anyhow::anyhow!("failed to create HTTP client")))
 }
 
-async fn paddle_request(
+pub(crate) async fn paddle_request(
     config: &AppConfig,
     path: &str,
     method: reqwest::Method,
@@ -220,211 +210,6 @@ async fn paddle_request(
         return Err(AppError::Gateway(mapped_status, message));
     }
     Ok(value)
-}
-
-async fn validate_price(
-    config: &AppConfig,
-    interval: BillingInterval,
-    price_id: &str,
-) -> Result<(), AppError> {
-    let value = paddle_request(
-        config,
-        &format!("/prices/{price_id}"),
-        reqwest::Method::GET,
-        None,
-        None,
-    )
-    .await?;
-    let price: PaddlePrice = serde_json::from_value(
-        value
-            .get("data")
-            .cloned()
-            .ok_or_else(|| AppError::Gateway(502, "Paddle price response is invalid.".into()))?,
-    )
-    .map_err(|_| AppError::Gateway(502, "Paddle price response is invalid.".into()))?;
-    let expected = expected_catalog_amount_minor(config, interval);
-    let actual = price.unit_price.amount.parse::<i64>().ok();
-    if price.id != price_id
-        || !price.billing_cycle.is_null()
-        || price.unit_price.currency_code != "USD"
-        || actual != Some(expected)
-    {
-        return Err(AppError::ServiceUnavailable(format!(
-            "Paddle {} price must be a one-time USD price for the configured plan amount.",
-            interval.as_str()
-        )));
-    }
-    Ok(())
-}
-
-async fn validate_lifetime_price(config: &AppConfig, price_id: &str) -> Result<(), AppError> {
-    let value = paddle_request(
-        config,
-        &format!("/prices/{price_id}"),
-        reqwest::Method::GET,
-        None,
-        None,
-    )
-    .await?;
-    let price: PaddlePrice = serde_json::from_value(
-        value
-            .get("data")
-            .cloned()
-            .ok_or_else(|| AppError::Gateway(502, "Paddle price response is invalid.".into()))?,
-    )
-    .map_err(|_| AppError::Gateway(502, "Paddle price response is invalid.".into()))?;
-    if price.id != price_id
-        || !price.billing_cycle.is_null()
-        || price.unit_price.currency_code != "USD"
-        || price.unit_price.amount.parse::<i64>().ok()
-            != Some(expected_lifetime_catalog_amount_minor(config))
-    {
-        return Err(AppError::ServiceUnavailable(
-            "Paddle lifetime price must be a one-time USD price for $300.".to_string(),
-        ));
-    }
-    Ok(())
-}
-
-pub async fn create_transaction(
-    config: &AppConfig,
-    amount_minor: i64,
-    interval: BillingInterval,
-    user_id: &str,
-    switching_from_monthly: bool,
-) -> Result<PaddleCheckout, AppError> {
-    let environment = config.paddle_environment.as_str();
-    let client_token =
-        required_config(config.paddle_client_token.as_deref(), "PADDLE_CLIENT_TOKEN")?;
-    let price_id = configured_price_id(config, interval)?;
-    let expected_amount = checkout_amount_to_paddle_minor(amount_minor)
-        .ok_or_else(|| AppError::BadRequest("Paddle checkout amount is invalid.".into()))?;
-    let catalog_amount = expected_catalog_amount_minor(config, interval);
-    if expected_amount > catalog_amount
-        || (expected_amount != catalog_amount
-            && !(interval == BillingInterval::Year && switching_from_monthly))
-    {
-        return Err(AppError::BadRequest(
-            "Paddle checkout amount is invalid.".to_string(),
-        ));
-    }
-    validate_price(config, interval, price_id).await?;
-
-    let discount = catalog_amount - expected_amount;
-    let mut body = json!({
-        "collection_mode": "automatic",
-        "currency_code": "USD",
-        "items": [{ "price_id": price_id, "quantity": 1 }],
-        "custom_data": {
-            "sketchflow_user_id": user_id,
-            "sketchflow_interval": interval.as_str(),
-            "sketchflow_expected_amount_minor": expected_amount.to_string(),
-            "sketchflow_switching_from_monthly": switching_from_monthly
-        }
-    });
-    if discount > 0 {
-        body["discount"] = json!({
-            "description": "Unused monthly plan credit",
-            "type": "flat",
-            "amount": discount.to_string(),
-            "recur": false
-        });
-    }
-
-    let idempotency_key = cuid2::create_id();
-    let value = paddle_request(
-        config,
-        "/transactions",
-        reqwest::Method::POST,
-        Some(body),
-        Some(&idempotency_key),
-    )
-    .await?;
-    let transaction_id = value
-        .get("data")
-        .and_then(|data| data.get("id"))
-        .and_then(Value::as_str)
-        .filter(|id| id.starts_with("txn_") && valid_path_id(id))
-        .ok_or_else(|| {
-            AppError::Gateway(502, "Paddle returned an invalid transaction ID.".into())
-        })?;
-
-    Ok(PaddleCheckout {
-        transaction_id: transaction_id.to_string(),
-        client_token: client_token.to_string(),
-        environment: environment.to_string(),
-    })
-}
-
-pub async fn create_lifetime_transaction(
-    config: &AppConfig,
-    amount_minor: i64,
-    credit_minor: i64,
-    user_id: &str,
-) -> Result<PaddleCheckout, AppError> {
-    let environment = config.paddle_environment.as_str();
-    let client_token =
-        required_config(config.paddle_client_token.as_deref(), "PADDLE_CLIENT_TOKEN")?;
-    let price_id = configured_lifetime_price_id(config)?;
-    let expected_amount = checkout_amount_to_paddle_minor(amount_minor)
-        .ok_or_else(|| AppError::BadRequest("Paddle checkout amount is invalid.".into()))?;
-    let catalog_amount = expected_lifetime_catalog_amount_minor(config);
-    if credit_minor < 0
-        || amount_minor
-            .checked_add(credit_minor)
-            .filter(|total| *total == config.plan_price_lifetime_minor)
-            .is_none()
-        || expected_amount <= 0
-        || expected_amount > catalog_amount
-    {
-        return Err(AppError::BadRequest(
-            "Paddle Lifetime Pro checkout amount is invalid.".to_string(),
-        ));
-    }
-    validate_lifetime_price(config, price_id).await?;
-
-    let discount = catalog_amount - expected_amount;
-    let mut body = json!({
-        "collection_mode": "automatic",
-        "currency_code": "USD",
-        "items": [{ "price_id": price_id, "quantity": 1 }],
-        "custom_data": {
-            "sketchflow_user_id": user_id,
-            "sketchflow_plan": "lifetime",
-            "sketchflow_expected_amount_minor": expected_amount.to_string()
-        }
-    });
-    if discount > 0 {
-        body["discount"] = json!({
-            "description": "Unused Pro time credit",
-            "type": "flat",
-            "amount": discount.to_string(),
-            "recur": false
-        });
-    }
-
-    let value = paddle_request(
-        config,
-        "/transactions",
-        reqwest::Method::POST,
-        Some(body),
-        Some(&cuid2::create_id()),
-    )
-    .await?;
-    let transaction_id = value
-        .get("data")
-        .and_then(|data| data.get("id"))
-        .and_then(Value::as_str)
-        .filter(|id| id.starts_with("txn_") && valid_path_id(id))
-        .ok_or_else(|| {
-            AppError::Gateway(502, "Paddle returned an invalid transaction ID.".into())
-        })?;
-
-    Ok(PaddleCheckout {
-        transaction_id: transaction_id.to_string(),
-        client_token: client_token.to_string(),
-        environment: environment.to_string(),
-    })
 }
 
 fn parse_interval(value: Option<&Value>) -> Option<BillingInterval> {
@@ -744,7 +529,7 @@ mod tests {
 
     #[test]
     fn parses_paddle_transaction_items_with_nested_price() {
-        let transaction: PaddleTransaction = serde_json::from_value(json!({
+        let transaction: PaddleTransaction = serde_json::from_value(serde_json::json!({
             "id": "txn_01h00000000000000000000001",
             "status": "completed",
             "currency_code": "USD",
@@ -764,7 +549,7 @@ mod tests {
 
     #[test]
     fn accepts_the_expected_total_when_paddle_reports_tax_separately() {
-        let totals = json!({
+        let totals = serde_json::json!({
             "subtotal": "424",
             "discount": "0",
             "tax": "76",
@@ -780,7 +565,7 @@ mod tests {
 
     #[test]
     fn rejects_a_discount_mismatch_or_underpayment() {
-        let wrong_discount = json!({
+        let wrong_discount = serde_json::json!({
             "subtotal": "424",
             "discount": "1",
             "tax": "76",
@@ -789,7 +574,7 @@ mod tests {
         });
         assert!(validate_transaction_amounts(&wrong_discount, 500, 500).is_err());
 
-        let underpaid = json!({
+        let underpaid = serde_json::json!({
             "subtotal": "423",
             "discount": "0",
             "tax": "76",

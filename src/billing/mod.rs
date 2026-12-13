@@ -6,9 +6,6 @@ use crate::{config::AppConfig, error::AppError};
 pub mod invoice_pdf;
 pub mod limits;
 pub mod paddle;
-pub mod razorpay;
-
-pub const RAZORPAY_MIN_AMOUNT: i64 = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -143,23 +140,15 @@ pub struct BillingState {
     pub plan: &'static str,
     pub interval: Option<BillingInterval>,
     pub lifetime_pro: bool,
-    pub paid_amount_minor: Option<i64>,
     pub starts_at: Option<DateTime<Utc>>,
     pub expires_at: Option<DateTime<Utc>>,
 }
 
 #[derive(sqlx::FromRow)]
 struct ActiveSubscriptionRow {
-    id: String,
     interval: String,
     starts_at: DateTime<Utc>,
     expires_at: DateTime<Utc>,
-}
-
-#[derive(sqlx::FromRow)]
-struct PaidInvoiceRow {
-    amount_minor: i32,
-    currency: String,
 }
 
 #[derive(sqlx::FromRow)]
@@ -196,29 +185,6 @@ pub async fn get_billing_state(db: &PgPool, user_id: &str) -> Result<BillingStat
     .bind(user_id)
     .fetch_optional(db)
     .await?;
-
-    let paid_amount_minor = if let Some(subscription) = &latest {
-        let invoice = sqlx::query_as::<_, PaidInvoiceRow>(
-            r#"SELECT amount_minor, currency
-           FROM invoices
-           WHERE subscription_id = $1 AND status = 'paid'
-           ORDER BY paid_at DESC
-           LIMIT 1"#,
-        )
-        .bind(&subscription.id)
-        .fetch_optional(db)
-        .await?;
-        invoice.and_then(|invoice| {
-            let amount = i64::from(invoice.amount_minor);
-            match invoice.currency.trim().to_uppercase().as_str() {
-                "INR" if amount > 0 => Some(amount),
-                "USD" if amount > 0 => amount.checked_mul(100),
-                _ => None,
-            }
-        })
-    } else {
-        None
-    };
 
     let user = sqlx::query_as::<_, UserPlanRow>(
         r#"SELECT plan, plan_expires_at FROM users WHERE id = $1"#,
@@ -277,7 +243,6 @@ pub async fn get_billing_state(db: &PgPool, user_id: &str) -> Result<BillingStat
             plan: "pro",
             interval: None,
             lifetime_pro: true,
-            paid_amount_minor: None,
             starts_at: Some(lifetime.starts_at),
             expires_at: Some(lifetime.expires_at),
         });
@@ -338,140 +303,9 @@ pub async fn get_billing_state(db: &PgPool, user_id: &str) -> Result<BillingStat
         plan: resolved.plan,
         interval: resolved.interval,
         lifetime_pro: false,
-        paid_amount_minor,
         starts_at,
         expires_at: resolved.expires_at,
     })
-}
-
-pub struct CheckoutQuote {
-    pub blocked: bool,
-    pub blocked_message: Option<String>,
-    pub interval: BillingInterval,
-    pub amount_minor: i64,
-}
-
-pub struct LifetimeCheckoutQuote {
-    pub blocked: bool,
-    pub blocked_message: Option<String>,
-    pub amount_minor: i64,
-    pub credit_minor: i64,
-}
-
-fn unused_period_credit_minor(
-    paid_minor: i64,
-    starts_at: DateTime<Utc>,
-    expires_at: DateTime<Utc>,
-    now: DateTime<Utc>,
-) -> i64 {
-    let period = (expires_at - starts_at).num_milliseconds();
-    if period <= 0 || now >= expires_at {
-        return 0;
-    }
-    let remaining = (expires_at - now).num_milliseconds().clamp(0, period);
-    ((paid_minor as i128 * remaining as i128) / period as i128) as i64
-}
-
-pub fn quote_lifetime_checkout(
-    config: &AppConfig,
-    billing: &BillingState,
-    now: DateTime<Utc>,
-) -> LifetimeCheckoutQuote {
-    let full = config.plan_price_lifetime_minor;
-    if billing.lifetime_pro {
-        return LifetimeCheckoutQuote {
-            blocked: true,
-            blocked_message: Some("Lifetime Pro is already active.".to_string()),
-            amount_minor: 0,
-            credit_minor: 0,
-        };
-    }
-    if full < RAZORPAY_MIN_AMOUNT {
-        return LifetimeCheckoutQuote {
-            blocked: true,
-            blocked_message: Some("Lifetime Pro pricing is invalid.".to_string()),
-            amount_minor: 0,
-            credit_minor: 0,
-        };
-    }
-
-    let paid_price = if billing.status == BillingStatus::Active {
-        billing.interval.map(|interval| {
-            billing
-                .paid_amount_minor
-                .unwrap_or_else(|| checkout_amount_minor(config, interval))
-        })
-    } else {
-        None
-    };
-    let credit = match (paid_price, billing.starts_at, billing.expires_at) {
-        (Some(paid), Some(starts_at), Some(expires_at)) => {
-            unused_period_credit_minor(paid, starts_at, expires_at, now)
-        }
-        _ => 0,
-    };
-    let credit_minor = credit.max(0).min(full - RAZORPAY_MIN_AMOUNT);
-    LifetimeCheckoutQuote {
-        blocked: false,
-        blocked_message: None,
-        amount_minor: full - credit_minor,
-        credit_minor,
-    }
-}
-
-/// Mirrors `quoteCheckout`: computes the amount to charge for the requested
-/// interval, applying prorated credit when switching monthly -> annual.
-pub fn quote_checkout(
-    config: &AppConfig,
-    interval: BillingInterval,
-    billing: &BillingState,
-    now: DateTime<Utc>,
-) -> CheckoutQuote {
-    let full = checkout_amount_minor(config, interval);
-    if billing.status != BillingStatus::Active {
-        return CheckoutQuote {
-            blocked: false,
-            blocked_message: None,
-            interval,
-            amount_minor: full,
-        };
-    }
-
-    let current = billing.interval.unwrap_or(BillingInterval::Month);
-    if interval == BillingInterval::Year && current == BillingInterval::Month {
-        let expires_at = billing.expires_at;
-        let starts_at = billing
-            .starts_at
-            .or_else(|| expires_at.map(|e| subtract_billing_period(e, BillingInterval::Month)));
-        let credit = match (starts_at, expires_at) {
-            (Some(s), Some(e)) => unused_period_credit_minor(
-                checkout_amount_minor(config, BillingInterval::Month),
-                s,
-                e,
-                now,
-            ),
-            _ => 0,
-        };
-        let year_full = checkout_amount_minor(config, BillingInterval::Year);
-        return CheckoutQuote {
-            blocked: false,
-            blocked_message: None,
-            interval: BillingInterval::Year,
-            amount_minor: (year_full - credit).max(RAZORPAY_MIN_AMOUNT),
-        };
-    }
-
-    CheckoutQuote {
-        blocked: true,
-        blocked_message: Some(if current == BillingInterval::Year {
-            "Annual Pro is already active. Monthly billing can start when this year ends."
-                .to_string()
-        } else {
-            "Monthly Pro is already active.".to_string()
-        }),
-        interval,
-        amount_minor: 0,
-    }
 }
 
 fn invoice_number(paid_at: DateTime<Utc>, unique: &str) -> String {
