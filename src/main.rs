@@ -53,6 +53,8 @@ fn cors_layer(configured_origins: &[String]) -> CorsLayer {
             axum::http::header::AUTHORIZATION,
             axum::http::header::COOKIE,
             axum::http::header::HeaderName::from_static("x-request-id"),
+            // The UI names its active workspace on every request.
+            axum::http::header::HeaderName::from_static(workspaces::context::WORKSPACE_HEADER),
         ])
         .expose_headers([axum::http::header::HeaderName::from_static("x-request-id")])
         .allow_methods([
