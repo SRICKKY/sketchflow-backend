@@ -267,6 +267,7 @@ async fn main() {
         .merge(routes::editor::router())
         .merge(routes::notifications::router())
         .merge(routes::public_links::router())
+        .merge(routes::slide_templates::router())
         .with_state(state.clone())
         .merge(routes::mcp::oauth::router(state.clone()))
         .merge(routes::mcp::router(state.clone()))

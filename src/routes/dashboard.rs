@@ -438,7 +438,7 @@ fn template_description(value: Option<String>) -> AppResult<Option<String>> {
     Ok(value)
 }
 
-fn validate_template_elements(elements: &[Value]) -> AppResult<()> {
+pub(crate) fn validate_template_elements(elements: &[Value]) -> AppResult<()> {
     if elements.len() > 5_000 {
         return Err(AppError::BadRequest(
             "Templates support at most 5000 elements.".into(),
@@ -464,11 +464,11 @@ fn validate_template_elements(elements: &[Value]) -> AppResult<()> {
     Ok(())
 }
 
-fn id() -> String {
+pub(crate) fn id() -> String {
     cuid2::create_id()
 }
 
-fn name(value: &str, max: usize) -> AppResult<String> {
+pub(crate) fn name(value: &str, max: usize) -> AppResult<String> {
     let value = value.trim();
     if value.is_empty() || value.chars().count() > max {
         return Err(AppError::BadRequest(format!(
@@ -503,7 +503,7 @@ async fn require_pro(db: &PgPool, user_id: &str) -> AppResult<()> {
     Ok(())
 }
 
-async fn workspace_role(
+pub(crate) async fn workspace_role(
     db: &PgPool,
     workspace_id: &str,
     user_id: &str,
