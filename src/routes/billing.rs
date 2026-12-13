@@ -1,19 +1,14 @@
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use axum::{body::Bytes, extract::State, http::HeaderMap, Json};
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tower_cookies::Cookies;
 
 use crate::{
-    auth::session,
-    billing::{self, get_billing_state, BillingStatus},
+    billing,
     error::{AppError, AppResult},
     state::AppState,
 };
-
-const BILLING_PAGE_CACHE_TTL_SECONDS: u64 = 5 * 60 * 60;
 
 pub(crate) fn billing_overview_cache_key(user_id: &str) -> String {
     format!(
@@ -27,25 +22,6 @@ pub(crate) fn invoice_list_cache_key(user_id: &str) -> String {
         "sketchflow:api-cache:v1:{}:billing-invoices:{user_id}",
         crate::request_logging::app_environment()
     )
-}
-
-fn billing_overview_cache_ttl(
-    status: &str,
-    expires_at: Option<chrono::DateTime<Utc>>,
-) -> Option<Duration> {
-    let max_ttl = Duration::from_secs(BILLING_PAGE_CACHE_TTL_SECONDS);
-    if status != "active" {
-        return Some(max_ttl);
-    }
-
-    match expires_at {
-        Some(expires_at) => (expires_at - Utc::now())
-            .to_std()
-            .ok()
-            .filter(|ttl| !ttl.is_zero())
-            .map(|ttl| ttl.min(max_ttl)),
-        None => Some(max_ttl),
-    }
 }
 
 pub(crate) async fn invalidate_user_billing_caches(
@@ -132,6 +108,15 @@ pub struct BillingOverviewResponse {
     pub lifetime_pro: bool,
     pub starts_at: Option<String>,
     pub expires_at: Option<String>,
+    /// The workspace this plan belongs to.
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    /// Paid seats, while on Pro.
+    #[serde(default)]
+    pub seats: Option<i32>,
+    /// Pro ends at `expires_at` instead of renewing.
+    #[serde(default)]
+    pub cancel_at_period_end: bool,
 }
 
 /// Return the signed-in user's current billing period and plan status.
@@ -145,58 +130,58 @@ pub struct BillingOverviewResponse {
     )
 )]
 pub async fn billing_overview(
-    State(state): State<AppState>,
-    cookies: Cookies,
+    ctx: crate::workspaces::context::WorkspaceContext,
 ) -> AppResult<Json<BillingOverviewResponse>> {
-    let user = session::optional_current_user(&cookies, &state)
-        .await?
-        .ok_or_else(|| AppError::Unauthorized("Sign in to view billing.".to_string()))?;
-    let cache_key = billing_overview_cache_key(&user.id);
-    match state
-        .cache
-        .get_json::<BillingOverviewResponse>(&cache_key)
-        .await
-    {
-        Ok(Some(response)) => return Ok(Json(response)),
-        Ok(None) => {}
-        Err(error) => tracing::warn!(
-            subsystem = "cache",
-            event = "redis_cache_read_failed",
-            cache = "billing_overview",
-            %error,
-            "Loading billing overview from PostgreSQL"
-        ),
-    }
+    // Plans belong to the active workspace (x-workspace-id), not the user.
+    // Not cached: it changes with the active workspace and is one row.
+    Ok(Json(workspace_overview(&ctx.workspace)))
+}
 
-    let billing = get_billing_state(&state.db, &user.id).await?;
-    let status = match billing.status {
-        BillingStatus::Free => "free",
-        BillingStatus::Active => "active",
-        BillingStatus::Expired => "expired",
+fn workspace_overview(workspace: &crate::workspaces::Workspace) -> BillingOverviewResponse {
+    use crate::workspaces::{BillingInterval as Interval, BillingStatus as Status};
+    let pro = workspace.is_pro();
+    let ended = !pro
+        && workspace.billing_status == Status::Canceled
+        && workspace.current_period_end.is_some();
+    let status = if pro {
+        "active"
+    } else if ended {
+        "expired"
+    } else {
+        "free"
     };
-
-    let cache_ttl = billing_overview_cache_ttl(status, billing.expires_at);
-    let response = BillingOverviewResponse {
+    BillingOverviewResponse {
         status: status.to_string(),
-        plan: billing.plan.to_string(),
-        interval: billing.interval.map(|value| value.as_str().to_string()),
-        lifetime_pro: billing.lifetime_pro,
-        starts_at: billing.starts_at.map(|value| value.to_rfc3339()),
-        expires_at: billing.expires_at.map(|value| value.to_rfc3339()),
-    };
-    if let Some(ttl) = cache_ttl {
-        if let Err(error) = state.cache.set_json(&cache_key, &response, ttl).await {
-            tracing::warn!(
-                subsystem = "cache",
-                event = "redis_cache_write_failed",
-                cache = "billing_overview",
-                %error,
-                "Billing overview response was not cached"
-            );
-        }
+        plan: if pro { "pro" } else { "free" }.to_string(),
+        interval: workspace.billing_interval.filter(|_| pro || ended).map(
+            |interval| match interval {
+                Interval::Month => "month".to_string(),
+                Interval::Year => "year".to_string(),
+            },
+        ),
+        lifetime_pro: false,
+        starts_at: None,
+        expires_at: workspace
+            .current_period_end
+            .filter(|_| pro || ended)
+            .map(|value| value.to_rfc3339()),
+        workspace_id: Some(workspace.id.clone()),
+        seats: pro.then_some(workspace.seat_limit),
+        cancel_at_period_end: pro && workspace.cancel_at_period_end,
     }
+}
 
-    Ok(Json(response))
+/// Drops a user's cached invoice list after a new invoice is recorded.
+pub(crate) async fn forget_invoices(state: &AppState, user_id: &str) {
+    if let Err(error) = state.cache.delete(&invoice_list_cache_key(user_id)).await {
+        tracing::warn!(
+            subsystem = "cache",
+            event = "redis_cache_delete_failed",
+            cache = "billing_invoices",
+            %error,
+            "Invoice list cache was not cleared"
+        );
+    }
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -241,6 +226,20 @@ pub async fn paddle_webhook(
         .map_err(|_| AppError::BadRequest("Paddle webhook payload is invalid.".into()))?;
     // Workspace subscriptions: seats, renewals, payment failures, cancellation.
     let outcome = crate::workspaces::billing::handle_webhook_event(&state.db, &event).await?;
+    // Every paid workspace transaction (first payment, renewals, added
+    // seats) becomes an invoice for the owner.
+    if matches!(
+        event.get("event_type").and_then(Value::as_str),
+        Some("transaction.completed") | Some("transaction.paid")
+    ) {
+        if let Some(data) = event.get("data") {
+            if let Some(owner) =
+                crate::workspaces::billing::record_workspace_invoice(&state.db, data).await?
+            {
+                forget_invoices(&state, &owner).await;
+            }
+        }
+    }
     crate::workspaces::notifier::send_in_background(
         state.db.clone(),
         state.mailer.clone(),
@@ -340,22 +339,5 @@ mod tests {
         assert!(invoices_key.contains(":billing-invoices:user-123"));
         assert!(overview_key.contains(crate::request_logging::app_environment()));
         assert!(invoices_key.contains(crate::request_logging::app_environment()));
-    }
-
-    #[test]
-    fn active_billing_cache_expires_no_later_than_the_subscription() {
-        let expires_at = Utc::now() + chrono::Duration::minutes(10);
-        let ttl = billing_overview_cache_ttl("active", Some(expires_at)).unwrap();
-
-        assert!(ttl <= Duration::from_secs(10 * 60));
-        assert!(!ttl.is_zero());
-    }
-
-    #[test]
-    fn non_active_billing_cache_uses_the_five_hour_ttl() {
-        assert_eq!(
-            billing_overview_cache_ttl("expired", None),
-            Some(Duration::from_secs(BILLING_PAGE_CACHE_TTL_SECONDS))
-        );
     }
 }

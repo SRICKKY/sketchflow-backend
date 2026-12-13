@@ -278,10 +278,17 @@ straight away.
 | `DELETE /api/workspaces/{id}/invitations/{invitationId}` | — | `{success:true}`; ADMIN |
 | `POST /api/workspaces/{id}/boards/select-active` | `{activeBoardIds}` (1–3) | `{success:true}`; ADMIN, Free only |
 | `POST /api/workspaces/{id}/billing/checkout` | `{interval:"MONTH"\|"YEAR"}` | `{transactionId, clientToken, environment}` for Paddle.js; OWNER |
+| `POST /api/workspaces/{id}/billing/confirm` | `{transactionId}` | `{isPro}`; OWNER. Called after Paddle's checkout completes: checks the transaction with Paddle and applies the subscription without waiting for the webhook. Safe to repeat; records the first invoice |
+| `GET /api/workspaces/{id}/billing/summary` | — | `SeatCosts`; ADMIN+. Price per seat and next renewal. All amounts 0 on Free |
+| `GET /api/workspaces/{id}/billing/seat-preview` | — | `SeatCosts`; ADMIN+. What one more Member/Admin would cost (Paddle preview, nothing changes). `chargeNowMinor` 0 when an unused paid seat exists |
 | `POST /api/workspaces/{id}/billing/cancel` | — | `{success:true}`; OWNER. Pro runs to the end of the paid period |
 | `POST /api/workspaces/{id}/billing/resume` | — | `{success:true}`; OWNER, before the period ends |
 | `GET /api/invitations/{token}` | — | `{workspaceName, inviterName, email, role, status, expired}`; no session needed |
 | `POST /api/invitations/{token}/accept` | — | `WorkspaceInfo`; signed in as the invited email |
+
+`SeatCosts` is `{currency, interval: "MONTH"|"YEAR"|null, pricePerSeatMinor, seats, chargeNowMinor, nextChargeMinor, nextBilledAt}`. Amounts are minor units (cents); `pricePerSeatMinor` is before tax, the charges include tax.
+
+`GET /api/billing/overview` describes the **active workspace's** plan (`x-workspace-id`), with `workspaceId`, `seats` and `cancelAtPeriodEnd`. `GET /api/billing/invoices` lists the signed-in user's invoices: every paid workspace transaction (first payment, renewals, added seats) is recorded once as an invoice for the workspace owner, from the confirm step or Paddle's `transaction.completed` webhook.
 
 Workspace names are trimmed, 2–40 characters; slugs are unique and stable on
 rename. The owner can't be removed, demoted or leave.

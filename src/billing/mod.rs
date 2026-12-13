@@ -29,10 +29,6 @@ impl BillingInterval {
             BillingInterval::Month
         }
     }
-
-    pub fn parse_opt(value: Option<&str>) -> Self {
-        value.map(Self::parse).unwrap_or(BillingInterval::Month)
-    }
 }
 
 /// Test-mode INR paise amounts, mirroring the hardcoded values in the
@@ -44,31 +40,10 @@ pub fn checkout_amount_minor(config: &AppConfig, interval: BillingInterval) -> i
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BillingStatus {
-    Free,
-    Active,
-    Expired,
-}
-
-pub struct ResolvedBilling {
-    pub status: BillingStatus,
-    pub plan: &'static str,
-    pub interval: Option<BillingInterval>,
-    pub expires_at: Option<DateTime<Utc>>,
-}
-
 pub fn add_billing_period(from: DateTime<Utc>, interval: BillingInterval) -> DateTime<Utc> {
     match interval {
         BillingInterval::Year => shift_years(from, 1),
         BillingInterval::Month => shift_months(from, 1),
-    }
-}
-
-pub fn subtract_billing_period(from: DateTime<Utc>, interval: BillingInterval) -> DateTime<Utc> {
-    match interval {
-        BillingInterval::Year => shift_years(from, -1),
-        BillingInterval::Month => shift_months(from, -1),
     }
 }
 
@@ -85,230 +60,13 @@ fn shift_months(from: DateTime<Utc>, delta: i32) -> DateTime<Utc> {
         .unwrap_or(from)
 }
 
-/// Prefers a live active subscription row; falls back to the user's
-/// `plan`/`plan_expires_at` columns. Mirrors `resolveBillingState`.
-pub fn resolve_billing_state(
-    active_sub_interval: Option<&str>,
-    active_sub_expires_at: Option<DateTime<Utc>>,
-    user_plan: Option<&str>,
-    user_expires_at: Option<DateTime<Utc>>,
-    now: DateTime<Utc>,
-) -> ResolvedBilling {
-    let sub_live = active_sub_expires_at.is_some_and(|e| e > now);
-    let user_live = user_expires_at.is_some_and(|e| e > now);
-
-    if sub_live {
-        return ResolvedBilling {
-            status: BillingStatus::Active,
-            plan: "pro",
-            interval: Some(BillingInterval::parse_opt(active_sub_interval)),
-            expires_at: active_sub_expires_at,
-        };
-    }
-
-    if user_plan == Some("pro") && user_live {
-        return ResolvedBilling {
-            status: BillingStatus::Active,
-            plan: "pro",
-            interval: Some(BillingInterval::parse_opt(active_sub_interval)),
-            expires_at: user_expires_at,
-        };
-    }
-
-    let expired_at = active_sub_expires_at.or(user_expires_at);
-    if let Some(expired_at) = expired_at {
-        if expired_at <= now {
-            return ResolvedBilling {
-                status: BillingStatus::Expired,
-                plan: "free",
-                interval: active_sub_interval.map(BillingInterval::parse),
-                expires_at: Some(expired_at),
-            };
-        }
-    }
-
-    ResolvedBilling {
-        status: BillingStatus::Free,
-        plan: "free",
-        interval: None,
-        expires_at: user_expires_at,
-    }
-}
-
-pub struct BillingState {
-    pub status: BillingStatus,
-    pub plan: &'static str,
-    pub interval: Option<BillingInterval>,
-    pub lifetime_pro: bool,
-    pub starts_at: Option<DateTime<Utc>>,
-    pub expires_at: Option<DateTime<Utc>>,
-}
-
-#[derive(sqlx::FromRow)]
-struct ActiveSubscriptionRow {
-    interval: String,
-    starts_at: DateTime<Utc>,
-    expires_at: DateTime<Utc>,
-}
-
-#[derive(sqlx::FromRow)]
-struct UserPlanRow {
-    plan: String,
-    plan_expires_at: Option<DateTime<Utc>>,
-}
-
-#[derive(sqlx::FromRow)]
-struct ActiveLifetimePurchaseRow {
-    starts_at: DateTime<Utc>,
-    expires_at: DateTime<Utc>,
-}
-
 pub fn lifetime_expiry() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2100, 1, 1, 0, 0, 0)
         .single()
         .expect("2100-01-01 is a valid UTC timestamp")
 }
 
-/// Looks up the user's current billing state, expiring overdue subscription
-/// rows and syncing the denormalized `users.plan` column as a side effect
-/// (mirrors `getBillingState`).
-pub async fn get_billing_state(db: &PgPool, user_id: &str) -> Result<BillingState, AppError> {
-    let now = Utc::now();
-
-    let latest = sqlx::query_as::<_, ActiveSubscriptionRow>(
-        r#"SELECT id, interval, starts_at, expires_at
-           FROM subscriptions
-           WHERE user_id = $1 AND status = 'active'
-           ORDER BY expires_at DESC
-           LIMIT 1"#,
-    )
-    .bind(user_id)
-    .fetch_optional(db)
-    .await?;
-
-    let user = sqlx::query_as::<_, UserPlanRow>(
-        r#"SELECT plan, plan_expires_at FROM users WHERE id = $1"#,
-    )
-    .bind(user_id)
-    .fetch_optional(db)
-    .await?
-    .ok_or_else(|| AppError::Unauthorized("Sign in to continue.".to_string()))?;
-
-    sqlx::query(
-        r#"UPDATE lifetime_purchases SET status = 'expired', updated_at = now()
-           WHERE user_id = $1 AND status = 'active' AND expires_at <= $2"#,
-    )
-    .bind(user_id)
-    .bind(now)
-    .execute(db)
-    .await?;
-
-    let lifetime = sqlx::query_as::<_, ActiveLifetimePurchaseRow>(
-        r#"SELECT starts_at, expires_at
-           FROM lifetime_purchases
-           WHERE user_id = $1 AND status = 'active' AND expires_at > $2
-           ORDER BY expires_at DESC
-           LIMIT 1"#,
-    )
-    .bind(user_id)
-    .bind(now)
-    .fetch_optional(db)
-    .await?;
-
-    if let Some(lifetime) = lifetime {
-        if latest.as_ref().is_some_and(|s| s.expires_at <= now) {
-            sqlx::query(
-                r#"UPDATE subscriptions SET status = 'expired', updated_at = now()
-                   WHERE user_id = $1 AND status = 'active' AND expires_at <= $2"#,
-            )
-            .bind(user_id)
-            .bind(now)
-            .execute(db)
-            .await?;
-        }
-        if user.plan != "pro"
-            || user.plan_expires_at.map(|e| e.timestamp()) != Some(lifetime.expires_at.timestamp())
-        {
-            sqlx::query(
-                r#"UPDATE users SET plan = 'pro', plan_expires_at = $2, updated_at = now()
-                   WHERE id = $1"#,
-            )
-            .bind(user_id)
-            .bind(lifetime.expires_at)
-            .execute(db)
-            .await?;
-        }
-        return Ok(BillingState {
-            status: BillingStatus::Active,
-            plan: "pro",
-            interval: None,
-            lifetime_pro: true,
-            starts_at: Some(lifetime.starts_at),
-            expires_at: Some(lifetime.expires_at),
-        });
-    }
-
-    let resolved = resolve_billing_state(
-        latest.as_ref().map(|s| s.interval.as_str()),
-        latest.as_ref().map(|s| s.expires_at),
-        Some(user.plan.as_str()),
-        user.plan_expires_at,
-        now,
-    );
-
-    if latest.as_ref().is_some_and(|s| s.expires_at <= now) {
-        sqlx::query(
-            r#"UPDATE subscriptions SET status = 'expired', updated_at = now()
-               WHERE user_id = $1 AND status = 'active' AND expires_at <= $2"#,
-        )
-        .bind(user_id)
-        .bind(now)
-        .execute(db)
-        .await?;
-    }
-
-    let starts_at = latest.as_ref().map(|s| s.starts_at).or_else(|| {
-        resolved
-            .expires_at
-            .zip(resolved.interval)
-            .map(|(expires_at, interval)| subtract_billing_period(expires_at, interval))
-    });
-
-    let same_expiry = user.plan_expires_at.map(|e| e.timestamp())
-        == resolved
-            .expires_at
-            .map(|e| e.timestamp())
-            .or(user.plan_expires_at.map(|e| e.timestamp()));
-    if resolved.plan == "pro" && (user.plan != "pro" || !same_expiry) {
-        sqlx::query(
-            r#"UPDATE users SET plan = 'pro', plan_expires_at = $2, updated_at = now() WHERE id = $1"#,
-        )
-        .bind(user_id)
-        .bind(resolved.expires_at)
-        .execute(db)
-        .await?;
-    } else if resolved.plan == "free" && user.plan == "pro" {
-        let expires_at = resolved.expires_at.or(user.plan_expires_at);
-        sqlx::query(
-            r#"UPDATE users SET plan = 'free', plan_expires_at = $2, updated_at = now() WHERE id = $1"#,
-        )
-        .bind(user_id)
-        .bind(expires_at)
-        .execute(db)
-        .await?;
-    }
-
-    Ok(BillingState {
-        status: resolved.status,
-        plan: resolved.plan,
-        interval: resolved.interval,
-        lifetime_pro: false,
-        starts_at,
-        expires_at: resolved.expires_at,
-    })
-}
-
-fn invoice_number(paid_at: DateTime<Utc>, unique: &str) -> String {
+pub(crate) fn invoice_number(paid_at: DateTime<Utc>, unique: &str) -> String {
     let suffix: String = unique
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())

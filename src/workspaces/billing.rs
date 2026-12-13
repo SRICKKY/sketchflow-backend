@@ -48,6 +48,216 @@ pub trait SeatBilling: Send + Sync {
 
     /// Removes a scheduled cancellation.
     fn resume<'a>(&'a self, subscription_id: &'a str) -> BoxFuture<'a, AppResult<()>>;
+
+    /// What changing the subscription to `seats` seats would cost, without
+    /// changing it.
+    fn preview_seats<'a>(
+        &'a self,
+        subscription_id: &'a str,
+        interval: BillingInterval,
+        seats: i64,
+    ) -> BoxFuture<'a, AppResult<SeatCosts>>;
+
+    /// The subscription's price per seat and next charge.
+    fn billing_summary<'a>(
+        &'a self,
+        subscription_id: &'a str,
+    ) -> BoxFuture<'a, AppResult<SeatCosts>>;
+
+    /// The subscription a paid checkout created, as Paddle reports it now.
+    /// `None` while the payment is still processing.
+    fn checkout_subscription<'a>(
+        &'a self,
+        transaction_id: &'a str,
+    ) -> BoxFuture<'a, AppResult<Option<CheckoutSubscription>>>;
+}
+
+/// Money for a seat count, in minor units of `currency` (cents for USD).
+/// For a preview, `charge_now_minor` is the prorated charge for the change;
+/// for a summary it is 0.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeatCosts {
+    pub currency: String,
+    pub interval: Option<BillingInterval>,
+    /// Price of one seat for one period, before tax.
+    pub price_per_seat_minor: i64,
+    pub seats: i64,
+    pub charge_now_minor: i64,
+    /// The next renewal for all `seats`, tax included.
+    pub next_charge_minor: i64,
+    pub next_billed_at: Option<DateTime<Utc>>,
+}
+
+fn minor(value: Option<&Value>) -> i64 {
+    value
+        .and_then(Value::as_str)
+        .and_then(|amount| amount.parse::<i64>().ok())
+        .unwrap_or(0)
+}
+
+/// Reads a Paddle subscription, or a subscription preview, into seat costs.
+pub fn parse_seat_costs(data: &Value) -> SeatCosts {
+    let seats = data
+        .get("items")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.get("quantity").and_then(Value::as_i64))
+                .sum::<i64>()
+        })
+        .unwrap_or(0);
+    let next_totals = data
+        .pointer("/recurring_transaction_details/totals")
+        .or_else(|| data.pointer("/next_transaction/details/totals"));
+    SeatCosts {
+        currency: data
+            .get("currency_code")
+            .and_then(Value::as_str)
+            .unwrap_or("USD")
+            .to_string(),
+        interval: parse_interval(data),
+        price_per_seat_minor: minor(data.pointer("/items/0/price/unit_price/amount")),
+        seats,
+        charge_now_minor: minor(data.pointer("/immediate_transaction/details/totals/grand_total")),
+        next_charge_minor: minor(next_totals.and_then(|totals| totals.get("grand_total"))),
+        next_billed_at: parse_time(data.get("next_billed_at")),
+    }
+}
+
+/// A paid checkout: the workspace it was bought for and Paddle's
+/// subscription object.
+#[derive(Debug, Clone)]
+pub struct CheckoutSubscription {
+    pub workspace_id: Option<String>,
+    pub subscription: Value,
+    /// Paddle's transaction object, recorded as the first invoice.
+    pub transaction: Value,
+}
+
+/// Records a paid workspace transaction (the first payment or a renewal) as
+/// an invoice for the workspace owner, who pays. Once per transaction.
+/// Returns the owner's id when a new invoice was written.
+pub async fn record_workspace_invoice(
+    db: &PgPool,
+    transaction: &Value,
+) -> AppResult<Option<String>> {
+    let Some(transaction_id) = transaction
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| id.starts_with("txn_"))
+    else {
+        return Ok(None);
+    };
+    if !matches!(
+        transaction.get("status").and_then(Value::as_str),
+        Some("paid") | Some("completed")
+    ) {
+        return Ok(None);
+    }
+    let workspace_id = transaction
+        .pointer("/custom_data/sketchflow_workspace_id")
+        .and_then(Value::as_str);
+    let subscription_id = transaction.get("subscription_id").and_then(Value::as_str);
+    let owner: Option<String> = sqlx::query_scalar(
+        "SELECT owner_id FROM workspaces
+         WHERE id = $1 OR ($2::text IS NOT NULL AND paddle_subscription_id = $2)
+         ORDER BY (id = $1) DESC LIMIT 1",
+    )
+    .bind(workspace_id.unwrap_or(""))
+    .bind(subscription_id)
+    .fetch_optional(db)
+    .await?;
+    let Some(owner) = owner else {
+        return Ok(None);
+    };
+    let amount_minor = transaction
+        .pointer("/details/totals/grand_total")
+        .and_then(Value::as_str)
+        .and_then(|amount| amount.parse::<i32>().ok())
+        .unwrap_or(0);
+    let currency = transaction
+        .get("currency_code")
+        .and_then(Value::as_str)
+        .unwrap_or("USD");
+    let paid_at = parse_time(transaction.get("billed_at"))
+        .or_else(|| parse_time(transaction.get("updated_at")))
+        .unwrap_or_else(Utc::now);
+    let period_start =
+        parse_time(transaction.pointer("/billing_period/starts_at")).unwrap_or(paid_at);
+    let period_end =
+        parse_time(transaction.pointer("/billing_period/ends_at")).unwrap_or(period_start);
+    let interval = match transaction
+        .pointer("/items/0/price/billing_cycle/interval")
+        .and_then(Value::as_str)
+    {
+        Some("year") => "year",
+        _ => "month",
+    };
+    let inserted = sqlx::query(
+        "INSERT INTO invoices
+           (id, user_id, subscription_id, number, interval, amount_minor, currency, status,
+            paid_at, period_start, period_end, gateway_order_id, gateway_payment_id)
+         VALUES ($1, $2, NULL, $3, $4, $5, $6, 'paid', $7, $8, $9, $10, $11)
+         ON CONFLICT (gateway_payment_id) DO NOTHING",
+    )
+    .bind(cuid2::create_id())
+    .bind(&owner)
+    .bind(legacy::invoice_number(paid_at, transaction_id))
+    .bind(interval)
+    .bind(amount_minor)
+    .bind(currency)
+    .bind(paid_at)
+    .bind(period_start)
+    .bind(period_end)
+    .bind(subscription_id)
+    .bind(transaction_id)
+    .execute(db)
+    .await?
+    .rows_affected();
+    Ok((inserted > 0).then_some(owner))
+}
+
+/// Turns a paid checkout into the same change a `subscription.activated`
+/// webhook makes, so a workspace becomes Pro right after payment even when
+/// the webhook is late or can't arrive (local development).
+pub async fn apply_checkout_subscription(
+    db: &PgPool,
+    workspace_id: &str,
+    checkout: CheckoutSubscription,
+) -> AppResult<WebhookOutcome> {
+    if checkout.workspace_id.as_deref() != Some(workspace_id) {
+        return Err(AppError::Forbidden(
+            "This payment was made for a different workspace.".into(),
+        ));
+    }
+    let mut data = checkout.subscription;
+    let subscription_id = data
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| id.starts_with("sub_"))
+        .ok_or_else(|| AppError::Gateway(502, "Paddle returned an invalid subscription.".into()))?
+        .to_string();
+    let updated_at = data
+        .get("updated_at")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if let Some(object) = data.as_object_mut() {
+        let custom = object.entry("custom_data").or_insert_with(|| json!({}));
+        if !custom.is_object() {
+            *custom = json!({});
+        }
+        custom["sketchflow_workspace_id"] = json!(workspace_id);
+    }
+    let event = json!({
+        "event_id": format!("checkout-confirm:{subscription_id}:{updated_at}"),
+        "event_type": "subscription.activated",
+        "occurred_at": if updated_at.is_empty() { Value::Null } else { json!(updated_at) },
+        "data": data,
+    });
+    handle_webhook_event(db, &event).await
 }
 
 fn legacy_interval(interval: BillingInterval) -> legacy::BillingInterval {
@@ -85,6 +295,32 @@ impl SeatBilling for PaddleSeatBilling {
                 "PADDLE_CLIENT_TOKEN",
             )?;
             let price_id = paddle::configured_price_id(config, legacy_interval(interval))?;
+            // A one-time price would take the payment but start no
+            // subscription, so refuse before the customer pays.
+            let price = paddle::paddle_request(
+                config,
+                &format!("/prices/{price_id}"),
+                reqwest::Method::GET,
+                None,
+                None,
+            )
+            .await?;
+            if price
+                .pointer("/data/billing_cycle")
+                .is_none_or(Value::is_null)
+            {
+                tracing::error!(
+                    subsystem = "billing",
+                    event = "paddle_price_not_recurring",
+                    price_id,
+                    "Workspace checkout refused: PADDLE_PRICE_ID_MONTHLY and \
+                     PADDLE_PRICE_ID_YEARLY must be recurring Paddle prices"
+                );
+                return Err(AppError::Gateway(
+                    503,
+                    "Checkout isn't available right now. Please try again later.".into(),
+                ));
+            }
             let body = json!({
                 "collection_mode": "automatic",
                 "currency_code": "USD",
@@ -139,6 +375,54 @@ impl SeatBilling for PaddleSeatBilling {
         })
     }
 
+    fn preview_seats<'a>(
+        &'a self,
+        subscription_id: &'a str,
+        interval: BillingInterval,
+        seats: i64,
+    ) -> BoxFuture<'a, AppResult<SeatCosts>> {
+        Box::pin(async move {
+            let config = &*self.config;
+            let price_id = paddle::configured_price_id(config, legacy_interval(interval))?;
+            let preview = paddle::paddle_request(
+                config,
+                &subscription_path(subscription_id, "/preview")?,
+                reqwest::Method::PATCH,
+                Some(json!({
+                    "items": [{ "price_id": price_id, "quantity": seats.max(1) }],
+                    "proration_billing_mode": "prorated_immediately",
+                })),
+                None,
+            )
+            .await?;
+            Ok(parse_seat_costs(
+                preview.get("data").unwrap_or(&Value::Null),
+            ))
+        })
+    }
+
+    fn billing_summary<'a>(
+        &'a self,
+        subscription_id: &'a str,
+    ) -> BoxFuture<'a, AppResult<SeatCosts>> {
+        Box::pin(async move {
+            let subscription = paddle::paddle_request(
+                &self.config,
+                &subscription_path(
+                    subscription_id,
+                    "?include=next_transaction,recurring_transaction_details",
+                )?,
+                reqwest::Method::GET,
+                None,
+                None,
+            )
+            .await?;
+            let mut costs = parse_seat_costs(subscription.get("data").unwrap_or(&Value::Null));
+            costs.charge_now_minor = 0;
+            Ok(costs)
+        })
+    }
+
     fn cancel_at_period_end<'a>(
         &'a self,
         subscription_id: &'a str,
@@ -167,6 +451,65 @@ impl SeatBilling for PaddleSeatBilling {
             )
             .await?;
             Ok(())
+        })
+    }
+
+    fn checkout_subscription<'a>(
+        &'a self,
+        transaction_id: &'a str,
+    ) -> BoxFuture<'a, AppResult<Option<CheckoutSubscription>>> {
+        Box::pin(async move {
+            if !transaction_id.starts_with("txn_") || !paddle::valid_path_id(transaction_id) {
+                return Err(AppError::BadRequest("Invalid Paddle transaction.".into()));
+            }
+            let transaction = paddle::paddle_request(
+                &self.config,
+                &format!("/transactions/{transaction_id}"),
+                reqwest::Method::GET,
+                None,
+                None,
+            )
+            .await?;
+            let data = transaction.get("data").cloned().unwrap_or(Value::Null);
+            let paid = matches!(
+                data.get("status").and_then(Value::as_str),
+                Some("paid") | Some("completed")
+            );
+            if !paid {
+                return Ok(None);
+            }
+            let Some(subscription_id) = data.get("subscription_id").and_then(Value::as_str) else {
+                // Paddle only starts a subscription for recurring prices.
+                tracing::error!(
+                    subsystem = "billing",
+                    event = "paddle_checkout_without_subscription",
+                    transaction_id,
+                    "Paddle took a workspace payment but started no subscription: \
+                     PADDLE_PRICE_ID_MONTHLY and PADDLE_PRICE_ID_YEARLY must be recurring prices"
+                );
+                return Err(AppError::Gateway(
+                    502,
+                    "Your payment went through, but we couldn't start the subscription. \
+                     Please contact support."
+                        .into(),
+                ));
+            };
+            let subscription = paddle::paddle_request(
+                &self.config,
+                &subscription_path(subscription_id, "")?,
+                reqwest::Method::GET,
+                None,
+                None,
+            )
+            .await?;
+            Ok(Some(CheckoutSubscription {
+                workspace_id: data
+                    .pointer("/custom_data/sketchflow_workspace_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                subscription: subscription.get("data").cloned().unwrap_or(Value::Null),
+                transaction: data,
+            }))
         })
     }
 }
@@ -447,6 +790,38 @@ pub async fn handle_webhook_event(db: &PgPool, event: &Value) -> AppResult<Webho
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_seat_costs_from_a_paddle_subscription_preview() {
+        // Shape of PATCH /subscriptions/{id}/preview going from 2 to 3 seats.
+        let preview = json!({
+            "currency_code": "USD",
+            "next_billed_at": "2027-01-13T14:24:53.650183Z",
+            "billing_cycle": { "frequency": 1, "interval": "month" },
+            "items": [{ "quantity": 3, "price": { "unit_price": { "amount": "500", "currency_code": "USD" } } }],
+            "immediate_transaction": { "details": { "totals": { "subtotal": "500", "grand_total": "590" } } },
+            "next_transaction": { "details": { "totals": { "subtotal": "1500", "grand_total": "1770" } } },
+            "recurring_transaction_details": { "totals": { "subtotal": "1500", "grand_total": "1770" } }
+        });
+        let costs = parse_seat_costs(&preview);
+        assert_eq!(costs.currency, "USD");
+        assert_eq!(costs.interval, Some(BillingInterval::Month));
+        assert_eq!(costs.price_per_seat_minor, 500);
+        assert_eq!(costs.seats, 3);
+        assert_eq!(costs.charge_now_minor, 590);
+        assert_eq!(costs.next_charge_minor, 1770);
+        assert!(costs.next_billed_at.is_some());
+
+        // A plain subscription has no immediate charge.
+        let summary = parse_seat_costs(&json!({
+            "items": [{ "quantity": 2, "price": { "unit_price": { "amount": "5000" } } }],
+            "billing_cycle": { "interval": "year" },
+            "next_transaction": { "details": { "totals": { "subtotal": "10000", "grand_total": "11800" } } }
+        }));
+        assert_eq!(summary.charge_now_minor, 0);
+        assert_eq!(summary.next_charge_minor, 11800);
+        assert_eq!(summary.interval, Some(BillingInterval::Year));
+    }
 
     #[test]
     fn reads_a_paddle_subscription() {

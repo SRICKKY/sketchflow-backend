@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use super::{
-    billing::{PaddleCheckout, SeatBilling},
+    billing::{CheckoutSubscription, PaddleCheckout, SeatBilling, SeatCosts},
     notifier::Mailer,
     BillingInterval, BoxFuture,
 };
@@ -14,6 +14,8 @@ use crate::{email::Email, error::AppResult};
 pub struct RecordingSeatBilling {
     pub quantities: Arc<Mutex<Vec<(String, i64)>>>,
     pub canceled: Arc<Mutex<Vec<String>>>,
+    /// What `checkout_subscription` reports: `None` until a test "pays".
+    pub paid_checkout: Arc<Mutex<Option<CheckoutSubscription>>>,
 }
 
 impl SeatBilling for RecordingSeatBilling {
@@ -65,6 +67,39 @@ impl SeatBilling for RecordingSeatBilling {
 
     fn resume<'a>(&'a self, _subscription_id: &'a str) -> BoxFuture<'a, AppResult<()>> {
         Box::pin(async move { Ok(()) })
+    }
+
+    fn preview_seats<'a>(
+        &'a self,
+        _subscription_id: &'a str,
+        interval: BillingInterval,
+        seats: i64,
+    ) -> BoxFuture<'a, AppResult<SeatCosts>> {
+        Box::pin(async move {
+            Ok(SeatCosts {
+                currency: "USD".into(),
+                interval: Some(interval),
+                price_per_seat_minor: 500,
+                seats,
+                charge_now_minor: 500,
+                next_charge_minor: 500 * seats,
+                next_billed_at: None,
+            })
+        })
+    }
+
+    fn billing_summary<'a>(
+        &'a self,
+        _subscription_id: &'a str,
+    ) -> BoxFuture<'a, AppResult<SeatCosts>> {
+        Box::pin(async move { Ok(SeatCosts::default()) })
+    }
+
+    fn checkout_subscription<'a>(
+        &'a self,
+        _transaction_id: &'a str,
+    ) -> BoxFuture<'a, AppResult<Option<CheckoutSubscription>>> {
+        Box::pin(async move { Ok(self.paid_checkout.lock().unwrap().clone()) })
     }
 }
 

@@ -161,7 +161,7 @@ For end-to-end local payment testing, see
 | Area | Routes |
 |---|---|
 | Auth | `POST /api/auth/register`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/session` |
-| Billing | `POST /api/workspaces/{id}/billing/checkout`, `/cancel`, `/resume`, `POST /api/webhooks/paddle` (also accepted at `/api/paddle/webhook`), `GET /api/billing/overview`, invoices |
+| Billing | `POST /api/workspaces/{id}/billing/checkout`, `/confirm`, `/cancel`, `/resume`, `GET .../billing/summary`, `GET .../billing/seat-preview`, `POST /api/webhooks/paddle` (also accepted at `/api/paddle/webhook`), `GET /api/billing/overview`, invoices |
 | Profile | `POST /api/profile/avatar`, `DELETE /api/profile/avatar` |
 | Uploads | `POST /api/uploads/presign`, `POST /api/uploads/{assetId}/complete`, `POST /api/uploads/{assetId}/abort`, `GET /api/uploads/{assetId}` |
 | Notifications | `GET /api/notifications`, `GET /api/notifications/unread-count`, `PATCH /api/notifications/{notificationId}`, `POST /api/notifications/read-all` |
@@ -355,7 +355,10 @@ which returns `transactionId`, `clientToken`, and `environment` for Paddle.js.
 Paddle's subscription webhooks (`POST /api/webhooks/paddle`) switch Pro on and
 off; seat changes update the subscription quantity with proration. Configure
 the Paddle environment, API key, client token, webhook secret, and the per-seat
-monthly and yearly price IDs with `PADDLE_*` variables. See
+monthly and yearly price IDs with `PADDLE_*` variables. Both prices must be
+**recurring** Paddle prices (billed monthly and yearly); checkout refuses a
+one-time price, because it would take the payment without starting a
+subscription. See
 `docs/dashboard-api.md` for the workspace and billing endpoints.
 
 Cashfree payment endpoints are intentionally not implemented in this backend.

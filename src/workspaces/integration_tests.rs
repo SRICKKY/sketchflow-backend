@@ -16,7 +16,10 @@ use sqlx::{
 };
 
 use super::{
-    billing::handle_webhook_event,
+    billing::{
+        apply_checkout_subscription, handle_webhook_event, record_workspace_invoice,
+        CheckoutSubscription,
+    },
     context::WorkspaceContext,
     load_workspace,
     notifier::{run_billing_notifications, send_billing_email},
@@ -481,4 +484,89 @@ async fn invitations_name_a_personal_workspace_after_its_owner() {
     );
     // Named workspaces keep their own name.
     assert_eq!(display_name(&db, "acme").await.unwrap(), "acme");
+}
+
+#[tokio::test]
+#[ignore = "requires explicit loopback DASHBOARD_TEST_DATABASE_URL ending in _test"]
+async fn a_confirmed_checkout_makes_the_workspace_pro_without_a_webhook() {
+    let db = test_db().await;
+    user(&db, "pat").await;
+    personal_workspace(&db, "pat", false).await;
+    let paid = |workspace: &str| CheckoutSubscription {
+        workspace_id: Some(workspace.to_string()),
+        subscription: json!({
+            "id": "sub_paid",
+            "status": "active",
+            "customer_id": "ctm_pat",
+            "updated_at": Utc::now().to_rfc3339(),
+            "items": [{ "quantity": 1, "price": { "billing_cycle": { "interval": "month" } } }],
+            "current_billing_period": { "ends_at": (Utc::now() + Duration::days(30)).to_rfc3339() }
+        }),
+        transaction: json!({}),
+    };
+
+    // A payment made for another workspace can't be applied here.
+    assert!(matches!(
+        apply_checkout_subscription(&db, "pwpat", paid("someone-else")).await,
+        Err(AppError::Forbidden(_))
+    ));
+    assert!(!load_workspace(&db, "pwpat").await.unwrap().is_pro());
+
+    apply_checkout_subscription(&db, "pwpat", paid("pwpat"))
+        .await
+        .unwrap();
+    let workspace = load_workspace(&db, "pwpat").await.unwrap();
+    assert!(workspace.is_pro());
+    assert_eq!(
+        workspace.paddle_subscription_id.as_deref(),
+        Some("sub_paid")
+    );
+
+    // Confirming again (the UI polls) is a no-op.
+    apply_checkout_subscription(&db, "pwpat", paid("pwpat"))
+        .await
+        .unwrap();
+    assert!(load_workspace(&db, "pwpat").await.unwrap().is_pro());
+}
+
+#[tokio::test]
+#[ignore = "requires explicit loopback DASHBOARD_TEST_DATABASE_URL ending in _test"]
+async fn paid_workspace_transactions_become_one_invoice_each_for_the_owner() {
+    let db = test_db().await;
+    user(&db, "pia").await;
+    personal_workspace(&db, "pia", false).await;
+    let transaction = json!({
+        "id": "txn_first",
+        "status": "completed",
+        "subscription_id": "sub_pia",
+        "currency_code": "USD",
+        "billed_at": "2026-12-13T08:54:00Z",
+        "custom_data": { "sketchflow_workspace_id": "pwpia" },
+        "details": { "totals": { "grand_total": "590" } },
+        "billing_period": { "starts_at": "2026-12-13T08:54:00Z", "ends_at": "2027-01-13T08:54:00Z" },
+        "items": [{ "price": { "billing_cycle": { "interval": "month" } } }]
+    });
+    assert_eq!(
+        record_workspace_invoice(&db, &transaction)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("pia")
+    );
+    // The webhook and the confirm step may both report it: still one invoice.
+    assert_eq!(
+        record_workspace_invoice(&db, &transaction).await.unwrap(),
+        None
+    );
+    let invoices =
+        crate::billing::list_invoices_for_user(&db, &crate::config::AppConfig::from_env(), "pia")
+            .await
+            .unwrap();
+    assert_eq!(invoices.len(), 1);
+    assert_eq!(invoices[0].amount_minor, 590);
+    assert_eq!(invoices[0].interval, "month");
+    // An unpaid transaction is not an invoice.
+    let draft = json!({ "id": "txn_draft", "status": "draft",
+                        "custom_data": { "sketchflow_workspace_id": "pwpia" } });
+    assert_eq!(record_workspace_invoice(&db, &draft).await.unwrap(), None);
 }

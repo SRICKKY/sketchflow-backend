@@ -54,6 +54,15 @@ pub fn router() -> Router<AppState> {
             post(select_active_boards),
         )
         .route("/api/workspaces/{id}/billing/checkout", post(checkout))
+        .route("/api/workspaces/{id}/billing/summary", get(billing_summary))
+        .route(
+            "/api/workspaces/{id}/billing/seat-preview",
+            get(seat_preview),
+        )
+        .route(
+            "/api/workspaces/{id}/billing/confirm",
+            post(confirm_checkout),
+        )
         .route("/api/workspaces/{id}/billing/cancel", post(cancel))
         .route("/api/workspaces/{id}/billing/resume", post(resume))
         .route("/api/invitations/{token}", get(preview_invitation))
@@ -568,6 +577,139 @@ async fn checkout(
             .create_checkout(&workspace_id, input.interval, seats, &user.email)
             .await?,
     ))
+}
+
+/// The workspace's subscription, for an admin: Pro with a Paddle
+/// subscription, or `None` on Free.
+async fn admin_subscription(
+    state: &AppState,
+    cookies: &Cookies,
+    workspace_id: &str,
+) -> AppResult<Option<(Workspace, String, BillingInterval)>> {
+    let user = session::require_current_user(cookies, state).await?;
+    require_member(&state.db, workspace_id, &user.id, WorkspaceRole::Admin).await?;
+    let workspace = load_workspace(&state.db, workspace_id).await?;
+    if !workspace.is_pro() {
+        return Ok(None);
+    }
+    match (
+        workspace.paddle_subscription_id.clone(),
+        workspace.billing_interval,
+    ) {
+        (Some(subscription), Some(interval)) => Ok(Some((workspace, subscription, interval))),
+        _ => Ok(None),
+    }
+}
+
+/// Price per seat and the next renewal, for the Members & Teams card.
+/// Free workspaces have no charges: every amount is 0.
+async fn billing_summary(
+    State(state): State<AppState>,
+    cookies: Cookies,
+    Path(workspace_id): Path<String>,
+) -> AppResult<Json<workspaces::billing::SeatCosts>> {
+    let Some((workspace, subscription, _)) =
+        admin_subscription(&state, &cookies, &workspace_id).await?
+    else {
+        return Ok(Json(workspaces::billing::SeatCosts::default()));
+    };
+    let mut costs = state.seat_billing.billing_summary(&subscription).await?;
+    if costs.seats == 0 {
+        costs.seats = i64::from(workspace.seat_limit);
+    }
+    Ok(Json(costs))
+}
+
+/// What inviting one more Member or Admin would cost: the prorated charge
+/// now and the next renewal with the extra seat. Nothing is changed.
+/// Guests are free, so the UI doesn't ask for them.
+async fn seat_preview(
+    State(state): State<AppState>,
+    cookies: Cookies,
+    Path(workspace_id): Path<String>,
+) -> AppResult<Json<workspaces::billing::SeatCosts>> {
+    let Some((workspace, subscription, interval)) =
+        admin_subscription(&state, &cookies, &workspace_id).await?
+    else {
+        return Ok(Json(workspaces::billing::SeatCosts::default()));
+    };
+    let mut tx = state.db.begin().await?;
+    let seats_after = lifecycle::billable_seat_count(&mut tx, &workspace_id)
+        .await?
+        .max(1)
+        + 1;
+    tx.commit().await?;
+    if seats_after <= i64::from(workspace.seat_limit) {
+        // A seat is already paid for and unused: no charge.
+        let mut costs = state.seat_billing.billing_summary(&subscription).await?;
+        costs.charge_now_minor = 0;
+        return Ok(Json(costs));
+    }
+    Ok(Json(
+        state
+            .seat_billing
+            .preview_seats(&subscription, interval, seats_after)
+            .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ConfirmInput {
+    transaction_id: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConfirmResponse {
+    is_pro: bool,
+}
+
+/// Called by the UI right after Paddle's checkout completes. Asks Paddle
+/// whether the transaction is paid and, once it is, applies the new
+/// subscription without waiting for the webhook. Safe to call repeatedly.
+async fn confirm_checkout(
+    State(state): State<AppState>,
+    cookies: Cookies,
+    Path(workspace_id): Path<String>,
+    AppJson(input): AppJson<ConfirmInput>,
+) -> AppResult<Json<ConfirmResponse>> {
+    let user = session::require_current_user(&cookies, &state).await?;
+    require_member(&state.db, &workspace_id, &user.id, WorkspaceRole::Owner).await?;
+    let already_pro = load_workspace(&state.db, &workspace_id).await?.is_pro();
+    let Some(paid) = state
+        .seat_billing
+        .checkout_subscription(input.transaction_id.trim())
+        .await?
+    else {
+        return Ok(Json(ConfirmResponse {
+            is_pro: already_pro,
+        }));
+    };
+    if paid.workspace_id.as_deref() != Some(workspace_id.as_str()) {
+        return Err(AppError::Forbidden(
+            "This payment was made for a different workspace.".into(),
+        ));
+    }
+    if let Some(owner) =
+        workspaces::billing::record_workspace_invoice(&state.db, &paid.transaction).await?
+    {
+        crate::routes::billing::forget_invoices(&state, &owner).await;
+    }
+    if already_pro {
+        return Ok(Json(ConfirmResponse { is_pro: true }));
+    }
+    let outcome =
+        workspaces::billing::apply_checkout_subscription(&state.db, &workspace_id, paid).await?;
+    workspaces::notifier::send_in_background(
+        state.db.clone(),
+        state.mailer.clone(),
+        state.config.frontend_base_url.clone(),
+        outcome.emails,
+    );
+    Ok(Json(ConfirmResponse {
+        is_pro: load_workspace(&state.db, &workspace_id).await?.is_pro(),
+    }))
 }
 
 async fn owner_subscription(
