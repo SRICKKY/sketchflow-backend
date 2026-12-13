@@ -11,4 +11,5 @@ pub mod notifications;
 pub mod password_reset;
 pub mod profile;
 pub mod public_links;
+pub mod slide_templates;
 pub mod uploads;
