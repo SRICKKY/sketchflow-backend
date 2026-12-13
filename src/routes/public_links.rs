@@ -83,11 +83,10 @@ async fn enable_public_link(
     Path(board_id): Path<String>,
 ) -> AppResult<Response> {
     let access = require_owner(&state, &cookies, &board_id).await?;
-    if !store::owner_is_pro(&state.db, &access.owner_id).await? {
-        return Err(AppError::Forbidden(
-            "Public sharing requires an active Pro plan.".into(),
-        ));
-    }
+    crate::workspaces::require_feature(
+        store::board_is_pro(&state.db, &board_id).await?,
+        crate::workspaces::Feature::PublicLinks,
+    )?;
 
     let nonce = nanoid::nanoid!(32);
     sqlx::query(
@@ -218,7 +217,8 @@ async fn get_public_board(
     if !verify_public_token(&state, &board_id, &link.2, &token) {
         return Err(AppError::NotFound("Public board not found.".into()));
     }
-    if authz::is_expired_owner_board_locked(&state.db, &board_id, &link.3).await? {
+    // Public links are a Pro feature: they stop working on Free.
+    if !crate::workspaces::board_is_pro(&state.db, &board_id).await? {
         return Err(AppError::NotFound("Public board not found.".into()));
     }
 
@@ -318,7 +318,7 @@ async fn get_public_asset(
     if !verify_public_token(&state, &board_id, &link.0, &token) {
         return Err(AppError::NotFound("Public board not found.".into()));
     }
-    if authz::is_expired_owner_board_locked(&state.db, &board_id, &link.1).await? {
+    if !crate::workspaces::board_is_pro(&state.db, &board_id).await? {
         return Err(AppError::NotFound("Public board not found.".into()));
     }
     let referenced = sqlx::query_scalar::<_, bool>(

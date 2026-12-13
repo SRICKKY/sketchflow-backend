@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use super::{fonts, labels, rough, McpPrincipal};
 use crate::{
     assets,
-    authz::{self, BoardRole},
+    authz::BoardRole,
     error::{AppError, AppResult},
     routes::collaboration,
     state::AppState,
@@ -1194,7 +1194,7 @@ pub(super) async fn render_board(
     principal: &McpPrincipal,
     input: RenderBoardInput,
 ) -> AppResult<Rendered> {
-    authz::require_board_role(
+    crate::routes::mcp::require_ai_board_role(
         &app.db,
         &input.board_id,
         &principal.user_id,

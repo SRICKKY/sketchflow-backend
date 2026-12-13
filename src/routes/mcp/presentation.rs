@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 
 use super::{require_mcp_write_access, validate_geometry, McpPrincipal};
 use crate::{
-    authz::{self, BoardRole},
+    authz::BoardRole,
     editor::{schema, store},
     error::{AppError, AppResult},
     routes::collaboration,
@@ -239,7 +239,7 @@ pub(super) async fn get_presentation(
     principal: &McpPrincipal,
     input: GetPresentationInput,
 ) -> AppResult<Value> {
-    authz::require_board_role(
+    crate::routes::mcp::require_ai_board_role(
         &app.db,
         &input.board_id,
         &principal.user_id,

@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Transaction};
 
 use crate::{
-    billing::{self, limits, BillingStatus},
+    billing::limits,
     error::{AppError, AppResult},
     routes::collaboration::ElementBatch,
 };
@@ -19,7 +19,8 @@ use crate::{
 /// Operations older than this are pruned; stale bases beyond it must resync.
 pub const OPERATION_RETENTION: i64 = 1_000;
 pub const AUTO_VERSION_INTERVAL_SECS: i64 = 10 * 60;
-pub const FREE_MAX_VERSIONS: i64 = 10;
+/// Version history is a Pro feature; Free workspaces keep none.
+pub const FREE_MAX_VERSIONS: i64 = 0;
 pub const PRO_MAX_VERSIONS: i64 = 50;
 
 pub type Tx<'a> = Transaction<'a, Postgres>;
@@ -54,12 +55,21 @@ pub fn version_cap(is_pro: bool) -> i64 {
     }
 }
 
-pub async fn owner_is_pro(db: &PgPool, owner_id: &str) -> AppResult<bool> {
-    user_is_pro(db, owner_id).await
+/// Whether the board's workspace is on Pro.
+pub async fn board_is_pro(db: &PgPool, board_id: &str) -> AppResult<bool> {
+    crate::workspaces::board_is_pro(db, board_id).await
 }
 
-pub async fn user_is_pro(db: &PgPool, user_id: &str) -> AppResult<bool> {
-    Ok(billing::get_billing_state(db, user_id).await?.status == BillingStatus::Active)
+/// Whether the user has an active seat in at least one Pro workspace.
+pub async fn user_has_pro_workspace(db: &PgPool, user_id: &str) -> AppResult<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM workspace_members m JOIN workspaces w ON w.id=m.workspace_id
+                       WHERE m.user_id=$1 AND m.seat_status='ACTIVE' AND w.plan_tier='PRO'
+                         AND w.billing_status<>'CANCELED')",
+    )
+    .bind(user_id)
+    .fetch_one(db)
+    .await?)
 }
 
 /// Validates the idempotency key shared by WebSocket and REST writers.
@@ -220,9 +230,9 @@ async fn board_owner(tx: &mut Tx<'_>, board_id: &str) -> AppResult<String> {
         .ok_or_else(|| AppError::NotFound("Board not found".into()))
 }
 
-/// Mirrors `assertImageCountAllowed` using the board owner's plan.
-pub async fn assert_image_count(db: &PgPool, owner_id: &str, count: i64) -> AppResult<()> {
-    let is_pro = owner_is_pro(db, owner_id).await?;
+/// Mirrors `assertImageCountAllowed` using the plan of the board's workspace.
+pub async fn assert_image_count(db: &PgPool, board_id: &str, count: i64) -> AppResult<()> {
+    let is_pro = board_is_pro(db, board_id).await?;
     let cap = limits::image_count_cap(is_pro);
     if count > cap {
         return Err(AppError::Forbidden(if is_pro {
@@ -336,7 +346,7 @@ pub async fn apply_patch(
         .iter()
         .any(|element| element["type"] == "image")
     {
-        let owner_id = board_owner(&mut tx, board_id).await?;
+        board_owner(&mut tx, board_id).await?;
         let mut ids: HashSet<String> = sqlx::query_scalar(
             "SELECT element_id FROM board_elements WHERE board_id = $1 AND type = 'image'",
         )
@@ -356,7 +366,7 @@ pub async fn apply_patch(
                 ids.remove(&id);
             }
         }
-        assert_image_count(db, &owner_id, ids.len() as i64).await?;
+        assert_image_count(db, board_id, ids.len() as i64).await?;
     }
 
     let stored = payload(client_operation_id, &batch, base_revision, Some(hash))?;
@@ -441,12 +451,12 @@ pub async fn replace_elements(
             ));
         }
     }
-    let owner_id = board_owner(tx, board_id).await?;
+    board_owner(tx, board_id).await?;
     let images = elements
         .iter()
         .filter(|element| element["type"] == "image")
         .count();
-    assert_image_count(db, &owner_id, images as i64).await?;
+    assert_image_count(db, board_id, images as i64).await?;
 
     let existing: Vec<String> =
         sqlx::query_scalar("SELECT element_id FROM board_elements WHERE board_id = $1")
@@ -622,8 +632,7 @@ pub async fn snapshot_board(
     .bind(Value::Array(elements))
     .execute(&mut **tx)
     .await?;
-    let owner_id = board_owner(tx, board_id).await?;
-    let cap = version_cap(owner_is_pro(db, &owner_id).await?) as usize;
+    let cap = version_cap(board_is_pro(db, board_id).await?) as usize;
     let versions: Vec<(String, String, DateTime<Utc>)> =
         sqlx::query_as("SELECT id, source, created_at FROM board_versions WHERE board_id = $1")
             .bind(board_id)

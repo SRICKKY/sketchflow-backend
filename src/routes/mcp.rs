@@ -639,7 +639,7 @@ impl McpServer {
         missing_scope: &str,
     ) -> Result<Result<McpPrincipal, CallToolResult>, ErrorData> {
         let principal = principal_from_parts(parts)?;
-        match store::user_is_pro(&self.app.db, &principal.user_id).await {
+        match store::user_has_pro_workspace(&self.app.db, &principal.user_id).await {
             Ok(true) => {}
             Ok(false) => {
                 tracing::info!(
@@ -1209,7 +1209,7 @@ async fn list_accessible_boards(
     offset: i64,
     limit: i64,
 ) -> AppResult<Vec<BoardListEntry>> {
-    let workspace_access = store::user_is_pro(&app.db, &principal.user_id).await?;
+    let workspace_access = true;
     let board_ids = sqlx::query_scalar::<_, String>(
         "SELECT b.id FROM boards b
          WHERE b.deleted_at IS NULL AND (
@@ -1239,7 +1239,8 @@ async fn list_accessible_boards(
         else {
             continue;
         };
-        if access.locked {
+        // AI drawing is a Pro feature: boards in Free workspaces aren't offered.
+        if !store::board_is_pro(&app.db, &board_id).await? {
             continue;
         }
         let entry = sqlx::query_as::<_, BoardListEntry>(
@@ -1293,12 +1294,28 @@ async fn create_board(
     }))
 }
 
+/// Board access for MCP tools: the usual role check, plus AI drawing being a
+/// Pro feature of the board's workspace.
+pub(crate) async fn require_ai_board_role(
+    db: &sqlx::PgPool,
+    board_id: &str,
+    user_id: &str,
+    min_role: BoardRole,
+) -> AppResult<authz::BoardAccess> {
+    let access = authz::require_board_role(db, board_id, user_id, min_role).await?;
+    crate::workspaces::require_feature(
+        store::board_is_pro(db, board_id).await?,
+        crate::workspaces::Feature::AiDrawing,
+    )?;
+    Ok(access)
+}
+
 async fn get_board_snapshot(
     app: &AppState,
     principal: &McpPrincipal,
     input: GetBoardInput,
 ) -> AppResult<Value> {
-    authz::require_board_role(
+    require_ai_board_role(
         &app.db,
         &input.board_id,
         &principal.user_id,
@@ -1570,10 +1587,10 @@ async fn apply_mcp_batch(
             "This authorization does not include boards:write.".into(),
         ));
     }
-    authz::require_board_role(&app.db, board_id, &principal.user_id, BoardRole::Editor).await?;
+    require_ai_board_role(&app.db, board_id, &principal.user_id, BoardRole::Editor).await?;
     store::validate_client_operation_id(client_operation_id)?;
     let svg_limit = if schema::contains_svg(&upserts) {
-        schema::svg_element_limit(store::user_is_pro(&app.db, &principal.user_id).await?)
+        schema::svg_element_limit(store::board_is_pro(&app.db, board_id).await?)
     } else {
         schema::SVG_ELEMENT_PRO_MAX
     };
@@ -1634,7 +1651,7 @@ async fn require_mcp_write_access(
             "This authorization does not include boards:write.".into(),
         ));
     }
-    authz::require_board_role(&app.db, board_id, &principal.user_id, BoardRole::Editor).await?;
+    require_ai_board_role(&app.db, board_id, &principal.user_id, BoardRole::Editor).await?;
     Ok(())
 }
 

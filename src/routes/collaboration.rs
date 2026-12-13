@@ -791,7 +791,7 @@ pub async fn websocket(
     let user = session::require_current_user(&cookies, &state).await?;
     let access =
         authz::require_board_role(&state.db, &board_id, &user.id, BoardRole::Viewer).await?;
-    let is_pro = crate::editor::store::user_is_pro(&state.db, &user.id).await?;
+    let is_pro = crate::editor::store::board_is_pro(&state.db, &board_id).await?;
     let request_id = request_id
         .map(|Extension(request_id)| request_id.0)
         .unwrap_or_else(crate::request_logging::generate_request_id);
@@ -1084,8 +1084,8 @@ async fn handle_socket(
                                         &batch.upserts,
                                     ) {
                                         crate::editor::schema::svg_element_limit(
-                                            crate::editor::store::user_is_pro(
-                                                &state.db, &user.id,
+                                            crate::editor::store::board_is_pro(
+                                                &state.db, &board_id,
                                             )
                                             .await?,
                                         )
@@ -1345,8 +1345,8 @@ async fn handle_socket(
             }
             _ = authorization_check.tick() => {
                 match authz::get_board_access(&state.db, &board_id, &user.id).await {
-                    Ok(Some(access)) if access.role >= BoardRole::Viewer && !access.locked => {
-                        match crate::editor::store::user_is_pro(&state.db, &user.id).await {
+                    Ok(Some(access)) if access.role >= BoardRole::Viewer => {
+                        match crate::editor::store::board_is_pro(&state.db, &board_id).await {
                             Ok(current_plan) => is_pro = current_plan,
                             Err(error) => {
                                 tracing::warn!(

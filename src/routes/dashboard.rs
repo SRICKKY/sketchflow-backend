@@ -1,5 +1,3 @@
-use std::time::Instant;
-
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
@@ -17,15 +15,14 @@ use validator::ValidateEmail;
 use crate::{
     auth::session,
     authz::{self, BoardRole},
-    billing::limits::{FREE_MAX_BOARD_MEMBERS, FREE_MAX_OWNED_BOARDS},
-    billing::{self, BillingStatus},
+    billing::{self, limits::FREE_MAX_BOARD_MEMBERS},
     error::{AppError, AppResult},
     extract::AppJson,
     routes::notifications::{self, NewNotification, NotificationType},
     state::AppState,
+    workspaces::context::WorkspaceContext,
 };
 
-const DASHBOARD_COUNTS_CACHE_TTL_SECONDS: u64 = 60 * 60;
 const TEMPLATES_CACHE_TTL_SECONDS: u64 = 24 * 60 * 60;
 
 pub fn router() -> Router<AppState> {
@@ -72,25 +69,6 @@ pub fn router() -> Router<AppState> {
             "/api/templates/{id}",
             axum::routing::delete(delete_template),
         )
-        .route(
-            "/api/workspaces",
-            get(list_workspaces).post(create_workspace),
-        )
-        .route(
-            "/api/workspaces/{id}",
-            get(get_workspace)
-                .patch(rename_workspace)
-                .delete(delete_workspace),
-        )
-        .route(
-            "/api/workspaces/{id}/members",
-            get(workspace_members).post(add_workspace_member),
-        )
-        .route(
-            "/api/workspaces/{id}/members/{member_id}",
-            axum::routing::patch(update_workspace_member).delete(remove_workspace_member),
-        )
-        .route("/api/workspaces/{id}/leave", post(leave_workspace))
 }
 
 #[derive(Debug, Deserialize, Serialize, FromRow)]
@@ -110,14 +88,6 @@ pub struct BoardSummary {
     locked: bool,
 }
 
-#[derive(Debug, Serialize, FromRow)]
-pub struct WorkspaceSummary {
-    id: String,
-    name: String,
-    slug: String,
-    role: String,
-}
-
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Capabilities {
@@ -135,13 +105,6 @@ struct DashboardCounts {
     trash: i64,
 }
 
-#[derive(Deserialize, Serialize)]
-struct CachedDashboardCounts {
-    owned_boards: i64,
-    favorites: i64,
-    trash: i64,
-}
-
 #[derive(Debug, Serialize, FromRow)]
 #[serde(rename_all = "camelCase")]
 struct PrivateCollectionSummary {
@@ -151,17 +114,20 @@ struct PrivateCollectionSummary {
 }
 
 #[derive(Serialize)]
-struct DashboardResponse {
-    capabilities: Capabilities,
-    workspaces: Vec<WorkspaceSummary>,
-    counts: DashboardCounts,
+#[serde(rename_all = "camelCase")]
+struct ActiveWorkspace {
+    #[serde(flatten)]
+    workspace: crate::workspaces::Workspace,
+    role: crate::workspaces::WorkspaceRole,
 }
 
 #[derive(Serialize)]
-struct WorkspaceDetail {
-    #[serde(flatten)]
-    summary: WorkspaceSummary,
-    members: Vec<Member>,
+#[serde(rename_all = "camelCase")]
+struct DashboardResponse {
+    capabilities: Capabilities,
+    active_workspace: ActiveWorkspace,
+    workspaces: Vec<crate::routes::workspaces::WorkspaceListItem>,
+    counts: DashboardCounts,
 }
 
 #[derive(Debug, Serialize, FromRow)]
@@ -418,16 +384,6 @@ struct ImportTemplateInput {
     elements: Vec<Value>,
 }
 
-fn workspace_name(value: &str) -> AppResult<String> {
-    let value = name(value, 40)?;
-    if value.chars().count() < 2 {
-        return Err(AppError::BadRequest(
-            "Team name must contain 2 to 40 characters.".into(),
-        ));
-    }
-    Ok(value)
-}
-
 fn template_description(value: Option<String>) -> AppResult<Option<String>> {
     let value = value.map(|d| d.trim().to_owned()).filter(|d| !d.is_empty());
     if value.as_ref().is_some_and(|d| d.chars().count() > 200) {
@@ -490,17 +446,15 @@ fn member_role(value: &str, workspace: bool) -> AppResult<&str> {
     }
 }
 
+/// Whether the user's active workspace is on Pro. Plans belong to
+/// workspaces; personal features (saved templates, collections) follow the
+/// workspace the user is working in.
 async fn is_pro(db: &PgPool, user_id: &str) -> AppResult<bool> {
-    Ok(billing::get_billing_state(db, user_id).await?.status == BillingStatus::Active)
-}
-
-async fn require_pro(db: &PgPool, user_id: &str) -> AppResult<()> {
-    if !is_pro(db, user_id).await? {
-        return Err(AppError::Forbidden(
-            "Workspaces require an active Pro subscription.".into(),
-        ));
-    }
-    Ok(())
+    Ok(
+        crate::workspaces::onboarding::resolve_active_workspace(db, user_id)
+            .await?
+            .is_pro(),
+    )
 }
 
 pub(crate) async fn workspace_role(
@@ -509,27 +463,14 @@ pub(crate) async fn workspace_role(
     user_id: &str,
     min: &str,
 ) -> AppResult<String> {
-    require_pro(db, user_id).await?;
-    let role = sqlx::query_scalar::<_, String>(
-        "SELECT role::text FROM workspace_members WHERE workspace_id=$1 AND user_id=$2",
+    let min = crate::workspaces::WorkspaceRole::parse(min)
+        .unwrap_or(crate::workspaces::WorkspaceRole::Owner);
+    Ok(
+        crate::workspaces::require_member(db, workspace_id, user_id, min)
+            .await?
+            .as_str()
+            .to_string(),
     )
-    .bind(workspace_id)
-    .bind(user_id)
-    .fetch_optional(db)
-    .await?
-    .ok_or_else(|| AppError::NotFound("Workspace not found".into()))?;
-    let rank = |r: &str| match r {
-        "OWNER" => 3,
-        "ADMIN" => 2,
-        "MEMBER" => 1,
-        _ => 0,
-    };
-    if rank(&role) < rank(min) {
-        return Err(AppError::Forbidden(
-            "You do not have permission to do that.".into(),
-        ));
-    }
-    Ok(role)
 }
 
 async fn lock_resource(
@@ -550,154 +491,60 @@ async fn lock_resource(
     Ok(())
 }
 
-async fn workspace_list(
-    db: &PgPool,
-    user_id: &str,
-    is_pro: bool,
-) -> AppResult<Vec<WorkspaceSummary>> {
-    if !is_pro {
-        return Ok(vec![]);
-    }
-    Ok(sqlx::query_as(
-        "SELECT w.id,w.name,w.slug,m.role::text AS role FROM workspaces w JOIN workspace_members m ON m.workspace_id=w.id WHERE m.user_id=$1 ORDER BY m.created_at,w.id"
-    ).bind(user_id).fetch_all(db).await?)
-}
-
 async fn dashboard(
     State(state): State<AppState>,
-    cookies: Cookies,
+    ctx: WorkspaceContext,
 ) -> AppResult<Json<DashboardResponse>> {
-    let total_started = Instant::now();
-    let auth_started = Instant::now();
-    let user = session::require_current_user(&cookies, &state).await?;
-    let auth_ms = auth_started.elapsed().as_secs_f64() * 1000.0;
-
-    let billing_started = Instant::now();
-    let pro = is_pro(&state.db, &user.id).await?;
-    let billing_ms = billing_started.elapsed().as_secs_f64() * 1000.0;
-
-    let counts_key = dashboard_counts_cache_key(&user.id);
-    let cache_read_started = Instant::now();
-    let cached_counts = match state
-        .cache
-        .get_json::<CachedDashboardCounts>(&counts_key)
-        .await
-    {
-        Ok(cached) => cached,
-        Err(error) => {
-            tracing::warn!(
-                subsystem = "cache",
-                event = "redis_cache_read_failed",
-                cache = "dashboard_counts",
-                %error,
-                "Falling back to PostgreSQL for dashboard counts"
-            );
-            None
-        }
-    };
-    let counts_cache_read_ms = cache_read_started.elapsed().as_secs_f64() * 1000.0;
-    let counts_cache_hit = cached_counts.is_some();
-    let mut counts_queries_ms = 0.0;
-    let mut counts_cache_write_ms = 0.0;
-    let counts = if let Some(counts) = cached_counts {
-        counts
-    } else {
-        let counts_queries_started = Instant::now();
-        let owned_boards: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM boards WHERE owner_id=$1 AND workspace_id IS NULL",
-        )
-        .bind(&user.id)
-        .fetch_one(&state.db)
-        .await?;
-        let (favorites, trash): (i64, i64) = sqlx::query_as(
-            "SELECT
-                (SELECT count(DISTINCT b.id)
-                 FROM board_favorites favorite
-                 JOIN boards b ON b.id=favorite.board_id
-                 LEFT JOIN board_members m ON m.board_id=b.id AND m.user_id=$1
-                 LEFT JOIN workspace_members wm ON wm.workspace_id=b.workspace_id AND wm.user_id=$1
-                 WHERE favorite.user_id=$1 AND b.deleted_at IS NULL
-                   AND (b.owner_id=$1 OR m.id IS NOT NULL OR ($2::boolean AND wm.user_id=$1))),
-                (SELECT count(*) FROM boards b WHERE b.owner_id=$1 AND b.deleted_at IS NOT NULL)",
-        )
-        .bind(&user.id)
-        .bind(pro)
-        .fetch_one(&state.db)
-        .await?;
-        counts_queries_ms = counts_queries_started.elapsed().as_secs_f64() * 1000.0;
-        let counts = CachedDashboardCounts {
-            owned_boards,
-            favorites,
-            trash,
-        };
-        let counts_cache_write_started = Instant::now();
-        if let Err(error) = state
-            .cache
-            .set_json(
-                &counts_key,
-                &counts,
-                std::time::Duration::from_secs(DASHBOARD_COUNTS_CACHE_TTL_SECONDS),
-            )
-            .await
-        {
-            tracing::warn!(
-                subsystem = "cache",
-                event = "redis_cache_write_failed",
-                cache = "dashboard_counts",
-                %error,
-                "Dashboard counts were not cached"
-            );
-        }
-        counts_cache_write_ms = counts_cache_write_started.elapsed().as_secs_f64() * 1000.0;
-        counts
-    };
-    let workspace_list_started = Instant::now();
-    let workspaces = workspace_list(&state.db, &user.id, pro).await?;
-    let workspace_list_ms = workspace_list_started.elapsed().as_secs_f64() * 1000.0;
-
-    tracing::info!(
-        subsystem = "dashboard",
-        event = "dashboard_timing",
-        auth_ms,
-        billing_ms,
-        counts_cache_read_ms,
-        counts_cache_hit,
-        counts_queries_ms,
-        counts_cache_write_ms,
-        workspace_list_ms,
-        total_ms = total_started.elapsed().as_secs_f64() * 1000.0,
-        is_pro = pro,
-        "Dashboard stage timings"
-    );
-
+    let user = &ctx.user;
+    let pro = ctx.is_pro();
+    let workspace_id = ctx.workspace.id.clone();
+    let (board_count, favorites, trash): (i64, i64, i64) = sqlx::query_as(
+        "SELECT
+            (SELECT count(*) FROM boards WHERE workspace_id=$2 AND deleted_at IS NULL),
+            (SELECT count(DISTINCT b.id)
+             FROM board_favorites favorite
+             JOIN boards b ON b.id=favorite.board_id
+             LEFT JOIN board_members m ON m.board_id=b.id AND m.user_id=$1
+             LEFT JOIN workspace_members wm ON wm.workspace_id=b.workspace_id AND wm.user_id=$1
+                  AND wm.seat_status='ACTIVE'
+             WHERE favorite.user_id=$1 AND b.deleted_at IS NULL
+               AND (b.owner_id=$1 OR m.id IS NOT NULL OR wm.user_id IS NOT NULL)),
+            (SELECT count(*) FROM boards b WHERE b.owner_id=$1 AND b.workspace_id=$2 AND b.deleted_at IS NOT NULL)",
+    )
+    .bind(&user.id)
+    .bind(&workspace_id)
+    .fetch_one(&state.db)
+    .await?;
+    let can_create_board = ctx.role >= crate::workspaces::WorkspaceRole::Member
+        && (pro || board_count < crate::workspaces::FREE_MAX_BOARDS);
+    let workspaces = crate::routes::workspaces::workspace_items(&state, &user.id).await?;
     Ok(Json(DashboardResponse {
         capabilities: Capabilities {
             is_pro: pro,
-            owned_boards: counts.owned_boards,
-            max_owned_boards: if pro {
-                None
-            } else {
-                Some(FREE_MAX_OWNED_BOARDS)
-            },
-            can_create_board: pro || counts.owned_boards < FREE_MAX_OWNED_BOARDS,
+            owned_boards: board_count,
+            max_owned_boards: (!pro).then_some(crate::workspaces::FREE_MAX_BOARDS),
+            can_create_board,
             can_save_templates: pro,
         },
-        workspaces,
-        counts: DashboardCounts {
-            favorites: counts.favorites,
-            trash: counts.trash,
+        active_workspace: ActiveWorkspace {
+            role: ctx.role,
+            workspace: ctx.workspace,
         },
+        workspaces,
+        counts: DashboardCounts { favorites, trash },
     }))
 }
 
 const BOARD_SELECT: &str = "SELECT b.id,b.name,b.owner_id,owner.name AS owner_name,b.workspace_id,b.created_at,b.updated_at,
-    CASE WHEN b.owner_id=$1 THEN 'OWNER' ELSE COALESCE(m.role::text,CASE WHEN wm.role::text IN ('OWNER','ADMIN') THEN 'EDITOR' ELSE 'VIEWER' END) END AS role,
+    CASE WHEN b.owner_id=$1 THEN 'OWNER'
+         WHEN m.role::text='EDITOR' OR wm.role::text IN ('OWNER','ADMIN','MEMBER') THEN 'EDITOR'
+         ELSE 'VIEWER' END AS role,
     (SELECT count(*) FROM board_elements e WHERE e.board_id=b.id) AS element_count,
     (favorite.board_id IS NOT NULL) AS is_favorite,
-    FALSE AS locked
+    b.is_locked AS locked
     FROM boards b JOIN users owner ON owner.id=b.owner_id
     LEFT JOIN board_members m ON m.board_id=b.id AND m.user_id=$1
-    LEFT JOIN workspace_members wm ON wm.workspace_id=b.workspace_id AND wm.user_id=$1
+    LEFT JOIN workspace_members wm ON wm.workspace_id=b.workspace_id AND wm.user_id=$1 AND wm.seat_status='ACTIVE'
     LEFT JOIN board_favorites favorite ON favorite.board_id=b.id AND favorite.user_id=$1
     LEFT JOIN private_collection_boards cboard ON cboard.board_id=b.id AND cboard.owner_id=$1";
 
@@ -713,6 +560,7 @@ async fn board_summary(db: &PgPool, board_id: &str, user_id: &str) -> AppResult<
 async fn list_boards(
     State(state): State<AppState>,
     cookies: Cookies,
+    headers: axum::http::HeaderMap,
     query: Result<Query<BoardQuery>, axum::extract::rejection::QueryRejection>,
 ) -> AppResult<Json<BoardPage>> {
     let user = session::require_current_user(&cookies, &state).await?;
@@ -752,83 +600,40 @@ async fn list_boards(
             "Search must contain at most 200 characters.".into(),
         ));
     }
-    let workspace = query.workspace_id.as_deref().filter(|s| !s.is_empty());
+    // Boards are listed in a workspace: the one asked for, else the header's,
+    // else the user's active workspace.
+    let requested = query
+        .workspace_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            headers
+                .get(crate::workspaces::context::WORKSPACE_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        });
+    let ctx = WorkspaceContext::resolve(&state, user, requested.as_deref()).await?;
+    let user = &ctx.user;
+    let workspace = ctx.workspace.id.as_str();
     let collection_id = query.collection_id.as_deref().filter(|s| !s.is_empty());
-    if let Some(workspace) = workspace {
-        workspace_role(&state.db, workspace, &user.id, "MEMBER").await?;
-    }
-    if collection_id.is_some() && (scope != "owned" || workspace.is_some()) {
+    if collection_id.is_some() && scope != "owned" {
         return Err(AppError::BadRequest(
             "Private collections can only filter owned boards.".into(),
-        ));
-    }
-    if matches!(scope, "favorites" | "trash") && workspace.is_some() {
-        return Err(AppError::BadRequest(
-            "Workspace filtering is not supported for this board scope.".into(),
         ));
     }
     if let Some(collection_id) = collection_id {
         require_private_collections_pro(&state.db, &user.id).await?;
         require_owned_collection(&state.db, collection_id, &user.id).await?;
     }
-    let user_is_pro = if scope == "owned" || scope == "favorites" || workspace.is_some() {
-        is_pro(&state.db, &user.id).await?
-    } else {
-        false
-    };
-    let cache_key = if scope == "owned"
-        && limit == 12
-        && cursor.is_none()
-        && workspace.is_none()
-        && collection_id.is_none()
-        && user_is_pro
-        && sort_by == "updated"
-        && query.q.as_deref().map_or(true, |q| q.trim().is_empty())
-    {
-        Some(owned_boards_first_page_cache_key(&user.id))
-    } else {
-        None
-    };
-    if let Some(cache_key) = &cache_key {
-        match state.cache.get_json::<BoardPage>(cache_key).await {
-            Ok(Some(page)) => return Ok(Json(page)),
-            Ok(None) => {}
-            Err(error) => {
-                tracing::warn!(
-                    subsystem = "cache",
-                    event = "redis_cache_read_failed",
-                    cache = "owned_boards_first_page",
-                    %error,
-                    "Falling back to PostgreSQL for owned boards"
-                );
-            }
-        }
-    }
-    let retained_board_ids = if !user_is_pro && (scope == "owned" || scope == "favorites") {
-        sqlx::query_scalar::<_, String>(
-            "SELECT id FROM boards
-             WHERE owner_id=$1 AND workspace_id IS NULL AND deleted_at IS NULL
-             ORDER BY created_at ASC,id ASC
-             LIMIT $2",
-        )
-        .bind(&user.id)
-        .bind(FREE_MAX_OWNED_BOARDS)
-        .fetch_all(&state.db)
-        .await?
-    } else {
-        Vec::new()
-    };
-    let condition = if workspace.is_some() {
-        "b.deleted_at IS NULL AND b.workspace_id=$2"
-    } else if scope == "shared" {
-        "b.deleted_at IS NULL AND b.workspace_id IS NULL AND b.owner_id<>$1 AND m.id IS NOT NULL AND $2::text IS NULL"
-    } else if scope == "favorites" {
-        "b.deleted_at IS NULL AND favorite.board_id IS NOT NULL AND $2::text IS NULL AND
-         (b.owner_id=$1 OR m.id IS NOT NULL OR ($8::boolean AND wm.user_id=$1))"
-    } else if scope == "trash" {
-        "b.deleted_at IS NOT NULL AND b.owner_id=$1 AND $2::text IS NULL"
-    } else {
-        "b.deleted_at IS NULL AND b.workspace_id IS NULL AND b.owner_id=$1 AND $2::text IS NULL"
+    let condition = match scope {
+        // Shared directly with the user, outside workspaces they belong to.
+        "shared" => "b.deleted_at IS NULL AND b.owner_id<>$1 AND m.id IS NOT NULL AND wm.user_id IS NULL AND $2::text IS NOT NULL",
+        "favorites" => "b.deleted_at IS NULL AND favorite.board_id IS NOT NULL AND $2::text IS NOT NULL",
+        "trash" => "b.deleted_at IS NOT NULL AND b.owner_id=$1 AND b.workspace_id=$2",
+        _ => "b.deleted_at IS NULL AND b.workspace_id=$2",
     };
     let (cursor_filter, order_by) = if sort_by == "name" {
         (
@@ -844,7 +649,7 @@ async fn list_boards(
     let statement = format!(
         "{BOARD_SELECT} WHERE {condition}
         AND ($7::text IS NULL OR (b.owner_id=$1 AND cboard.collection_id=$7))
-        AND (b.owner_id=$1 OR m.id IS NOT NULL OR ($8::boolean AND wm.user_id=$1))
+        AND (b.owner_id=$1 OR m.id IS NOT NULL OR wm.user_id IS NOT NULL)
         AND strpos(lower(b.name),lower($3))>0
         {cursor_filter}
         ORDER BY {order_by} LIMIT $6"
@@ -866,16 +671,8 @@ async fn list_boards(
     let mut items: Vec<BoardSummary> = board_query
         .bind(i64::from(limit) + 1)
         .bind(collection_id)
-        .bind(user_is_pro)
         .fetch_all(&state.db)
         .await?;
-    for board in &mut items {
-        board.locked = !user_is_pro
-            && (scope == "owned" || scope == "favorites")
-            && board.owner_id == user.id
-            && board.workspace_id.is_none()
-            && !retained_board_ids.contains(&board.id);
-    }
     let next_cursor = if items.len() > limit as usize {
         items.truncate(limit as usize);
         items
@@ -884,23 +681,7 @@ async fn list_boards(
     } else {
         None
     };
-    let page = BoardPage { items, next_cursor };
-    if let Some(cache_key) = cache_key {
-        if let Err(error) = state
-            .cache
-            .set_json(&cache_key, &page, std::time::Duration::from_secs(60 * 60))
-            .await
-        {
-            tracing::warn!(
-                subsystem = "cache",
-                event = "redis_cache_write_failed",
-                cache = "owned_boards_first_page",
-                %error,
-                "Owned-board list was not cached"
-            );
-        }
-    }
-    Ok(Json(page))
+    Ok(Json(BoardPage { items, next_cursor }))
 }
 
 async fn get_board(
@@ -913,8 +694,7 @@ async fn get_board(
 }
 
 async fn template(db: &PgPool, template_id: &str, user_id: &str) -> AppResult<Template> {
-    let active_workspace_access =
-        billing::get_billing_state(db, user_id).await?.status == BillingStatus::Active;
+    let active_workspace_access = is_pro(db, user_id).await?;
     let row: Option<(
         String,
         String,
@@ -1013,31 +793,17 @@ async fn insert_board(
     default_name: &str,
 ) -> AppResult<BoardSummary> {
     let board_name = name(input.name.as_deref().unwrap_or(default_name), 80)?;
-    let workspace = input.workspace_id.as_deref();
+    let user = sqlx::query_as::<_, crate::models::User>("SELECT * FROM users WHERE id=$1")
+        .bind(user_id)
+        .fetch_one(&state.db)
+        .await?;
+    let ctx = WorkspaceContext::resolve(state, user, input.workspace_id.as_deref()).await?;
+    let workspace = ctx.workspace.id.as_str();
     let mut tx = state.db.begin().await?;
-    if let Some(workspace) = workspace {
-        lock_resource(&mut tx, "workspaces", workspace).await?;
-        workspace_role(&state.db, workspace, user_id, "MEMBER").await?;
-    }
-    // Lock the owner before counting so concurrent creates cannot bypass the free cap.
-    sqlx::query("SELECT id FROM users WHERE id=$1 FOR UPDATE")
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await?;
-    let pro = is_pro(&state.db, user_id).await?;
-    if workspace.is_none() && !pro {
-        let count: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM boards WHERE owner_id=$1 AND workspace_id IS NULL",
-        )
-        .bind(user_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        if count >= FREE_MAX_OWNED_BOARDS {
-            return Err(AppError::Forbidden(
-                "Free plan includes 5 boards. Upgrade to Pro for unlimited boards.".into(),
-            ));
-        }
-    }
+    // Lock the workspace before counting so concurrent creates can't pass the Free cap.
+    crate::workspaces::lock_workspace(&mut tx, workspace).await?;
+    ctx.check_board_creation_limit(&mut tx).await?;
+    let pro = ctx.is_pro();
     let images = elements.iter().filter(|e| e["type"] == "image").count() as i64;
     if images > billing::limits::image_count_cap(pro) {
         return Err(AppError::Forbidden(
@@ -1076,9 +842,7 @@ async fn insert_board(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    if workspace.is_none() {
-        invalidate_owned_boards_first_page_cache(&state.cache, user_id).await;
-    }
+    invalidate_owned_boards_first_page_cache(&state.cache, user_id).await;
     board_summary(&state.db, &board_id, user_id).await
 }
 
@@ -1188,7 +952,9 @@ async fn delete_board(
     let user = session::require_current_user(&cookies, &state).await?;
     let mut tx = state.db.begin().await?;
     lock_resource(&mut tx, "boards", &board_id).await?;
-    authz::require_board_role(&state.db, &board_id, &user.id, BoardRole::Owner).await?;
+    // Deleting stays available on boards the Free plan locked.
+    authz::require_board_role_even_if_locked(&state.db, &board_id, &user.id, BoardRole::Owner)
+        .await?;
     sqlx::query("UPDATE boards SET deleted_at=now(),updated_at=now() WHERE id=$1")
         .bind(board_id)
         .execute(&mut *tx)
@@ -1205,8 +971,8 @@ async fn restore_board(
 ) -> AppResult<Json<Value>> {
     let user = session::require_current_user(&cookies, &state).await?;
     let mut tx = state.db.begin().await?;
-    let row = sqlx::query_as::<_, (String, Option<DateTime<Utc>>)>(
-        "SELECT owner_id,deleted_at FROM boards WHERE id=$1 FOR UPDATE",
+    let row = sqlx::query_as::<_, (String, Option<DateTime<Utc>>, String)>(
+        "SELECT owner_id,deleted_at,workspace_id FROM boards WHERE id=$1 FOR UPDATE",
     )
     .bind(&board_id)
     .fetch_optional(&mut *tx)
@@ -1220,8 +986,12 @@ async fn restore_board(
     if row.1.is_none() {
         return Err(AppError::Conflict("Board is not in Trash.".into()));
     }
-    sqlx::query("UPDATE boards SET deleted_at=NULL,updated_at=now() WHERE id=$1")
+    crate::workspaces::lock_workspace(&mut tx, &row.2).await?;
+    // On Free, a board restored past the three editable ones comes back read-only.
+    let lock = crate::workspaces::lifecycle::restored_board_must_lock(&mut tx, &row.2).await?;
+    sqlx::query("UPDATE boards SET deleted_at=NULL,is_locked=$2,updated_at=now() WHERE id=$1")
         .bind(&board_id)
+        .bind(lock)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
@@ -1297,12 +1067,10 @@ async fn unfavorite_board(
 }
 
 async fn require_private_collections_pro(db: &PgPool, user_id: &str) -> AppResult<()> {
-    if !is_pro(db, user_id).await? {
-        return Err(AppError::Forbidden(
-            "Private collections require an active Pro subscription.".into(),
-        ));
-    }
-    Ok(())
+    crate::workspaces::require_feature(
+        is_pro(db, user_id).await?,
+        crate::workspaces::Feature::Organisation,
+    )
 }
 
 async fn require_owned_collection(
@@ -1433,10 +1201,7 @@ async fn list_templates(
     cookies: Cookies,
 ) -> AppResult<Json<Items<Template>>> {
     let user = session::require_current_user(&cookies, &state).await?;
-    let active_workspace_access = billing::get_billing_state(&state.db, &user.id)
-        .await?
-        .status
-        == BillingStatus::Active;
+    let active_workspace_access = is_pro(&state.db, &user.id).await?;
     let memberships: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT w.id,w.name,m.role::text
          FROM workspaces w
@@ -1683,73 +1448,6 @@ async fn import_template(
         }),
     ))
 }
-async fn list_workspaces(
-    State(state): State<AppState>,
-    cookies: Cookies,
-) -> AppResult<Json<Items<WorkspaceSummary>>> {
-    let user = session::require_current_user(&cookies, &state).await?;
-    let pro = is_pro(&state.db, &user.id).await?;
-    Ok(Json(Items {
-        items: workspace_list(&state.db, &user.id, pro).await?,
-    }))
-}
-
-async fn workspace_summary(
-    db: &PgPool,
-    workspace_id: &str,
-    user_id: &str,
-) -> AppResult<WorkspaceSummary> {
-    workspace_role(db, workspace_id, user_id, "MEMBER").await?;
-    Ok(sqlx::query_as("SELECT w.id,w.name,w.slug,m.role::text AS role FROM workspaces w JOIN workspace_members m ON m.workspace_id=w.id WHERE w.id=$1 AND m.user_id=$2")
-        .bind(workspace_id).bind(user_id).fetch_one(db).await?)
-}
-
-async fn create_workspace(
-    State(state): State<AppState>,
-    cookies: Cookies,
-    AppJson(input): AppJson<NameInput>,
-) -> AppResult<(StatusCode, Json<WorkspaceSummary>)> {
-    let user = session::require_current_user(&cookies, &state).await?;
-    require_pro(&state.db, &user.id).await?;
-    let name = workspace_name(&input.name)?;
-    let workspace_id = id();
-    let base: String = name
-        .to_lowercase()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect();
-    let slug = format!(
-        "{}-{}",
-        base.trim_matches('-').chars().take(32).collect::<String>(),
-        workspace_id
-    );
-    let mut tx = state.db.begin().await?;
-    sqlx::query("INSERT INTO workspaces(id,name,slug,created_by_id) VALUES($1,$2,$3,$4)")
-        .bind(&workspace_id)
-        .bind(&name)
-        .bind(&slug)
-        .bind(&user.id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query(
-        "INSERT INTO workspace_members(id,workspace_id,user_id,role) VALUES($1,$2,$3,'OWNER')",
-    )
-    .bind(id())
-    .bind(&workspace_id)
-    .bind(&user.id)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok((
-        StatusCode::CREATED,
-        Json(WorkspaceSummary {
-            id: workspace_id,
-            name,
-            slug,
-            role: "OWNER".into(),
-        }),
-    ))
-}
 
 async fn members(db: &PgPool, resource: &str, resource_id: &str) -> AppResult<Vec<Member>> {
     let sql = if resource == "boards" {
@@ -1758,83 +1456,6 @@ async fn members(db: &PgPool, resource: &str, resource_id: &str) -> AppResult<Ve
         "SELECT m.id,m.user_id,u.name,u.email,u.image,m.role::text AS role FROM workspace_members m JOIN users u ON u.id=m.user_id WHERE m.workspace_id=$1 ORDER BY m.created_at,m.id"
     };
     Ok(sqlx::query_as(sql).bind(resource_id).fetch_all(db).await?)
-}
-
-async fn get_workspace(
-    State(state): State<AppState>,
-    cookies: Cookies,
-    Path(workspace_id): Path<String>,
-) -> AppResult<Json<WorkspaceDetail>> {
-    let user = session::require_current_user(&cookies, &state).await?;
-    let summary = workspace_summary(&state.db, &workspace_id, &user.id).await?;
-    Ok(Json(WorkspaceDetail {
-        summary,
-        members: members(&state.db, "workspaces", &workspace_id).await?,
-    }))
-}
-
-async fn rename_workspace(
-    State(state): State<AppState>,
-    cookies: Cookies,
-    Path(workspace_id): Path<String>,
-    AppJson(input): AppJson<NameInput>,
-) -> AppResult<Json<WorkspaceSummary>> {
-    let user = session::require_current_user(&cookies, &state).await?;
-    let name = workspace_name(&input.name)?;
-    let mut tx = state.db.begin().await?;
-    lock_resource(&mut tx, "workspaces", &workspace_id).await?;
-    workspace_role(&state.db, &workspace_id, &user.id, "ADMIN").await?;
-    sqlx::query("UPDATE workspaces SET name=$2,updated_at=now() WHERE id=$1")
-        .bind(&workspace_id)
-        .bind(name)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    Ok(Json(
-        workspace_summary(&state.db, &workspace_id, &user.id).await?,
-    ))
-}
-
-async fn delete_workspace(
-    State(state): State<AppState>,
-    cookies: Cookies,
-    Path(workspace_id): Path<String>,
-) -> AppResult<Json<Value>> {
-    let user = session::require_current_user(&cookies, &state).await?;
-    let mut tx = state.db.begin().await?;
-    lock_resource(&mut tx, "workspaces", &workspace_id).await?;
-    workspace_role(&state.db, &workspace_id, &user.id, "OWNER").await?;
-    let affected_user_ids = sqlx::query_scalar::<_, String>(
-        "SELECT user_id FROM workspace_members WHERE workspace_id=$1",
-    )
-    .bind(&workspace_id)
-    .fetch_all(&mut *tx)
-    .await?;
-    sqlx::query("DELETE FROM boards WHERE workspace_id=$1")
-        .bind(&workspace_id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("DELETE FROM workspaces WHERE id=$1")
-        .bind(&workspace_id)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    for affected_user_id in affected_user_ids {
-        invalidate_dashboard_counts_cache(&state.cache, &affected_user_id).await;
-    }
-    Ok(Json(json!({"success":true})))
-}
-
-async fn workspace_members(
-    State(state): State<AppState>,
-    cookies: Cookies,
-    Path(workspace_id): Path<String>,
-) -> AppResult<Json<Items<Member>>> {
-    let user = session::require_current_user(&cookies, &state).await?;
-    workspace_role(&state.db, &workspace_id, &user.id, "MEMBER").await?;
-    Ok(Json(Items {
-        items: members(&state.db, "workspaces", &workspace_id).await?,
-    }))
 }
 
 async fn board_members(
@@ -2035,9 +1656,6 @@ async fn change_member(
         Vec::new()
     };
     if let Some(role) = new_role {
-        if workspace {
-            require_pro(&state.db, &member.user_id).await?;
-        }
         let sql = if workspace {
             "UPDATE workspace_members SET role=$3::workspace_role WHERE workspace_id=$1 AND id=$2"
         } else {
@@ -2112,19 +1730,6 @@ async fn change_member(
     }))
 }
 
-async fn add_workspace_member(
-    State(state): State<AppState>,
-    cookies: Cookies,
-    Path(resource_id): Path<String>,
-    AppJson(input): AppJson<MemberInput>,
-) -> AppResult<(StatusCode, Json<Member>)> {
-    let user = session::require_current_user(&cookies, &state).await?;
-    Ok((
-        StatusCode::CREATED,
-        Json(add_member(&state, &user.id, "workspaces", &resource_id, input).await?),
-    ))
-}
-
 async fn add_board_member(
     State(state): State<AppState>,
     cookies: Cookies,
@@ -2135,27 +1740,6 @@ async fn add_board_member(
     Ok((
         StatusCode::CREATED,
         Json(add_member(&state, &user.id, "boards", &resource_id, input).await?),
-    ))
-}
-
-async fn update_workspace_member(
-    State(state): State<AppState>,
-    cookies: Cookies,
-    Path((resource_id, member_id)): Path<(String, String)>,
-    AppJson(input): AppJson<RoleInput>,
-) -> AppResult<Json<Member>> {
-    let user = session::require_current_user(&cookies, &state).await?;
-    Ok(Json(
-        change_member(
-            &state,
-            &user.id,
-            "workspaces",
-            &resource_id,
-            &member_id,
-            Some(&input.role),
-        )
-        .await?
-        .unwrap(),
     ))
 }
 
@@ -2180,24 +1764,6 @@ async fn update_board_member(
     ))
 }
 
-async fn remove_workspace_member(
-    State(state): State<AppState>,
-    cookies: Cookies,
-    Path((resource_id, member_id)): Path<(String, String)>,
-) -> AppResult<Json<Value>> {
-    let user = session::require_current_user(&cookies, &state).await?;
-    change_member(
-        &state,
-        &user.id,
-        "workspaces",
-        &resource_id,
-        &member_id,
-        None,
-    )
-    .await?;
-    Ok(Json(json!({"success":true})))
-}
-
 async fn remove_board_member(
     State(state): State<AppState>,
     cookies: Cookies,
@@ -2205,54 +1771,6 @@ async fn remove_board_member(
 ) -> AppResult<Json<Value>> {
     let user = session::require_current_user(&cookies, &state).await?;
     change_member(&state, &user.id, "boards", &resource_id, &member_id, None).await?;
-    Ok(Json(json!({"success":true})))
-}
-
-async fn leave_workspace(
-    State(state): State<AppState>,
-    cookies: Cookies,
-    Path(workspace_id): Path<String>,
-) -> AppResult<Json<Value>> {
-    let user = session::require_current_user(&cookies, &state).await?;
-    let mut tx = state.db.begin().await?;
-    lock_resource(&mut tx, "workspaces", &workspace_id).await?;
-    let role = workspace_role(&state.db, &workspace_id, &user.id, "MEMBER").await?;
-    if role == "OWNER" {
-        return Err(AppError::Forbidden(
-            "The owner must delete the workspace instead of leaving.".into(),
-        ));
-    }
-    let revoked_board_ids = sqlx::query_scalar::<_, String>(
-        "SELECT b.id FROM boards b
-         WHERE b.workspace_id=$1 AND b.owner_id<>$2
-           AND NOT EXISTS (
-               SELECT 1 FROM board_members bm
-               WHERE bm.board_id=b.id AND bm.user_id=$2
-           )",
-    )
-    .bind(&workspace_id)
-    .bind(&user.id)
-    .fetch_all(&mut *tx)
-    .await?;
-
-    sqlx::query("DELETE FROM workspace_members WHERE workspace_id=$1 AND user_id=$2")
-        .bind(&workspace_id)
-        .bind(&user.id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("DELETE FROM notifications WHERE workspace_id=$1 AND recipient_id=$2")
-        .bind(&workspace_id)
-        .bind(&user.id)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    invalidate_dashboard_counts_cache(&state.cache, &user.id).await;
-    for board_id in revoked_board_ids {
-        state
-            .collaboration
-            .revoke_board_access(&board_id, &user.id)
-            .await;
-    }
     Ok(Json(json!({"success":true})))
 }
 

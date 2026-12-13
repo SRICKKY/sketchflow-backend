@@ -22,7 +22,6 @@ use tower_cookies::Cookies;
 use super::dashboard::{id, name, validate_template_elements, workspace_role};
 use crate::{
     auth::session,
-    billing::{self, BillingStatus},
     error::{AppError, AppResult},
     extract::AppJson,
     state::AppState,
@@ -151,13 +150,7 @@ async fn list_slide_templates(
             .await?
         }
         Scope::Workspace => {
-            let active = billing::get_billing_state(&state.db, &user.id)
-                .await?
-                .status
-                == BillingStatus::Active;
-            if !active {
-                return Ok(Json(Items { items: vec![] }));
-            }
+            // Shared templates come from the user's Pro workspaces only.
             sqlx::query_as(
                 "SELECT st.id,st.name,st.elements,st.workspace_id,w.name,
                         st.created_by_id=$1 OR m.role::text IN ('OWNER','ADMIN'),
@@ -165,6 +158,8 @@ async fn list_slide_templates(
                  FROM slide_templates st
                  JOIN workspaces w ON w.id=st.workspace_id
                  JOIN workspace_members m ON m.workspace_id=st.workspace_id AND m.user_id=$1
+                 WHERE m.seat_status='ACTIVE' AND w.plan_tier='PRO'
+                   AND w.billing_status IN ('ACTIVE','PAST_DUE','TRIALING')
                  ORDER BY st.created_at DESC,st.id",
             )
             .bind(&user.id)
@@ -191,6 +186,11 @@ async fn create_slide_template(
     let workspace_name = match &input.workspace_id {
         Some(workspace_id) => {
             workspace_role(&state.db, workspace_id, &user.id, "MEMBER").await?;
+            let workspace = crate::workspaces::load_workspace(&state.db, workspace_id).await?;
+            crate::workspaces::require_feature(
+                workspace.is_pro(),
+                crate::workspaces::Feature::Organisation,
+            )?;
             let count: i64 =
                 sqlx::query_scalar("SELECT count(*) FROM slide_templates WHERE workspace_id=$1")
                     .bind(workspace_id)

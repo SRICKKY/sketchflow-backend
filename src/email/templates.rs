@@ -115,6 +115,100 @@ pub fn password_reset(to: &str, name: Option<&str>, reset_url: &str, minutes: i6
     }
 }
 
+/// An invitation to join a workspace.
+pub fn workspace_invitation(
+    to: &str,
+    inviter: Option<&str>,
+    workspace: &str,
+    role: &str,
+    accept_url: &str,
+    days: i64,
+) -> Email {
+    let who = inviter.unwrap_or("A teammate");
+    let seat = if role == "GUEST" {
+        "as a guest who can view its boards"
+    } else {
+        "to sketch and plan together"
+    };
+    let text = format!(
+        "Hi,\n\n\
+         {who} invited you to the {workspace} workspace on SketchFlow, {seat}.\n\n\
+         Accept the invitation:\n{accept_url}\n\n\
+         The link works for {days} days. You don't pay anything to join.\n\n\
+         The SketchFlow team\n\n\
+         You received this email because someone invited {to} to a SketchFlow workspace.\n"
+    );
+    let html = layout(
+        &format!("Join {} on SketchFlow", escape(workspace)),
+        &format!("{} invited you to {}.", escape(who), escape(workspace)),
+        &format!(
+            "{}{}{}",
+            paragraph(&format!(
+                "{} invited you to the <strong>{}</strong> workspace on SketchFlow, {}.",
+                escape(who),
+                escape(workspace),
+                seat
+            )),
+            button("Accept invitation", accept_url),
+            note(&format!(
+                "The link works for {days} days. You don't pay anything to join."
+            )),
+        ),
+        &format!("Questions? Write to {}.", mail_link(SUPPORT)),
+        &format!(
+            "You received this email because someone invited {} to a SketchFlow workspace.",
+            escape(to)
+        ),
+    );
+    Email {
+        to: to.to_owned(),
+        subject: format!("{who} invited you to {workspace} on SketchFlow"),
+        html,
+        text,
+    }
+}
+
+/// A billing notice to a workspace owner or admin.
+pub fn billing_notice(
+    to: &str,
+    name: Option<&str>,
+    subject: &str,
+    lines: &[String],
+    action_label: &str,
+    action_url: &str,
+) -> Email {
+    let greeting = greeting(name);
+    let body = lines.join("\n\n");
+    let text = format!(
+        "{greeting}\n\n{body}\n\n{action_label}:\n{action_url}\n\n\
+         Questions? Reply to this email or write to {SUPPORT}.\n\n\
+         The SketchFlow team\n\n\
+         You received this email because you manage billing for a SketchFlow workspace.\n"
+    );
+    let paragraphs: String = lines.iter().map(|line| paragraph(&escape(line))).collect();
+    let html = layout(
+        subject,
+        lines.first().map(String::as_str).unwrap_or(subject),
+        &format!(
+            "{}{}{}",
+            paragraph(&escape(&greeting)),
+            paragraphs,
+            button(action_label, action_url)
+        ),
+        &format!(
+            "Questions? Reply to this email or write to {}.",
+            mail_link(SUPPORT)
+        ),
+        "You received this email because you manage billing for a SketchFlow workspace.",
+    );
+    Email {
+        to: to.to_owned(),
+        subject: subject.to_owned(),
+        html,
+        text,
+    }
+}
+
 fn greeting(name: Option<&str>) -> String {
     match name.map(str::trim).filter(|name| !name.is_empty()) {
         Some(name) => format!("Hi {name},"),

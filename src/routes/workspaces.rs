@@ -1,0 +1,760 @@
+//! Workspace API: switching, members and seats, invitations, the Free-plan
+//! board selection, and the workspace's Pro subscription.
+
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+    routing::{delete, get, patch, post},
+    Json, Router,
+};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sqlx::FromRow;
+use tower_cookies::Cookies;
+
+use crate::{
+    auth::session,
+    email,
+    error::{AppError, AppResult},
+    extract::AppJson,
+    state::AppState,
+    workspaces::{
+        self, lifecycle, load_workspace, lock_workspace, onboarding, require_member,
+        seats::{self, Invitation},
+        BillingInterval, BillingStatus, PlanTier, SeatStatus, Workspace, WorkspaceRole,
+        FREE_MAX_BOARDS, INVITE_TTL_DAYS,
+    },
+};
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/api/workspaces", get(list).post(create))
+        .route(
+            "/api/workspaces/{id}",
+            get(detail).patch(rename).delete(remove),
+        )
+        .route("/api/workspaces/{id}/activate", post(activate))
+        .route("/api/workspaces/{id}/members", get(members))
+        .route(
+            "/api/workspaces/{id}/members/{member_id}",
+            patch(change_member_role).delete(remove_member),
+        )
+        .route("/api/workspaces/{id}/leave", post(leave))
+        .route(
+            "/api/workspaces/{id}/invitations",
+            get(invitations).post(invite),
+        )
+        .route(
+            "/api/workspaces/{id}/invitations/{invitation_id}",
+            delete(revoke),
+        )
+        .route(
+            "/api/workspaces/{id}/boards/select-active",
+            post(select_active_boards),
+        )
+        .route("/api/workspaces/{id}/billing/checkout", post(checkout))
+        .route("/api/workspaces/{id}/billing/summary", get(billing_summary))
+        .route(
+            "/api/workspaces/{id}/billing/seat-preview",
+            get(seat_preview),
+        )
+        .route(
+            "/api/workspaces/{id}/billing/confirm",
+            post(confirm_checkout),
+        )
+        .route("/api/workspaces/{id}/billing/cancel", post(cancel))
+        .route("/api/workspaces/{id}/billing/resume", post(resume))
+        .route("/api/invitations/{token}", get(preview_invitation))
+        .route("/api/invitations/{token}/accept", post(accept_invitation))
+}
+
+/// One workspace as the switcher shows it.
+#[derive(Debug, Serialize, FromRow)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceListItem {
+    pub id: String,
+    pub name: String,
+    pub slug: String,
+    pub role: WorkspaceRole,
+    pub seat_status: SeatStatus,
+    pub is_personal: bool,
+    pub plan_tier: PlanTier,
+    pub billing_status: BillingStatus,
+    pub requires_board_selection: bool,
+    #[sqlx(skip)]
+    pub is_pro: bool,
+}
+
+pub async fn workspace_items(state: &AppState, user_id: &str) -> AppResult<Vec<WorkspaceListItem>> {
+    let mut items = sqlx::query_as::<_, WorkspaceListItem>(
+        "SELECT w.id,w.name,w.slug,m.role,m.seat_status,w.is_personal,w.plan_tier,
+                w.billing_status,w.requires_board_selection
+         FROM workspace_members m JOIN workspaces w ON w.id=m.workspace_id
+         WHERE m.user_id=$1
+         ORDER BY w.is_personal DESC, m.created_at, w.id",
+    )
+    .bind(user_id)
+    .fetch_all(&state.db)
+    .await?;
+    for item in &mut items {
+        item.is_pro = workspaces::plan_is_pro(item.plan_tier, item.billing_status);
+    }
+    Ok(items)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ListResponse {
+    items: Vec<WorkspaceListItem>,
+    active_workspace_id: String,
+}
+
+async fn list(State(state): State<AppState>, cookies: Cookies) -> AppResult<Json<ListResponse>> {
+    let user = session::require_current_user(&cookies, &state).await?;
+    let active = onboarding::resolve_active_workspace(&state.db, &user.id).await?;
+    Ok(Json(ListResponse {
+        items: workspace_items(&state, &user.id).await?,
+        active_workspace_id: active.id,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NameInput {
+    name: String,
+}
+
+async fn create(
+    State(state): State<AppState>,
+    cookies: Cookies,
+    AppJson(input): AppJson<NameInput>,
+) -> AppResult<(StatusCode, Json<Workspace>)> {
+    let user = session::require_current_user(&cookies, &state).await?;
+    let workspace =
+        onboarding::create_workspace_on_demand(&state.db, &user.id, &input.name).await?;
+    Ok((StatusCode::CREATED, Json(workspace)))
+}
+
+#[derive(Debug, Serialize, FromRow)]
+#[serde(rename_all = "camelCase")]
+pub struct MemberItem {
+    pub id: String,
+    pub user_id: String,
+    pub name: Option<String>,
+    pub email: String,
+    pub image: Option<String>,
+    pub role: WorkspaceRole,
+    pub is_billable: bool,
+    pub seat_status: SeatStatus,
+    pub joined_at: DateTime<Utc>,
+}
+
+async fn member_items(state: &AppState, workspace_id: &str) -> AppResult<Vec<MemberItem>> {
+    Ok(sqlx::query_as::<_, MemberItem>(
+        "SELECT m.id,m.user_id,u.name,u.email,u.image,m.role,m.is_billable,m.seat_status,
+                m.created_at AS joined_at
+         FROM workspace_members m JOIN users u ON u.id=m.user_id
+         WHERE m.workspace_id=$1 ORDER BY m.created_at,m.id",
+    )
+    .bind(workspace_id)
+    .fetch_all(&state.db)
+    .await?)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Seats {
+    /// Billable seats in use, including pending billable invitations.
+    used: i64,
+    /// Seats paid for (1 on Free).
+    limit: i32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceDetail {
+    workspace: Workspace,
+    is_pro: bool,
+    role: WorkspaceRole,
+    seats: Seats,
+    board_count: i64,
+    max_boards: Option<i64>,
+    members: Vec<MemberItem>,
+}
+
+async fn detail(
+    State(state): State<AppState>,
+    cookies: Cookies,
+    Path(workspace_id): Path<String>,
+) -> AppResult<Json<WorkspaceDetail>> {
+    let user = session::require_current_user(&cookies, &state).await?;
+    let role = require_member(&state.db, &workspace_id, &user.id, WorkspaceRole::Guest).await?;
+    let mut workspace = load_workspace(&state.db, &workspace_id).await?;
+    if role < WorkspaceRole::Admin {
+        // Only admins see how to fix billing.
+        workspace.paddle_update_payment_url = None;
+    }
+    let mut tx = state.db.begin().await?;
+    let used = lifecycle::billable_seat_count(&mut tx, &workspace_id).await?;
+    let board_count = lifecycle::board_count(&mut tx, &workspace_id).await?;
+    tx.commit().await?;
+    let is_pro = workspace.is_pro();
+    Ok(Json(WorkspaceDetail {
+        seats: Seats {
+            used,
+            limit: workspace.seat_limit,
+        },
+        board_count,
+        max_boards: (!is_pro).then_some(FREE_MAX_BOARDS),
+        is_pro,
+        role,
+        members: member_items(&state, &workspace_id).await?,
+        workspace,
+    }))
+}
+
+async fn rename(
+    State(state): State<AppState>,
+    cookies: Cookies,
+    Path(workspace_id): Path<String>,
+    AppJson(input): AppJson<NameInput>,
+) -> AppResult<Json<Workspace>> {
+    let user = session::require_current_user(&cookies, &state).await?;
+    let name = onboarding::workspace_name(&input.name)?;
+    require_member(&state.db, &workspace_id, &user.id, WorkspaceRole::Admin).await?;
+    sqlx::query("UPDATE workspaces SET name=$2,updated_at=now() WHERE id=$1")
+        .bind(&workspace_id)
+        .bind(name)
+        .execute(&state.db)
+        .await?;
+    Ok(Json(load_workspace(&state.db, &workspace_id).await?))
+}
+
+async fn remove(
+    State(state): State<AppState>,
+    cookies: Cookies,
+    Path(workspace_id): Path<String>,
+) -> AppResult<Json<Value>> {
+    let user = session::require_current_user(&cookies, &state).await?;
+    let mut tx = state.db.begin().await?;
+    let workspace = lock_workspace(&mut tx, &workspace_id).await?;
+    require_member(&mut *tx, &workspace_id, &user.id, WorkspaceRole::Owner).await?;
+    if workspace.is_personal {
+        return Err(AppError::Conflict(
+            "Your personal workspace can't be deleted. Delete its boards instead.".into(),
+        ));
+    }
+    if workspace.is_pro() && !workspace.cancel_at_period_end {
+        return Err(AppError::Conflict(
+            "Cancel the Pro plan before deleting this workspace.".into(),
+        ));
+    }
+    let affected: Vec<String> =
+        sqlx::query_scalar("SELECT user_id FROM workspace_members WHERE workspace_id=$1")
+            .bind(&workspace_id)
+            .fetch_all(&mut *tx)
+            .await?;
+    sqlx::query("DELETE FROM workspaces WHERE id=$1")
+        .bind(&workspace_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    for user_id in affected {
+        crate::routes::dashboard::invalidate_dashboard_counts_cache(&state.cache, &user_id).await;
+    }
+    Ok(Json(json!({ "success": true })))
+}
+
+async fn activate(
+    State(state): State<AppState>,
+    cookies: Cookies,
+    Path(workspace_id): Path<String>,
+) -> AppResult<Json<Value>> {
+    let user = session::require_current_user(&cookies, &state).await?;
+    onboarding::switch_workspace(&state.db, &user.id, &workspace_id).await?;
+    Ok(Json(json!({ "activeWorkspaceId": workspace_id })))
+}
+
+#[derive(Serialize)]
+struct Items<T> {
+    items: Vec<T>,
+}
+
+async fn members(
+    State(state): State<AppState>,
+    cookies: Cookies,
+    Path(workspace_id): Path<String>,
+) -> AppResult<Json<Items<MemberItem>>> {
+    let user = session::require_current_user(&cookies, &state).await?;
+    require_member(&state.db, &workspace_id, &user.id, WorkspaceRole::Guest).await?;
+    Ok(Json(Items {
+        items: member_items(&state, &workspace_id).await?,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoleInput {
+    role: String,
+}
+
+async fn change_member_role(
+    State(state): State<AppState>,
+    cookies: Cookies,
+    Path((workspace_id, member_id)): Path<(String, String)>,
+    AppJson(input): AppJson<RoleInput>,
+) -> AppResult<Json<Value>> {
+    let user = session::require_current_user(&cookies, &state).await?;
+    let (user_id, role) = seats::change_role(
+        &state.db,
+        state.seat_billing.as_ref(),
+        &user.id,
+        &workspace_id,
+        &member_id,
+        &input.role,
+    )
+    .await?;
+    crate::routes::dashboard::invalidate_dashboard_counts_cache(&state.cache, &user_id).await;
+    Ok(Json(json!({ "id": member_id, "role": role })))
+}
+
+/// Ends live editing sessions a member no longer has access to.
+async fn revoke_board_sessions(
+    state: &AppState,
+    workspace_id: &str,
+    user_id: &str,
+) -> AppResult<()> {
+    let boards: Vec<String> = sqlx::query_scalar(
+        "SELECT b.id FROM boards b
+         WHERE b.workspace_id=$1 AND b.owner_id<>$2
+           AND NOT EXISTS (SELECT 1 FROM board_members bm WHERE bm.board_id=b.id AND bm.user_id=$2)",
+    )
+    .bind(workspace_id)
+    .bind(user_id)
+    .fetch_all(&state.db)
+    .await?;
+    for board_id in boards {
+        state
+            .collaboration
+            .revoke_board_access(&board_id, user_id)
+            .await;
+    }
+    crate::routes::dashboard::invalidate_dashboard_counts_cache(&state.cache, user_id).await;
+    Ok(())
+}
+
+async fn remove_member(
+    State(state): State<AppState>,
+    cookies: Cookies,
+    Path((workspace_id, member_id)): Path<(String, String)>,
+) -> AppResult<Json<Value>> {
+    let user = session::require_current_user(&cookies, &state).await?;
+    let removed = seats::remove_member(
+        &state.db,
+        state.seat_billing.as_ref(),
+        &user.id,
+        &workspace_id,
+        &member_id,
+    )
+    .await?;
+    revoke_board_sessions(&state, &workspace_id, &removed).await?;
+    Ok(Json(json!({ "success": true })))
+}
+
+async fn leave(
+    State(state): State<AppState>,
+    cookies: Cookies,
+    Path(workspace_id): Path<String>,
+) -> AppResult<Json<Value>> {
+    let user = session::require_current_user(&cookies, &state).await?;
+    let member_id: String =
+        sqlx::query_scalar("SELECT id FROM workspace_members WHERE workspace_id=$1 AND user_id=$2")
+            .bind(&workspace_id)
+            .bind(&user.id)
+            .fetch_optional(&state.db)
+            .await?
+            .ok_or_else(|| AppError::NotFound("Workspace not found.".into()))?;
+    seats::remove_member(
+        &state.db,
+        state.seat_billing.as_ref(),
+        &user.id,
+        &workspace_id,
+        &member_id,
+    )
+    .await
+    .map_err(|error| match error {
+        AppError::Forbidden(_) => {
+            AppError::Forbidden("The owner must delete the workspace instead of leaving.".into())
+        }
+        other => other,
+    })?;
+    revoke_board_sessions(&state, &workspace_id, &user.id).await?;
+    Ok(Json(json!({ "success": true })))
+}
+
+async fn invitations(
+    State(state): State<AppState>,
+    cookies: Cookies,
+    Path(workspace_id): Path<String>,
+) -> AppResult<Json<Items<Invitation>>> {
+    let user = session::require_current_user(&cookies, &state).await?;
+    Ok(Json(Items {
+        items: seats::list_invitations(&state.db, &user.id, &workspace_id).await?,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InviteInput {
+    email: String,
+    role: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InviteResponse {
+    invitation: Invitation,
+    /// The link to share; also emailed to the invitee.
+    invite_url: String,
+    seats_used: i64,
+}
+
+fn invite_url(state: &AppState, token: &str) -> String {
+    format!(
+        "{}/invite/{token}",
+        state.config.frontend_base_url.trim_end_matches('/')
+    )
+}
+
+async fn invite(
+    State(state): State<AppState>,
+    cookies: Cookies,
+    Path(workspace_id): Path<String>,
+    AppJson(input): AppJson<InviteInput>,
+) -> AppResult<(StatusCode, Json<InviteResponse>)> {
+    let user = session::require_current_user(&cookies, &state).await?;
+    let created = seats::invite_member(
+        &state.db,
+        state.seat_billing.as_ref(),
+        &user.id,
+        &workspace_id,
+        &input.email,
+        &input.role,
+    )
+    .await?;
+    let url = invite_url(&state, &created.token);
+    let workspace_name = onboarding::display_name(&state.db, &created.workspace.id).await?;
+    let message = email::workspace_invitation(
+        &created.invitation.email,
+        user.name.as_deref(),
+        &workspace_name,
+        created.invitation.role.as_str(),
+        &url,
+        INVITE_TTL_DAYS,
+    );
+    let mailer = state.mailer.clone();
+    tokio::spawn(async move {
+        if let Err(error) = mailer.send(message).await {
+            tracing::error!(
+                subsystem = "workspaces",
+                event = "invitation_email_failed",
+                error = ?error,
+                "Invitation email could not be sent"
+            );
+        }
+    });
+    Ok((
+        StatusCode::CREATED,
+        Json(InviteResponse {
+            invitation: created.invitation,
+            invite_url: url,
+            seats_used: created.seats,
+        }),
+    ))
+}
+
+async fn revoke(
+    State(state): State<AppState>,
+    cookies: Cookies,
+    Path((workspace_id, invitation_id)): Path<(String, String)>,
+) -> AppResult<Json<Value>> {
+    let user = session::require_current_user(&cookies, &state).await?;
+    let seats = seats::revoke_invitation(
+        &state.db,
+        state.seat_billing.as_ref(),
+        &user.id,
+        &workspace_id,
+        &invitation_id,
+    )
+    .await?;
+    Ok(Json(json!({ "success": true, "seatsUsed": seats })))
+}
+
+async fn preview_invitation(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+) -> AppResult<Json<onboarding::InvitationPreview>> {
+    Ok(Json(
+        onboarding::preview_invitation(&state.db, &token).await?,
+    ))
+}
+
+async fn accept_invitation(
+    State(state): State<AppState>,
+    cookies: Cookies,
+    Path(token): Path<String>,
+) -> AppResult<Json<Workspace>> {
+    let user = session::require_current_user(&cookies, &state).await?;
+    let mut tx = state.db.begin().await?;
+    let workspace = onboarding::accept_invitation(&mut tx, &user.id, &token).await?;
+    tx.commit().await?;
+    crate::routes::dashboard::invalidate_dashboard_counts_cache(&state.cache, &user.id).await;
+    Ok(Json(workspace))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SelectActiveInput {
+    active_board_ids: Vec<String>,
+}
+
+async fn select_active_boards(
+    State(state): State<AppState>,
+    cookies: Cookies,
+    Path(workspace_id): Path<String>,
+    AppJson(input): AppJson<SelectActiveInput>,
+) -> AppResult<Json<Value>> {
+    let user = session::require_current_user(&cookies, &state).await?;
+    let mut tx = state.db.begin().await?;
+    let workspace = lock_workspace(&mut tx, &workspace_id).await?;
+    require_member(&mut *tx, &workspace_id, &user.id, WorkspaceRole::Admin).await?;
+    if workspace.is_pro() {
+        return Err(AppError::BadRequest(
+            "Every board is editable on Pro; there's nothing to choose.".into(),
+        ));
+    }
+    lifecycle::select_active_boards(&mut tx, &workspace_id, &input.active_board_ids).await?;
+    tx.commit().await?;
+    Ok(Json(json!({ "success": true })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckoutInput {
+    interval: BillingInterval,
+}
+
+async fn checkout(
+    State(state): State<AppState>,
+    cookies: Cookies,
+    Path(workspace_id): Path<String>,
+    AppJson(input): AppJson<CheckoutInput>,
+) -> AppResult<Json<workspaces::billing::PaddleCheckout>> {
+    let user = session::require_current_user(&cookies, &state).await?;
+    require_member(&state.db, &workspace_id, &user.id, WorkspaceRole::Owner).await?;
+    let workspace = load_workspace(&state.db, &workspace_id).await?;
+    if workspace.is_pro() {
+        return Err(AppError::Conflict(
+            "This workspace is already on Pro.".into(),
+        ));
+    }
+    // Seats to buy: everyone who had one before (suspended members and
+    // invitations come back on upgrade), and at least the owner.
+    let seats: i64 = sqlx::query_scalar(
+        "SELECT GREATEST(1,
+            (SELECT count(*) FROM workspace_members WHERE workspace_id=$1 AND is_billable)
+          + (SELECT count(*) FROM workspace_invitations
+             WHERE workspace_id=$1 AND status IN ('PENDING','SUSPENDED_BY_PLAN')
+               AND role::text<>'GUEST' AND expires_at>now()))",
+    )
+    .bind(&workspace_id)
+    .fetch_one(&state.db)
+    .await?;
+    Ok(Json(
+        state
+            .seat_billing
+            .create_checkout(&workspace_id, input.interval, seats, &user.email)
+            .await?,
+    ))
+}
+
+/// The workspace's subscription, for an admin: Pro with a Paddle
+/// subscription, or `None` on Free.
+async fn admin_subscription(
+    state: &AppState,
+    cookies: &Cookies,
+    workspace_id: &str,
+) -> AppResult<Option<(Workspace, String, BillingInterval)>> {
+    let user = session::require_current_user(cookies, state).await?;
+    require_member(&state.db, workspace_id, &user.id, WorkspaceRole::Admin).await?;
+    let workspace = load_workspace(&state.db, workspace_id).await?;
+    if !workspace.is_pro() {
+        return Ok(None);
+    }
+    match (
+        workspace.paddle_subscription_id.clone(),
+        workspace.billing_interval,
+    ) {
+        (Some(subscription), Some(interval)) => Ok(Some((workspace, subscription, interval))),
+        _ => Ok(None),
+    }
+}
+
+/// Price per seat and the next renewal, for the Members & Teams card.
+/// Free workspaces have no charges: every amount is 0.
+async fn billing_summary(
+    State(state): State<AppState>,
+    cookies: Cookies,
+    Path(workspace_id): Path<String>,
+) -> AppResult<Json<workspaces::billing::SeatCosts>> {
+    let Some((workspace, subscription, _)) =
+        admin_subscription(&state, &cookies, &workspace_id).await?
+    else {
+        return Ok(Json(workspaces::billing::SeatCosts::default()));
+    };
+    let mut costs = state.seat_billing.billing_summary(&subscription).await?;
+    if costs.seats == 0 {
+        costs.seats = i64::from(workspace.seat_limit);
+    }
+    Ok(Json(costs))
+}
+
+/// What inviting one more Member or Admin would cost: the prorated charge
+/// now and the next renewal with the extra seat. Nothing is changed.
+/// Guests are free, so the UI doesn't ask for them.
+async fn seat_preview(
+    State(state): State<AppState>,
+    cookies: Cookies,
+    Path(workspace_id): Path<String>,
+) -> AppResult<Json<workspaces::billing::SeatCosts>> {
+    let Some((workspace, subscription, interval)) =
+        admin_subscription(&state, &cookies, &workspace_id).await?
+    else {
+        return Ok(Json(workspaces::billing::SeatCosts::default()));
+    };
+    let mut tx = state.db.begin().await?;
+    let seats_after = lifecycle::billable_seat_count(&mut tx, &workspace_id)
+        .await?
+        .max(1)
+        + 1;
+    tx.commit().await?;
+    if seats_after <= i64::from(workspace.seat_limit) {
+        // A seat is already paid for and unused: no charge.
+        let mut costs = state.seat_billing.billing_summary(&subscription).await?;
+        costs.charge_now_minor = 0;
+        return Ok(Json(costs));
+    }
+    Ok(Json(
+        state
+            .seat_billing
+            .preview_seats(&subscription, interval, seats_after)
+            .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ConfirmInput {
+    transaction_id: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConfirmResponse {
+    is_pro: bool,
+}
+
+/// Called by the UI right after Paddle's checkout completes. Asks Paddle
+/// whether the transaction is paid and, once it is, applies the new
+/// subscription without waiting for the webhook. Safe to call repeatedly.
+async fn confirm_checkout(
+    State(state): State<AppState>,
+    cookies: Cookies,
+    Path(workspace_id): Path<String>,
+    AppJson(input): AppJson<ConfirmInput>,
+) -> AppResult<Json<ConfirmResponse>> {
+    let user = session::require_current_user(&cookies, &state).await?;
+    require_member(&state.db, &workspace_id, &user.id, WorkspaceRole::Owner).await?;
+    let already_pro = load_workspace(&state.db, &workspace_id).await?.is_pro();
+    let Some(paid) = state
+        .seat_billing
+        .checkout_subscription(input.transaction_id.trim())
+        .await?
+    else {
+        return Ok(Json(ConfirmResponse {
+            is_pro: already_pro,
+        }));
+    };
+    if paid.workspace_id.as_deref() != Some(workspace_id.as_str()) {
+        return Err(AppError::Forbidden(
+            "This payment was made for a different workspace.".into(),
+        ));
+    }
+    if let Some(owner) =
+        workspaces::billing::record_workspace_invoice(&state.db, &paid.transaction).await?
+    {
+        crate::routes::billing::forget_invoices(&state, &owner).await;
+    }
+    if already_pro {
+        return Ok(Json(ConfirmResponse { is_pro: true }));
+    }
+    let outcome =
+        workspaces::billing::apply_checkout_subscription(&state.db, &workspace_id, paid).await?;
+    workspaces::notifier::send_in_background(
+        state.db.clone(),
+        state.mailer.clone(),
+        state.config.frontend_base_url.clone(),
+        outcome.emails,
+    );
+    Ok(Json(ConfirmResponse {
+        is_pro: load_workspace(&state.db, &workspace_id).await?.is_pro(),
+    }))
+}
+
+async fn owner_subscription(
+    state: &AppState,
+    cookies: &Cookies,
+    workspace_id: &str,
+) -> AppResult<String> {
+    let user = session::require_current_user(cookies, state).await?;
+    require_member(&state.db, workspace_id, &user.id, WorkspaceRole::Owner).await?;
+    let workspace = load_workspace(&state.db, workspace_id).await?;
+    match (workspace.is_pro(), workspace.paddle_subscription_id) {
+        (true, Some(id)) => Ok(id),
+        _ => Err(AppError::BadRequest(
+            "This workspace has no Pro subscription.".into(),
+        )),
+    }
+}
+
+async fn cancel(
+    State(state): State<AppState>,
+    cookies: Cookies,
+    Path(workspace_id): Path<String>,
+) -> AppResult<Json<Value>> {
+    let subscription = owner_subscription(&state, &cookies, &workspace_id).await?;
+    state
+        .seat_billing
+        .cancel_at_period_end(&subscription)
+        .await?;
+    sqlx::query("UPDATE workspaces SET cancel_at_period_end=true, updated_at=now() WHERE id=$1")
+        .bind(&workspace_id)
+        .execute(&state.db)
+        .await?;
+    Ok(Json(json!({ "cancelAtPeriodEnd": true })))
+}
+
+async fn resume(
+    State(state): State<AppState>,
+    cookies: Cookies,
+    Path(workspace_id): Path<String>,
+) -> AppResult<Json<Value>> {
+    let subscription = owner_subscription(&state, &cookies, &workspace_id).await?;
+    state.seat_billing.resume(&subscription).await?;
+    sqlx::query("UPDATE workspaces SET cancel_at_period_end=false, updated_at=now() WHERE id=$1")
+        .bind(&workspace_id)
+        .execute(&state.db)
+        .await?;
+    Ok(Json(json!({ "cancelAtPeriodEnd": false })))
+}

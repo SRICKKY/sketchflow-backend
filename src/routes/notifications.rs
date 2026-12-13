@@ -24,23 +24,6 @@ use crate::{
 const DEFAULT_PAGE_SIZE: i64 = 20;
 const MAX_PAGE_SIZE: i64 = 50;
 
-const ACTIVE_PLAN: &str = r#"
-    EXISTS (
-        SELECT 1
-        FROM users notification_user
-        WHERE notification_user.id = n.recipient_id
-          AND (
-            (notification_user.plan = 'pro' AND notification_user.plan_expires_at > now())
-            OR EXISTS (
-                SELECT 1 FROM subscriptions notification_subscription
-                WHERE notification_subscription.user_id = n.recipient_id
-                  AND notification_subscription.status = 'active'
-                  AND notification_subscription.expires_at > now()
-            )
-          )
-    )
-"#;
-
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/notifications", get(list_notifications))
@@ -360,18 +343,11 @@ fn push_eligible_filter(query: &mut QueryBuilder<'_, Postgres>, user_id: &str) {
                             WHERE bm.board_id = b.id
                               AND bm.user_id = n.recipient_id
                         )
-                        OR (
-                            b.workspace_id IS NOT NULL
-                            AND "#,
-    );
-    query.push(ACTIVE_PLAN);
-    query.push(
-        r#"
-                            AND EXISTS (
-                                SELECT 1 FROM workspace_members wm
-                                WHERE wm.workspace_id = b.workspace_id
-                                  AND wm.user_id = n.recipient_id
-                            )
+                        OR EXISTS (
+                            SELECT 1 FROM workspace_members wm
+                            WHERE wm.workspace_id = b.workspace_id
+                              AND wm.user_id = n.recipient_id
+                              AND wm.seat_status = 'ACTIVE'
                         )
                       )
                 )
@@ -379,15 +355,11 @@ fn push_eligible_filter(query: &mut QueryBuilder<'_, Postgres>, user_id: &str) {
             OR (
                 n.board_id IS NULL
                 AND n.workspace_id IS NOT NULL
-                AND "#,
-    );
-    query.push(ACTIVE_PLAN);
-    query.push(
-        r#"
                 AND EXISTS (
                     SELECT 1 FROM workspace_members wm
                     WHERE wm.workspace_id = n.workspace_id
                       AND wm.user_id = n.recipient_id
+                      AND wm.seat_status = 'ACTIVE'
                 )
             )
         )
@@ -737,22 +709,11 @@ pub(crate) async fn eligible_board_recipients(
                         SELECT 1 FROM board_members bm
                         WHERE bm.board_id = b.id AND bm.user_id = candidate.id
                     )
-                    OR (
-                        b.workspace_id IS NOT NULL
-                        AND (
-                            (candidate.plan = 'pro' AND candidate.plan_expires_at > now())
-                            OR EXISTS (
-                                SELECT 1 FROM subscriptions s
-                                WHERE s.user_id = candidate.id
-                                  AND s.status = 'active'
-                                  AND s.expires_at > now()
-                            )
-                        )
-                        AND EXISTS (
-                            SELECT 1 FROM workspace_members wm
-                            WHERE wm.workspace_id = b.workspace_id
-                              AND wm.user_id = candidate.id
-                        )
+                    OR EXISTS (
+                        SELECT 1 FROM workspace_members wm
+                        WHERE wm.workspace_id = b.workspace_id
+                          AND wm.user_id = candidate.id
+                          AND wm.seat_status = 'ACTIVE'
                     )
                 )
           )
@@ -969,13 +930,17 @@ mod tests {
             .await
             .unwrap();
         }
+        crate::workspaces::testing::default_boards_to_personal_workspace(&db).await;
+        for (id, pro) in [("owner", true), ("member", false), ("invitee", true)] {
+            crate::workspaces::testing::personal_workspace(&db, id, pro).await;
+        }
         sqlx::query("INSERT INTO boards(id,name,owner_id) VALUES('board-1','Planning','owner')")
             .execute(&db)
             .await
             .unwrap();
         sqlx::query(
-            "INSERT INTO workspaces(id,name,slug,created_by_id)
-             VALUES('workspace-1','Team','team','owner')",
+            "INSERT INTO workspaces(id,name,slug,created_by_id,owner_id,plan_tier,seat_limit)
+             VALUES('workspace-1','Team','team','owner','owner','PRO',5)",
         )
         .execute(&db)
         .await
@@ -1023,9 +988,12 @@ mod tests {
             config: Arc::new(config),
             collaboration: crate::routes::collaboration::CollaborationHub::default(),
             cache: crate::cache::RedisCache::default(),
+            seat_billing: Arc::new(crate::workspaces::testing::RecordingSeatBilling::default()),
+            mailer: Arc::new(crate::workspaces::testing::RecordingMailer::default()),
         };
         let app = crate::routes::dashboard::router()
             .merge(crate::routes::editor::router())
+            .merge(crate::routes::workspaces::router())
             .merge(router())
             .layer(CookieManagerLayer::new())
             .with_state(state);
@@ -1044,15 +1012,31 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::CREATED);
-        let (status, _) = request(
+        let (status, invite) = request(
             &app,
             Some(&owner_token),
             "POST",
-            "/api/workspaces/workspace-1/members",
+            "/api/workspaces/workspace-1/invitations",
             Some(json!({"email":"invitee@test.invalid","role":"MEMBER"})),
         )
         .await;
         assert_eq!(status, StatusCode::CREATED);
+        let invite_token = invite["inviteUrl"]
+            .as_str()
+            .unwrap()
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .to_string();
+        let (status, _) = request(
+            &app,
+            Some(&invitee_token),
+            "POST",
+            &format!("/api/invitations/{invite_token}/accept"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
         let (status, invitee_page) = request(
             &app,
             Some(&invitee_token),
@@ -1140,7 +1124,18 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(second_page["items"].as_array().unwrap().len(), 2);
-        assert!(second_page["nextCursor"].is_null());
+        let cursor = second_page["nextCursor"].as_str().unwrap();
+        let (status, third_page) = request(
+            &app,
+            Some(&token),
+            "GET",
+            &format!("/api/notifications?limit=2&cursor={cursor}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(third_page["items"].as_array().unwrap().len(), 1);
+        assert!(third_page["nextCursor"].is_null());
         assert_ne!(first_page["items"][0]["id"], second_page["items"][0]["id"]);
 
         let boundary = first_page["readAllBefore"].as_str().unwrap();

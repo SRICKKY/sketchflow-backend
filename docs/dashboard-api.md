@@ -58,34 +58,43 @@ interface TemplateSummary {
 
 ## Dashboard and capabilities
 
-`GET /api/dashboard`:
+`GET /api/dashboard`, for the active workspace (see "Active workspace" below):
 
 ```json
 {
   "capabilities": {
     "isPro": false,
-    "ownedBoards": 0,
-    "maxOwnedBoards": 5,
+    "ownedBoards": 1,
+    "maxOwnedBoards": 3,
     "canCreateBoard": true,
     "canSaveTemplates": false
   },
+  "activeWorkspace": { "...WorkspaceInfo": "", "role": "OWNER" },
   "workspaces": [],
-  "counts": {
-    "favorites": 0,
-    "trash": 0
-  }
+  "counts": { "favorites": 0, "trash": 0 }
 }
 ```
 
-`workspaces` contains `WorkspaceSummary` rows. `maxOwnedBoards` is `null` for
-Pro (unlimited). Free/expired users receive an empty workspace list. `counts`
-contains the caller's accessible active favorites and owned boards in Trash.
+Plans belong to **workspaces**, not users. `capabilities` describe the active
+workspace: `isPro` is true when its `planTier` is `PRO` and its
+`billingStatus` is `ACTIVE`, `TRIALING` or `PAST_DUE`. `ownedBoards` counts the
+workspace's boards; `maxOwnedBoards` is 3 on Free and `null` on Pro.
+`workspaces` lists every workspace the caller belongs to (`WorkspaceSummary`),
+including suspended seats. `counts` covers the caller's accessible favorites and
+owned boards in Trash.
 
-Active Pro is resolved by the existing billing service: a live subscription
-or `plan=pro` with a future `plan_expires_at`; a bare Pro label is insufficient.
-Free users may own **five personal boards**. Workspace boards do not count.
-Free board owners may have **two total board members, including the owner**.
-An active Pro owner has no board/member count cap.
+Free workspaces have **3 boards**, **1 paid seat**, no version history, no AI
+drawing (MCP writes), no collections or shared templates and no public links.
+Free board owners may still share a board with **two people in total,
+including the owner**. Pro workspaces have no board or member cap.
+
+### Active workspace
+
+Every board belongs to a workspace. Each account gets a personal workspace at
+sign-up, unless it signed up through an invitation. The active workspace is the
+`x-workspace-id` request header when the caller has an active seat there,
+otherwise the one last opened (`POST /api/workspaces/{id}/activate`), otherwise
+the caller's personal workspace.
 
 Board creation locks the owner row before checking the cap. Membership
 mutations lock the resource before checking authorization, uniqueness and caps,
@@ -108,15 +117,17 @@ preventing concurrent requests from bypassing limits or owner protections.
 
 List query parameters:
 
-- `scope=owned` (default): caller-owned personal boards.
+- `scope=owned` (default): boards in the active workspace. Each has `locked`:
+  true when the workspace is on Free and the board isn't one of the 3 kept
+  editable.
 - `scope=shared`: personal boards directly shared with the caller, excluding
   caller-owned boards.
 - `scope=favorites`: favorite boards the caller can currently access.
 - `scope=trash`: caller-owned boards in Trash.
 - `collectionId=<id>`: filter caller-owned boards by a private collection.
   Requires an active Pro subscription and collection ownership.
-- `workspaceId=<id>`: list all boards in that workspace instead of the personal
-  scope. Requires an active Pro workspace membership.
+- `workspaceId=<id>`: list the boards in that workspace instead of the active
+  one. Requires an active seat there.
 - `q=<text>`: case-insensitive literal substring of the name, trimmed, at most
   200 characters. `%` and `_` are literal characters, not SQL wildcards.
 
@@ -136,11 +147,12 @@ can move boards ahead of the current cursor; refresh to see those changes.
 Category filtering and template search are client-side.
 
 Board names are trimmed and must contain 1–80 characters. The default name is
-`Untitled board`, or the selected template's name. Workspace IDs must identify
-an existing workspace in which the caller has an active Pro membership
-(MEMBER or higher). Send `{}` for a default create/duplicate, not an empty body.
-Duplicating without `workspaceId` creates a **personal** board, even when the
-source is a workspace board. Templates are private to their creator.
+`Untitled board`, or the selected template's name. A `workspaceId` must name a
+workspace where the caller has an active MEMBER, ADMIN or OWNER seat (guests
+can't create boards); without it the board goes to the active workspace.
+Creating a fourth board on Free returns 402 `UPGRADE_REQUIRED`. Send `{}` for a
+default create/duplicate, not an empty body. Templates are private to their
+creator.
 
 Creating from a template and duplicating copy the persisted elements, mint
 fresh element IDs, and remap grouping, frame and binding references. The copied
@@ -244,44 +256,76 @@ The frontend must explicitly explain that it imports elements only.
 
 ## Workspaces
 
-All workspace detail/mutation operations require an **active Pro caller**.
-Adding a member also requires an **active Pro invitee**, checked before
-insertion. No invitation email or pending invitation record is created:
-successful add immediately grants an existing account membership.
+Roles: `OWNER`, `ADMIN`, `MEMBER` and `GUEST`. Owners, admins and members take
+a **paid seat**; guests are free and can only view the workspace's boards.
+Pro is billed per paid seat through Paddle, and seat changes are prorated
+straight away.
 
 | Method / endpoint | Request | Response / minimum role |
 | --- | --- | --- |
-| `GET /api/workspaces` | — | `{items: WorkspaceSummary[]}`; empty when not Pro |
-| `POST /api/workspaces` | `{name}` | 201 `WorkspaceSummary`; caller becomes OWNER |
-| `GET /api/workspaces/{id}` | — | `WorkspaceSummary & {members: Member<WorkspaceRole>[]}`; MEMBER |
-| `PATCH /api/workspaces/{id}` | `{name}` | `WorkspaceSummary`; ADMIN |
-| `DELETE /api/workspaces/{id}` | — | `{success:true}`; OWNER |
-| `GET /api/workspaces/{id}/members` | — | `{items: Member<WorkspaceRole>[]}`; MEMBER |
-| `POST /api/workspaces/{id}/members` | `{email, role:"ADMIN"\|"MEMBER"}` | 201 `Member`; ADMIN |
-| `PATCH /api/workspaces/{id}/members/{memberId}` | `{role:"ADMIN"\|"MEMBER"}` | `Member`; ADMIN |
+| `GET /api/workspaces` | — | `{items: WorkspaceSummary[], activeWorkspaceId}` |
+| `POST /api/workspaces` | `{name}` | 201 `WorkspaceInfo`; one Free workspace per owner, a second is 402 |
+| `GET /api/workspaces/{id}` | — | `{workspace, isPro, role, seats:{used,limit}, boardCount, maxBoards, members}`; any seat |
+| `PATCH /api/workspaces/{id}` | `{name}` | `WorkspaceInfo`; ADMIN |
+| `DELETE /api/workspaces/{id}` | — | `{success:true}`; OWNER. 409 while a subscription is live: cancel first |
+| `POST /api/workspaces/{id}/activate` | — | `{success:true}`; remembers it as the caller's active workspace |
+| `GET /api/workspaces/{id}/members` | — | `{items: WorkspaceMember[]}`; any seat |
+| `PATCH /api/workspaces/{id}/members/{memberId}` | `{role}` | `WorkspaceMember`; ADMIN (only the owner grants ADMIN) |
 | `DELETE /api/workspaces/{id}/members/{memberId}` | — | `{success:true}`; ADMIN |
-| `POST /api/workspaces/{id}/leave` | No body | `{success:true}`; non-owner MEMBER or higher |
+| `POST /api/workspaces/{id}/leave` | — | `{success:true}`; anyone but the owner |
+| `GET /api/workspaces/{id}/invitations` | — | `{items: Invitation[]}`; ADMIN |
+| `POST /api/workspaces/{id}/invitations` | `{email, role}` | 201 `{invitation, inviteUrl, seatsUsed}`; ADMIN |
+| `DELETE /api/workspaces/{id}/invitations/{invitationId}` | — | `{success:true}`; ADMIN |
+| `POST /api/workspaces/{id}/boards/select-active` | `{activeBoardIds}` (1–3) | `{success:true}`; ADMIN, Free only |
+| `POST /api/workspaces/{id}/billing/checkout` | `{interval:"MONTH"\|"YEAR"}` | `{transactionId, clientToken, environment}` for Paddle.js; OWNER |
+| `POST /api/workspaces/{id}/billing/confirm` | `{transactionId}` | `{isPro}`; OWNER. Called after Paddle's checkout completes: checks the transaction with Paddle and applies the subscription without waiting for the webhook. Safe to repeat; records the first invoice |
+| `GET /api/workspaces/{id}/billing/summary` | — | `SeatCosts`; ADMIN+. Price per seat and next renewal. All amounts 0 on Free |
+| `GET /api/workspaces/{id}/billing/seat-preview` | — | `SeatCosts`; ADMIN+. What one more Member/Admin would cost (Paddle preview, nothing changes). `chargeNowMinor` 0 when an unused paid seat exists |
+| `POST /api/workspaces/{id}/billing/cancel` | — | `{success:true}`; OWNER. Pro runs to the end of the paid period |
+| `POST /api/workspaces/{id}/billing/resume` | — | `{success:true}`; OWNER, before the period ends |
+| `GET /api/invitations/{token}` | — | `{workspaceName, inviterName, email, role, status, expired}`; no session needed |
+| `POST /api/invitations/{token}/accept` | — | `WorkspaceInfo`; signed in as the invited email |
 
-Workspace names are trimmed, 2–40 characters. Slugs are unique and stable on
-rename. The owner cannot be removed/demoted; ownership transfer is not exposed.
-An owner must delete their workspace rather than leave it. Deleting a workspace
-atomically deletes all its boards (including their elements and collaboration
-history), memberships, and the workspace itself. It does not convert those
-boards to personal boards.
+`SeatCosts` is `{currency, interval: "MONTH"|"YEAR"|null, pricePerSeatMinor, seats, chargeNowMinor, nextChargeMinor, nextBilledAt}`. Amounts are minor units (cents); `pricePerSeatMinor` is before tax, the charges include tax.
 
-Role-management semantics match the Next.js service: ADMIN may add, update and
-remove non-owner members, including other admins. MEMBER may create boards but
-not rename/delete the workspace or manage its members.
+`GET /api/billing/overview` describes the **active workspace's** plan (`x-workspace-id`), with `workspaceId`, `seats` and `cancelAtPeriodEnd`. `GET /api/billing/invoices` lists the signed-in user's invoices: every paid workspace transaction (first payment, renewals, added seats) is recorded once as an invoice for the workspace owner, from the confirm step or Paddle's `transaction.completed` webhook.
+
+Workspace names are trimmed, 2–40 characters; slugs are unique and stable on
+rename. The owner can't be removed, demoted or leave.
+
+**Seats and invitations.** Inviting a paid role on a Pro workspace adds a seat
+to the Paddle subscription at once (prorated), under a row lock on the
+workspace so concurrent invites each bill one seat. On Free, only guests can be
+invited (402 otherwise). Invitations expire after 7 days and are emailed with a
+link to `/invite/{token}`. Signing up with `inviteToken` (email) or
+`invite_token` (Google/GitHub start URL) joins that workspace and creates no
+personal workspace.
+
+**Billing lifecycle.** Paddle subscription webhooks (`POST /api/webhooks/paddle`)
+are idempotent and ordered by event time. `PAST_DUE` keeps Pro on while Paddle
+retries; owners and admins get the update-payment link. When the subscription
+is canceled the workspace drops to Free without deleting anything: the 3 most
+recently edited boards stay editable and the rest are locked (readable,
+deletable, not editable), other paid seats are suspended, pending paid
+invitations pause, and `requiresBoardSelection` asks an admin to choose the 3
+boards. Reactivating restores everything. A daily job sends renewal and
+payment reminders; each email is sent once per workspace and period.
 
 ## Errors
 
-Errors are JSON `{ "error": "Human-readable explanation." }`:
+Errors are JSON `{ "error": "Human-readable explanation." }`, plus `code` for
+plan errors the UI acts on:
 
 - 400: malformed JSON/unsupported fields, invalid name/email/role/template data.
 - 401: missing, invalid or expired session.
-- 403: insufficient role, inactive Pro, plan limit, or immutable owner.
+- 402 `UPGRADE_REQUIRED`: the workspace's plan doesn't include this (a fourth
+  board, a paid invite on Free, version history, AI drawing, public links,
+  collections).
+- 403: insufficient role; `SEAT_SUSPENDED` when the caller's seat is paused;
+  `BOARD_LOCKED_BY_PLAN` when editing a locked board.
 - 404: inaccessible/missing resource, unknown account, or cross-resource member.
-- 409: account already a member.
+- 409: already a member, used or expired invitation, or deleting a workspace
+  with a live subscription.
 - 500: unexpected database/service failure; details are not exposed.
 
 ## Existing read-only board preview

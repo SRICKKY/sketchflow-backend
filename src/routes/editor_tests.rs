@@ -107,6 +107,8 @@ async fn editor_http_flows_and_revision_checks() {
         config: Arc::new(config),
         collaboration: crate::routes::collaboration::CollaborationHub::default(),
         cache: crate::cache::RedisCache::default(),
+        seat_billing: Arc::new(crate::workspaces::testing::RecordingSeatBilling::default()),
+        mailer: Arc::new(crate::workspaces::testing::RecordingMailer::default()),
     };
     let app = router()
         .merge(crate::routes::notifications::router())
@@ -123,6 +125,9 @@ async fn editor_http_flows_and_revision_checks() {
             .await
             .unwrap();
     }
+    crate::workspaces::testing::default_boards_to_personal_workspace(&db).await;
+    crate::workspaces::testing::personal_workspace(&db, "editor_owner", true).await;
+    crate::workspaces::testing::personal_workspace(&db, "editor_viewer", false).await;
     sqlx::query("INSERT INTO boards (id, name, owner_id) VALUES ('editor-board', 'Editor board', 'editor_owner')")
         .execute(&db)
         .await

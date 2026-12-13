@@ -134,7 +134,8 @@ pub(super) async fn prepare(
         }
     };
 
-    let owner_is_pro = store::owner_is_pro(&app.db, owner_id).await?;
+    let owner_is_pro = store::board_is_pro(&app.db, board_id).await?;
+    let _ = owner_id;
     let image_count = board
         .iter()
         .filter(|element| element["type"] == "image")

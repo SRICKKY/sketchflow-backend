@@ -1,0 +1,572 @@
+//! Database-backed tests for workspace subscriptions: onboarding across
+//! workspaces, plan isolation, seat billing under concurrency, the billing
+//! lifecycle, and exactly-once webhooks and emails.
+//!
+//! Like the other DB tests they need an explicit loopback Postgres whose
+//! database name ends in `_test`: set `DASHBOARD_TEST_DATABASE_URL` and run
+//! `cargo test -- --ignored`. Each test works in its own throwaway schema.
+
+use std::{str::FromStr, sync::Arc};
+
+use chrono::{Duration, Utc};
+use serde_json::{json, Value};
+use sqlx::{
+    postgres::{PgConnectOptions, PgPoolOptions},
+    PgPool,
+};
+
+use super::{
+    billing::{
+        apply_checkout_subscription, handle_webhook_event, record_workspace_invoice,
+        CheckoutSubscription,
+    },
+    context::WorkspaceContext,
+    load_workspace,
+    notifier::{run_billing_notifications, send_billing_email},
+    onboarding::{
+        accept_invitation, display_name, handle_post_registration, preview_invitation,
+        switch_workspace,
+    },
+    require_feature,
+    seats::invite_member,
+    testing::{personal_workspace, RecordingMailer, RecordingSeatBilling},
+    BillingStatus, EmailType, Feature, PlanTier, SeatStatus,
+};
+use crate::{error::AppError, models::user::User, state::AppState};
+
+async fn test_db() -> PgPool {
+    let url =
+        std::env::var("DASHBOARD_TEST_DATABASE_URL").expect("set DASHBOARD_TEST_DATABASE_URL");
+    let options = PgConnectOptions::from_str(&url).unwrap();
+    assert!(matches!(
+        options.get_host(),
+        "127.0.0.1" | "localhost" | "::1"
+    ));
+    assert!(options.get_database().unwrap().ends_with("_test"));
+    let admin = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options.clone())
+        .await
+        .unwrap();
+    let schema = format!("workspace_test_{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let db = PgPoolOptions::new()
+        .max_connections(10)
+        .connect_with(options.options([("search_path", schema.as_str())]))
+        .await
+        .unwrap();
+    sqlx::migrate!("./migrations").run(&db).await.unwrap();
+    db
+}
+
+fn state(db: &PgPool, billing: &RecordingSeatBilling, mailer: &RecordingMailer) -> AppState {
+    AppState {
+        db: db.clone(),
+        config: Arc::new(crate::config::AppConfig::from_env()),
+        collaboration: crate::routes::collaboration::CollaborationHub::default(),
+        cache: crate::cache::RedisCache::default(),
+        seat_billing: Arc::new(billing.clone()),
+        mailer: Arc::new(mailer.clone()),
+    }
+}
+
+async fn user(db: &PgPool, id: &str) {
+    sqlx::query("INSERT INTO users(id,name,email) VALUES($1,$1,$2)")
+        .bind(id)
+        .bind(format!("{id}@test.invalid"))
+        .execute(db)
+        .await
+        .unwrap();
+}
+
+async fn load_user(db: &PgPool, id: &str) -> User {
+    sqlx::query_as("SELECT * FROM users WHERE id=$1")
+        .bind(id)
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+/// A Pro workspace owned by `owner`, billed for `seats` seats through the
+/// Paddle subscription `sub_<id>`.
+async fn pro_workspace(db: &PgPool, id: &str, owner: &str, seats: i32, interval: &str) {
+    sqlx::query(
+        "INSERT INTO workspaces(id,name,slug,created_by_id,owner_id,plan_tier,billing_status,
+                                seat_limit,billing_interval,paddle_subscription_id,current_period_end)
+         VALUES($1,$1,$1,$2,$2,'PRO','ACTIVE',$3,$4::workspace_billing_interval,'sub_'||$1,
+                now()+interval '30 days')",
+    )
+    .bind(id)
+    .bind(owner)
+    .bind(seats)
+    .bind(interval)
+    .execute(db)
+    .await
+    .unwrap();
+    add_member(db, id, owner, "OWNER").await;
+}
+
+async fn add_member(db: &PgPool, workspace: &str, user_id: &str, role: &str) {
+    sqlx::query(
+        "INSERT INTO workspace_members(id,workspace_id,user_id,role,is_billable,seat_status)
+         VALUES($1||':'||$2,$1,$2,$3::workspace_role,$3<>'GUEST','ACTIVE')",
+    )
+    .bind(workspace)
+    .bind(user_id)
+    .bind(role)
+    .execute(db)
+    .await
+    .unwrap();
+}
+
+async fn boards(db: &PgPool, workspace: &str, owner: &str, count: i32) {
+    sqlx::query(
+        "INSERT INTO boards(id,name,owner_id,workspace_id,updated_at)
+         SELECT $1||'-board-'||n,'Board '||n,$2,$1,
+                '2026-01-01T00:00:00Z'::timestamptz+n*interval '1 hour'
+         FROM generate_series(1,$3) n",
+    )
+    .bind(workspace)
+    .bind(owner)
+    .bind(count)
+    .execute(db)
+    .await
+    .unwrap();
+}
+
+async fn last_active(db: &PgPool, user_id: &str) -> Option<String> {
+    sqlx::query_scalar("SELECT last_active_workspace_id FROM users WHERE id=$1")
+        .bind(user_id)
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+fn assert_upgrade_required(result: Result<(), AppError>) {
+    match result {
+        Err(AppError::Coded { status, code, .. }) => {
+            assert_eq!((status, code), (402, "UPGRADE_REQUIRED"))
+        }
+        other => panic!("expected UPGRADE_REQUIRED, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires explicit loopback DASHBOARD_TEST_DATABASE_URL ending in _test"]
+async fn invited_signup_joins_three_pro_workspaces_without_a_personal_one() {
+    let db = test_db().await;
+    let billing = RecordingSeatBilling::default();
+    for (workspace, owner) in [("acme", "o1"), ("globex", "o2"), ("initech", "o3")] {
+        user(&db, owner).await;
+        pro_workspace(&db, workspace, owner, 1, "MONTH").await;
+    }
+    user(&db, "newbie").await;
+
+    // Signs up through the first invite: joins Acme, gets no personal workspace.
+    let first = invite_member(&db, &billing, "o1", "acme", "newbie@test.invalid", "MEMBER")
+        .await
+        .unwrap();
+    let joined = handle_post_registration(&db, "newbie", Some(&first.token))
+        .await
+        .unwrap();
+    assert_eq!(joined.id, "acme");
+    let owned: i64 = sqlx::query_scalar("SELECT count(*) FROM workspaces WHERE owner_id=$1")
+        .bind("newbie")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(owned, 0);
+    assert_eq!(last_active(&db, "newbie").await.as_deref(), Some("acme"));
+
+    // Each later invite switches them to the workspace they just joined.
+    for (workspace, owner) in [("globex", "o2"), ("initech", "o3")] {
+        let invite = invite_member(
+            &db,
+            &billing,
+            owner,
+            workspace,
+            "newbie@test.invalid",
+            "MEMBER",
+        )
+        .await
+        .unwrap();
+        let mut tx = db.begin().await.unwrap();
+        accept_invitation(&mut tx, "newbie", &invite.token)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(last_active(&db, "newbie").await.as_deref(), Some(workspace));
+    }
+
+    // Switching back works, and every workspace gives full Pro access.
+    switch_workspace(&db, "newbie", "acme").await.unwrap();
+    assert_eq!(last_active(&db, "newbie").await.as_deref(), Some("acme"));
+    let state = state(&db, &billing, &RecordingMailer::default());
+    for workspace in ["acme", "globex", "initech"] {
+        let ctx =
+            WorkspaceContext::resolve(&state, load_user(&db, "newbie").await, Some(workspace))
+                .await
+                .unwrap();
+        assert!(ctx.is_pro());
+        require_feature(ctx.is_pro(), Feature::AiDrawing).unwrap();
+    }
+    // Their seats were billed to each owner: one more seat per workspace.
+    let quantities = billing.quantities.lock().unwrap().clone();
+    assert_eq!(
+        quantities,
+        vec![
+            ("sub_acme".to_string(), 2),
+            ("sub_globex".to_string(), 2),
+            ("sub_initech".to_string(), 2),
+        ]
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires explicit loopback DASHBOARD_TEST_DATABASE_URL ending in _test"]
+async fn plan_limits_follow_the_workspace_not_the_user() {
+    let db = test_db().await;
+    let billing = RecordingSeatBilling::default();
+    let state = state(&db, &billing, &RecordingMailer::default());
+    user(&db, "dual").await;
+    user(&db, "boss").await;
+    // Workspace A: dual's own Free workspace, already at three boards.
+    personal_workspace(&db, "dual", false).await;
+    boards(&db, "pwdual", "dual", 3).await;
+    // Workspace B: someone else's Pro workspace, where dual is a member.
+    pro_workspace(&db, "bigco", "boss", 2, "MONTH").await;
+    add_member(&db, "bigco", "dual", "MEMBER").await;
+
+    let free = WorkspaceContext::resolve(&state, load_user(&db, "dual").await, Some("pwdual"))
+        .await
+        .unwrap();
+    assert!(!free.is_pro());
+    assert_upgrade_required(require_feature(free.is_pro(), Feature::AiDrawing));
+    assert_upgrade_required(require_feature(free.is_pro(), Feature::VersionHistory));
+    let mut tx = db.begin().await.unwrap();
+    assert_upgrade_required(free.check_board_creation_limit(&mut tx).await);
+    tx.rollback().await.unwrap();
+
+    let pro = WorkspaceContext::resolve(&state, load_user(&db, "dual").await, Some("bigco"))
+        .await
+        .unwrap();
+    assert!(pro.is_pro());
+    require_feature(pro.is_pro(), Feature::AiDrawing).unwrap();
+    require_feature(pro.is_pro(), Feature::VersionHistory).unwrap();
+    boards(&db, "bigco", "boss", 10).await;
+    let mut tx = db.begin().await.unwrap();
+    pro.check_board_creation_limit(&mut tx).await.unwrap();
+    tx.rollback().await.unwrap();
+
+    // A Free workspace can't take paid members, only guests.
+    assert!(matches!(
+        invite_member(&db, &billing, "dual", "pwdual", "x@test.invalid", "MEMBER").await,
+        Err(AppError::Coded { status: 402, .. })
+    ));
+    invite_member(&db, &billing, "dual", "pwdual", "x@test.invalid", "GUEST")
+        .await
+        .unwrap();
+    assert!(billing.quantities.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires explicit loopback DASHBOARD_TEST_DATABASE_URL ending in _test"]
+async fn concurrent_invites_bill_one_seat_each_in_order() {
+    let db = test_db().await;
+    let billing = RecordingSeatBilling::default();
+    user(&db, "owner").await;
+    pro_workspace(&db, "team", "owner", 1, "MONTH").await;
+
+    let (a, b) = tokio::join!(
+        invite_member(&db, &billing, "owner", "team", "a@test.invalid", "MEMBER"),
+        invite_member(&db, &billing, "owner", "team", "b@test.invalid", "MEMBER"),
+    );
+    a.unwrap();
+    b.unwrap();
+    // The workspace row lock makes the two seat changes take turns: Paddle
+    // sees 2 then 3, never 2 twice.
+    assert_eq!(
+        billing.quantities.lock().unwrap().clone(),
+        vec![("sub_team".to_string(), 2), ("sub_team".to_string(), 3)]
+    );
+    let workspace = load_workspace(&db, "team").await.unwrap();
+    assert_eq!(workspace.seat_limit, 3);
+}
+
+fn payment_failed(event_id: &str, subscription: &str) -> Value {
+    json!({
+        "event_id": event_id,
+        "event_type": "transaction.payment_failed",
+        "occurred_at": Utc::now().to_rfc3339(),
+        "data": { "id": "txn_failed", "subscription_id": subscription }
+    })
+}
+
+fn canceled(event_id: &str, subscription: &str, period_end: &str) -> Value {
+    json!({
+        "event_id": event_id,
+        "event_type": "subscription.canceled",
+        "occurred_at": Utc::now().to_rfc3339(),
+        "data": {
+            "id": subscription,
+            "status": "canceled",
+            "customer_id": "ctm_1",
+            "items": [{ "quantity": 3, "price": { "billing_cycle": { "interval": "month" } } }],
+            "current_billing_period": { "ends_at": period_end }
+        }
+    })
+}
+
+#[tokio::test]
+#[ignore = "requires explicit loopback DASHBOARD_TEST_DATABASE_URL ending in _test"]
+async fn payment_failure_then_cancellation_downgrades_without_deleting() {
+    let db = test_db().await;
+    for id in ["owner", "m1", "m2"] {
+        user(&db, id).await;
+    }
+    pro_workspace(&db, "studio", "owner", 3, "MONTH").await;
+    add_member(&db, "studio", "m1", "MEMBER").await;
+    add_member(&db, "studio", "m2", "ADMIN").await;
+    boards(&db, "studio", "owner", 5).await;
+
+    // Payment fails: past due, but Pro keeps working and the owner is told.
+    let failed = handle_webhook_event(&db, &payment_failed("evt_fail", "sub_studio"))
+        .await
+        .unwrap();
+    let workspace = load_workspace(&db, "studio").await.unwrap();
+    assert_eq!(workspace.billing_status, BillingStatus::PastDue);
+    assert!(workspace.is_pro());
+    assert_eq!(failed.emails.len(), 1);
+    assert_eq!(failed.emails[0].email_type, EmailType::PaymentFailedPastDue);
+
+    // The subscription ends: back to Free, nothing deleted.
+    let ended = handle_webhook_event(
+        &db,
+        &canceled("evt_cancel", "sub_studio", "2026-12-31T00:00:00Z"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        ended.emails[0].email_type,
+        EmailType::SubscriptionExpiredDowngrade
+    );
+    let workspace = load_workspace(&db, "studio").await.unwrap();
+    assert_eq!(workspace.plan_tier, PlanTier::Free);
+    assert_eq!(workspace.billing_status, BillingStatus::Canceled);
+    assert_eq!(workspace.seat_limit, 1);
+    assert!(workspace.requires_board_selection);
+
+    let locks: Vec<(String, bool)> =
+        sqlx::query_as("SELECT id,is_locked FROM boards WHERE workspace_id='studio' ORDER BY id")
+            .fetch_all(&db)
+            .await
+            .unwrap();
+    assert_eq!(locks.len(), 5);
+    for (id, locked) in &locks {
+        let older = id.ends_with("-1") || id.ends_with("-2");
+        assert_eq!(*locked, older, "{id}");
+    }
+    let seats: Vec<(String, SeatStatus)> = sqlx::query_as(
+        "SELECT user_id,seat_status FROM workspace_members WHERE workspace_id='studio' ORDER BY user_id",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(
+        seats,
+        vec![
+            ("m1".to_string(), SeatStatus::SuspendedByPlan),
+            ("m2".to_string(), SeatStatus::SuspendedByPlan),
+            ("owner".to_string(), SeatStatus::Active),
+        ]
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires explicit loopback DASHBOARD_TEST_DATABASE_URL ending in _test"]
+async fn replayed_webhooks_and_reruns_send_each_email_once() {
+    let db = test_db().await;
+    let mailer = RecordingMailer::default();
+    user(&db, "owner").await;
+    user(&db, "admin").await;
+    pro_workspace(&db, "yearly", "owner", 2, "YEAR").await;
+    add_member(&db, "yearly", "admin", "ADMIN").await;
+
+    // Paddle retries both events; only the first delivery does anything.
+    let mut queued = Vec::new();
+    for _ in 0..3 {
+        queued.extend(
+            handle_webhook_event(&db, &payment_failed("evt_fail", "sub_yearly"))
+                .await
+                .unwrap()
+                .emails,
+        );
+        queued.extend(
+            handle_webhook_event(
+                &db,
+                &canceled("evt_cancel", "sub_yearly", "2026-12-31T00:00:00Z"),
+            )
+            .await
+            .unwrap()
+            .emails,
+        );
+    }
+    assert_eq!(queued.len(), 2);
+    // Even if the same email is queued twice, the log lets one through.
+    for email in queued.iter().chain(queued.iter()) {
+        send_billing_email(&db, &mailer, "https://app.test", email)
+            .await
+            .unwrap();
+    }
+    // Two emails, to the owner only: once the workspace is back on Free the
+    // admin's seat is suspended, and suspended members get no billing mail.
+    assert_eq!(mailer.sent.lock().unwrap().len(), 2);
+
+    // The daily job, run twice in one period, sends one renewal reminder.
+    user(&db, "renewer").await;
+    pro_workspace(&db, "annual", "renewer", 1, "YEAR").await;
+    sqlx::query(
+        "UPDATE workspaces SET current_period_end=now()+interval '5 days' WHERE id='annual'",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let now = Utc::now();
+    assert_eq!(
+        run_billing_notifications(&db, &mailer, "https://app.test", now)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        run_billing_notifications(&db, &mailer, "https://app.test", now + Duration::hours(6))
+            .await
+            .unwrap(),
+        0
+    );
+    let logged: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM subscription_email_logs WHERE paddle_subscription_id='sub_annual'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(logged, 1);
+    assert_eq!(mailer.sent.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+#[ignore = "requires explicit loopback DASHBOARD_TEST_DATABASE_URL ending in _test"]
+async fn invitations_name_a_personal_workspace_after_its_owner() {
+    let db = test_db().await;
+    let billing = RecordingSeatBilling::default();
+    user(&db, "olive").await;
+    personal_workspace(&db, "olive", false).await;
+    pro_workspace(&db, "acme", "olive", 1, "MONTH").await;
+
+    let personal = invite_member(
+        &db,
+        &billing,
+        "olive",
+        "pwolive",
+        "guest@test.invalid",
+        "GUEST",
+    )
+    .await
+    .unwrap();
+    let preview = preview_invitation(&db, &personal.token).await.unwrap();
+    assert_eq!(preview.workspace_name, "olive's workspace");
+    assert_eq!(
+        display_name(&db, "pwolive").await.unwrap(),
+        "olive's workspace"
+    );
+    // Named workspaces keep their own name.
+    assert_eq!(display_name(&db, "acme").await.unwrap(), "acme");
+}
+
+#[tokio::test]
+#[ignore = "requires explicit loopback DASHBOARD_TEST_DATABASE_URL ending in _test"]
+async fn a_confirmed_checkout_makes_the_workspace_pro_without_a_webhook() {
+    let db = test_db().await;
+    user(&db, "pat").await;
+    personal_workspace(&db, "pat", false).await;
+    let paid = |workspace: &str| CheckoutSubscription {
+        workspace_id: Some(workspace.to_string()),
+        subscription: json!({
+            "id": "sub_paid",
+            "status": "active",
+            "customer_id": "ctm_pat",
+            "updated_at": Utc::now().to_rfc3339(),
+            "items": [{ "quantity": 1, "price": { "billing_cycle": { "interval": "month" } } }],
+            "current_billing_period": { "ends_at": (Utc::now() + Duration::days(30)).to_rfc3339() }
+        }),
+        transaction: json!({}),
+    };
+
+    // A payment made for another workspace can't be applied here.
+    assert!(matches!(
+        apply_checkout_subscription(&db, "pwpat", paid("someone-else")).await,
+        Err(AppError::Forbidden(_))
+    ));
+    assert!(!load_workspace(&db, "pwpat").await.unwrap().is_pro());
+
+    apply_checkout_subscription(&db, "pwpat", paid("pwpat"))
+        .await
+        .unwrap();
+    let workspace = load_workspace(&db, "pwpat").await.unwrap();
+    assert!(workspace.is_pro());
+    assert_eq!(
+        workspace.paddle_subscription_id.as_deref(),
+        Some("sub_paid")
+    );
+
+    // Confirming again (the UI polls) is a no-op.
+    apply_checkout_subscription(&db, "pwpat", paid("pwpat"))
+        .await
+        .unwrap();
+    assert!(load_workspace(&db, "pwpat").await.unwrap().is_pro());
+}
+
+#[tokio::test]
+#[ignore = "requires explicit loopback DASHBOARD_TEST_DATABASE_URL ending in _test"]
+async fn paid_workspace_transactions_become_one_invoice_each_for_the_owner() {
+    let db = test_db().await;
+    user(&db, "pia").await;
+    personal_workspace(&db, "pia", false).await;
+    let transaction = json!({
+        "id": "txn_first",
+        "status": "completed",
+        "subscription_id": "sub_pia",
+        "currency_code": "USD",
+        "billed_at": "2026-12-13T08:54:00Z",
+        "custom_data": { "sketchflow_workspace_id": "pwpia" },
+        "details": { "totals": { "grand_total": "590" } },
+        "billing_period": { "starts_at": "2026-12-13T08:54:00Z", "ends_at": "2027-01-13T08:54:00Z" },
+        "items": [{ "price": { "billing_cycle": { "interval": "month" } } }]
+    });
+    assert_eq!(
+        record_workspace_invoice(&db, &transaction)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("pia")
+    );
+    // The webhook and the confirm step may both report it: still one invoice.
+    assert_eq!(
+        record_workspace_invoice(&db, &transaction).await.unwrap(),
+        None
+    );
+    let invoices =
+        crate::billing::list_invoices_for_user(&db, &crate::config::AppConfig::from_env(), "pia")
+            .await
+            .unwrap();
+    assert_eq!(invoices.len(), 1);
+    assert_eq!(invoices[0].amount_minor, 590);
+    assert_eq!(invoices[0].interval, "month");
+    // An unpaid transaction is not an invoice.
+    let draft = json!({ "id": "txn_draft", "status": "draft",
+                        "custom_data": { "sketchflow_workspace_id": "pwpia" } });
+    assert_eq!(record_workspace_invoice(&db, &draft).await.unwrap(), None);
+}

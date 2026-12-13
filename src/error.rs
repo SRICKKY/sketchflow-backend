@@ -30,6 +30,14 @@ pub enum AppError {
     },
     #[error("{0}")]
     TooManyRequests(String),
+    /// An error the UI acts on by `code` as well as showing `message`, e.g.
+    /// 402 `UPGRADE_REQUIRED`, 403 `SEAT_SUSPENDED`, 403 `BOARD_LOCKED_BY_PLAN`.
+    #[error("{message}")]
+    Coded {
+        status: u16,
+        code: &'static str,
+        message: String,
+    },
     #[error("{0}")]
     ServiceUnavailable(String),
     /// Arbitrary upstream-gateway failure (e.g. Razorpay), carrying through
@@ -56,6 +64,12 @@ impl AppError {
             AppError::PayloadTooLarge(msg) => (StatusCode::PAYLOAD_TOO_LARGE, msg.clone()),
             AppError::RevisionConflict { message, .. } => (StatusCode::CONFLICT, message.clone()),
             AppError::TooManyRequests(msg) => (StatusCode::TOO_MANY_REQUESTS, msg.clone()),
+            AppError::Coded {
+                status, message, ..
+            } => (
+                StatusCode::from_u16(*status).unwrap_or(StatusCode::FORBIDDEN),
+                message.clone(),
+            ),
             AppError::ServiceUnavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg.clone()),
             AppError::Gateway(status, msg) => (
                 StatusCode::from_u16(*status).unwrap_or(StatusCode::BAD_GATEWAY),
@@ -110,7 +124,39 @@ impl IntoResponse for AppError {
                 .into_response();
         }
         let (status, message) = self.status_and_message();
+        if let AppError::Coded { code, .. } = self {
+            return (status, Json(json!({ "error": message, "code": code }))).into_response();
+        }
         (status, Json(ErrorBody { error: message })).into_response()
+    }
+}
+
+impl AppError {
+    /// 402: the workspace's plan doesn't include this.
+    pub fn upgrade_required(message: impl Into<String>) -> Self {
+        AppError::Coded {
+            status: 402,
+            code: "UPGRADE_REQUIRED",
+            message: message.into(),
+        }
+    }
+
+    /// 403: the member's seat was suspended when the workspace dropped to Free.
+    pub fn seat_suspended() -> Self {
+        AppError::Coded {
+            status: 403,
+            code: "SEAT_SUSPENDED",
+            message: "Your seat in this workspace is paused because the workspace is on the Free plan. Ask an admin to upgrade.".into(),
+        }
+    }
+
+    /// 403: the board is read-only because its workspace is over the Free limit.
+    pub fn board_locked() -> Self {
+        AppError::Coded {
+            status: 403,
+            code: "BOARD_LOCKED_BY_PLAN",
+            message: "This board is read-only on the Free plan. Upgrade, or choose it as one of your three active boards.".into(),
+        }
     }
 }
 

@@ -36,6 +36,10 @@ pub struct RegisterRequest {
     pub email: String,
     /// Minimum 8 characters.
     pub password: String,
+    /// Token from a workspace invite link. The new account joins that
+    /// workspace instead of getting a personal one.
+    #[serde(default, rename = "inviteToken")]
+    pub invite_token: Option<String>,
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
@@ -63,6 +67,7 @@ pub struct LogoutResponse {
 pub struct GoogleStartQuery {
     mode: Option<String>,
     return_to: Option<String>,
+    invite_token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -76,6 +81,7 @@ pub struct GoogleCallbackQuery {
 pub struct GithubStartQuery {
     mode: Option<String>,
     return_to: Option<String>,
+    invite_token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -92,6 +98,9 @@ struct OAuthState {
     mode: String,
     return_to: String,
     issued_at: i64,
+    /// Workspace invite to accept if this sign-in creates the account.
+    #[serde(default)]
+    invite_token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -414,9 +423,28 @@ pub async fn register(
     .await?;
 
     session::set_session_cookie(&cookies, &state, &user.id)?;
+    set_up_first_workspace(&state, &user.id, body.invite_token.as_deref()).await;
     send_welcome_email(&state, &user);
 
     Ok(Json(AuthResponse { user: user.into() }))
+}
+
+/// Gives a new account its first workspace: the invited one, or a free
+/// personal one. A failure is logged rather than failing sign-up, because the
+/// dashboard creates a personal workspace on first load if none exists.
+async fn set_up_first_workspace(state: &AppState, user_id: &str, invite_token: Option<&str>) {
+    if let Err(error) =
+        crate::workspaces::onboarding::handle_post_registration(&state.db, user_id, invite_token)
+            .await
+    {
+        tracing::error!(
+            subsystem = "workspaces",
+            event = "first_workspace_setup_failed",
+            user_id = %user_id,
+            error = %error,
+            "Could not set up the new account's workspace"
+        );
+    }
 }
 
 /// Welcomes a new account, whether it signed up with a password, Google or
@@ -508,10 +536,15 @@ pub async fn get_session(
     State(state): State<AppState>,
     cookies: Cookies,
 ) -> AppResult<Json<SessionResponse>> {
-    let user = session::optional_current_user(&cookies, &state).await?;
-    Ok(Json(SessionResponse {
-        user: user.map(Into::into),
-    }))
+    let Some(user) = session::optional_current_user(&cookies, &state).await? else {
+        return Ok(Json(SessionResponse { user: None }));
+    };
+    // Plans belong to workspaces: "pro" means the user has an active seat in
+    // at least one Pro workspace.
+    let pro = crate::editor::store::user_has_pro_workspace(&state.db, &user.id).await?;
+    let mut public: PublicUser = user.into();
+    public.plan = if pro { "pro" } else { "free" }.to_string();
+    Ok(Json(SessionResponse { user: Some(public) }))
 }
 
 /// Begin Google OAuth and bind the callback to a signed, short-lived state cookie.
@@ -547,6 +580,9 @@ pub async fn google_start(
         mode,
         return_to,
         issued_at: Utc::now().timestamp(),
+        invite_token: query
+            .invite_token
+            .filter(|token| !token.trim().is_empty() && token.len() <= 128),
     };
     let cookie_value = sign_oauth_state(&oauth_state, &state.config.jwt_secret)?;
     let cookie = Cookie::build((GOOGLE_STATE_COOKIE, cookie_value))
@@ -691,6 +727,7 @@ pub async fn google_callback(
     let OAuthUser { user, created } = oauth_user;
     session::set_session_cookie(&cookies, &state, &user.id)?;
     if created {
+        set_up_first_workspace(&state, &user.id, oauth_state.invite_token.as_deref()).await;
         send_welcome_email(&state, &user);
     }
     tracing::info!(
@@ -735,6 +772,9 @@ pub async fn github_start(
         mode,
         return_to,
         issued_at: Utc::now().timestamp(),
+        invite_token: query
+            .invite_token
+            .filter(|token| !token.trim().is_empty() && token.len() <= 128),
     };
     let cookie_value = sign_oauth_state(&oauth_state, &state.config.jwt_secret)?;
     let cookie = Cookie::build((GITHUB_STATE_COOKIE, cookie_value))
@@ -867,6 +907,7 @@ pub async fn github_callback(
     let OAuthUser { user, created } = oauth_user;
     session::set_session_cookie(&cookies, &state, &user.id)?;
     if created {
+        set_up_first_workspace(&state, &user.id, oauth_state.invite_token.as_deref()).await;
         send_welcome_email(&state, &user);
     }
     tracing::info!(
@@ -1371,6 +1412,7 @@ mod oauth_tests {
             mode: "register".to_string(),
             return_to: "/dashboard?tab=recent".to_string(),
             issued_at: Utc::now().timestamp(),
+            invite_token: Some("invite-token".to_string()),
         };
         let cookie = sign_oauth_state(&state, "test-secret").unwrap();
 
@@ -1456,6 +1498,8 @@ mod oauth_tests {
             config: Arc::new(crate::config::AppConfig::from_env()),
             collaboration: crate::routes::collaboration::CollaborationHub::default(),
             cache: crate::cache::RedisCache::default(),
+            seat_billing: Arc::new(crate::workspaces::testing::RecordingSeatBilling::default()),
+            mailer: Arc::new(crate::workspaces::testing::RecordingMailer::default()),
         };
         let sign_in = |provider: &'static str, id: &'static str, email: &'static str| {
             let state = state.clone();

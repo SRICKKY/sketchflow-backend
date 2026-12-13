@@ -15,7 +15,7 @@ documentation.
   backend instances
 - **utoipa** + **utoipa-swagger-ui** — OpenAPI spec generation and Swagger UI
 - **jsonwebtoken** + **argon2** — session cookies (JWT) and password hashing
-- **reqwest** — Razorpay and Paddle HTTP clients
+- **reqwest** — Paddle HTTP client
 - **aws-sdk-s3** — image and avatar storage in S3-compatible object stores,
   including local Silo
 - **printpdf** — invoice PDF generation
@@ -58,9 +58,9 @@ and authentication integration plan.
 Compose reads optional `JWT_SECRET`, `JWT_SESSION_DAYS`, `FRONTEND_BASE_URL`,
 `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GITHUB_CLIENT_ID`,
 `GITHUB_CLIENT_SECRET`, `CORS_ALLOWED_ORIGINS`, `BACKEND_PORT`,
-`PAYMENT_GATEWAY`, `PADDLE_ENV`, `PADDLE_API_KEY`, `PADDLE_CLIENT_TOKEN`,
+`PADDLE_ENV`, `PADDLE_API_KEY`, `PADDLE_CLIENT_TOKEN`,
 `PADDLE_WEBHOOK_SECRET`, `PADDLE_PRICE_ID_MONTHLY`, `PADDLE_PRICE_ID_YEARLY`,
-`PADDLE_PRICE_ID_LIFETIME`, `S3_BUCKET`, `S3_REGION`,
+`S3_BUCKET`, `S3_REGION`,
 `S3_PUBLIC_ENDPOINT_URL`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`,
 `EMAIL_DELIVERY`, `EMAIL_FROM`, `EMAIL_REPLY_TO`, `SES_REGION`,
 `SES_ACCESS_KEY_ID`, `SES_SECRET_ACCESS_KEY`, and `RUST_LOG` values from your
@@ -127,7 +127,7 @@ backends use that address, while the Compose backend uses `http://silo:9000`.
 
 ```bash
 cp .env.example .env
-# edit .env with your Postgres URL, JWT secret, Razorpay keys, etc.
+# edit .env with your Postgres URL, JWT secret, Paddle keys, etc.
 # set REDIS_URL to enable cross-instance collaboration fan-out
 
 # start Postgres (example using Docker)
@@ -161,7 +161,7 @@ For end-to-end local payment testing, see
 | Area | Routes |
 |---|---|
 | Auth | `POST /api/auth/register`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/session` |
-| Billing | `POST /api/create-order`, `POST /api/verify-payment`, `POST /api/paddle/verify-payment`, `POST /api/paddle/webhook` |
+| Billing | `POST /api/workspaces/{id}/billing/checkout`, `/confirm`, `/cancel`, `/resume`, `GET .../billing/summary`, `GET .../billing/seat-preview`, `POST /api/webhooks/paddle` (also accepted at `/api/paddle/webhook`), `GET /api/billing/overview`, invoices |
 | Profile | `POST /api/profile/avatar`, `DELETE /api/profile/avatar` |
 | Uploads | `POST /api/uploads/presign`, `POST /api/uploads/{assetId}/complete`, `POST /api/uploads/{assetId}/abort`, `GET /api/uploads/{assetId}` |
 | Notifications | `GET /api/notifications`, `GET /api/notifications/unread-count`, `PATCH /api/notifications/{notificationId}`, `POST /api/notifications/read-all` |
@@ -349,25 +349,21 @@ backend uses `http://silo:9000`; a Cargo-hosted API uses
 expired, failed, and abandoned uploads, including completed board images that
 were not attached to an image element within 24 hours.
 
-`POST /api/create-order` uses `PAYMENT_GATEWAY` (`razorpay` by default, or
-`paddle`). Razorpay keeps the existing order/verification flow. Paddle returns
-`transactionId`, `clientToken`, and `environment`; the frontend confirms the
-checkout with Paddle, then calls `/api/paddle/verify-payment`. Configure the
-Paddle environment, API key, client token, webhook secret, and one-time USD
-price IDs with `PADDLE_*` variables. Paddle's monthly/yearly USD prices must
-match the INR plan amounts converted to USD cents, as done by the SketchFlow
-checkout.
+Plans belong to workspaces and are billed per paid seat through Paddle.
+The owner starts checkout with `POST /api/workspaces/{id}/billing/checkout`,
+which returns `transactionId`, `clientToken`, and `environment` for Paddle.js.
+Paddle's subscription webhooks (`POST /api/webhooks/paddle`) switch Pro on and
+off; seat changes update the subscription quantity with proration. Configure
+the Paddle environment, API key, client token, webhook secret, and the per-seat
+monthly and yearly price IDs with `PADDLE_*` variables. Both prices must be
+**recurring** Paddle prices (billed monthly and yearly); checkout refuses a
+one-time price, because it would take the payment without starting a
+subscription. See
+`docs/dashboard-api.md` for the workspace and billing endpoints.
 
 Cashfree payment endpoints are intentionally not implemented in this backend.
 The app's Auth.js provider/callback endpoints are likewise not replicated;
 this service exposes its own register, login, logout, and session routes.
-
-### Endpoint gaps addressed
-
-Compared with the app's payment routes, the backend now supports Paddle
-transaction creation through `POST /api/create-order`, transaction verification
-through `POST /api/paddle/verify-payment`, and signed completion webhooks through
-`POST /api/paddle/webhook`. Cashfree routes remain intentionally excluded.
 
 ## Development
 
