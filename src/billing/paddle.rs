@@ -115,19 +115,6 @@ pub(crate) fn configured_price_id(
     Ok(id)
 }
 
-fn configured_lifetime_price_id(config: &AppConfig) -> Result<&str, AppError> {
-    let id = required_config(
-        config.paddle_price_id_lifetime.as_deref(),
-        "PADDLE_PRICE_ID_LIFETIME",
-    )?;
-    if !valid_path_id(id) {
-        return Err(AppError::ServiceUnavailable(
-            "PADDLE_PRICE_ID_LIFETIME is invalid.".to_string(),
-        ));
-    }
-    Ok(id)
-}
-
 pub(crate) fn valid_path_id(value: &str) -> bool {
     !value.is_empty()
         && value
@@ -140,11 +127,7 @@ fn expected_catalog_amount_minor(config: &AppConfig, interval: BillingInterval) 
         BillingInterval::Month => config.plan_price_month_minor,
         BillingInterval::Year => config.plan_price_year_minor,
     };
-    ((i128::from(inr_minor) + 50) / 100).clamp(0, i128::from(i64::MAX)) as i64
-}
-
-fn expected_lifetime_catalog_amount_minor(config: &AppConfig) -> i64 {
-    checkout_amount_to_paddle_minor(config.plan_price_lifetime_minor).unwrap_or(0)
+    checkout_amount_to_paddle_minor(inr_minor).unwrap_or(0)
 }
 
 pub fn checkout_amount_to_paddle_minor(amount_minor: i64) -> Option<i64> {
@@ -277,15 +260,9 @@ async fn fetch_transaction(
     .map_err(|_| AppError::Gateway(502, "Paddle transaction response is invalid.".into()))
 }
 
-#[derive(Clone, Copy)]
-enum PaddleProduct {
-    Lifetime,
-    Subscription(BillingInterval),
-}
-
 fn transaction_custom_data(
     transaction: &PaddleTransaction,
-) -> Result<(String, PaddleProduct, i64, bool), AppError> {
+) -> Result<(String, BillingInterval, i64, bool), AppError> {
     let custom_data = transaction
         .custom_data
         .as_ref()
@@ -300,16 +277,9 @@ fn transaction_custom_data(
         .ok_or_else(|| {
             AppError::BadRequest("Paddle transaction is missing valid plan details.".into())
         })?;
-    let product = if custom_data.get("sketchflow_plan").and_then(Value::as_str) == Some("lifetime")
-    {
-        PaddleProduct::Lifetime
-    } else {
-        PaddleProduct::Subscription(
-            parse_interval(custom_data.get("sketchflow_interval")).ok_or_else(|| {
-                AppError::BadRequest("Paddle transaction is missing valid plan details.".into())
-            })?,
-        )
-    };
+    let interval = parse_interval(custom_data.get("sketchflow_interval")).ok_or_else(|| {
+        AppError::BadRequest("Paddle transaction is missing valid plan details.".into())
+    })?;
     let expected_amount = parse_minor_amount(custom_data.get("sketchflow_expected_amount_minor"))
         .ok_or_else(|| {
         AppError::BadRequest("Paddle transaction plan amount is invalid.".into())
@@ -320,7 +290,7 @@ fn transaction_custom_data(
         .unwrap_or(false);
     Ok((
         user_id.to_string(),
-        product,
+        interval,
         expected_amount,
         switching_from_monthly,
     ))
@@ -330,7 +300,7 @@ async fn verify_transaction(
     config: &AppConfig,
     transaction_id: &str,
     expected_user_id: Option<&str>,
-) -> Result<(PaddleTransaction, String, PaddleProduct, i64, i64), AppError> {
+) -> Result<(PaddleTransaction, String, BillingInterval, i64), AppError> {
     let transaction = fetch_transaction(config, transaction_id).await?;
     if transaction.id != transaction_id {
         return Err(AppError::BadRequest(
@@ -343,7 +313,7 @@ async fn verify_transaction(
         ));
     }
 
-    let (user_id, product, expected_amount, switching_from_monthly) =
+    let (user_id, interval, expected_amount, switching_from_monthly) =
         transaction_custom_data(&transaction)?;
     if expected_user_id.is_some_and(|expected| expected != user_id) {
         return Err(AppError::Forbidden(
@@ -356,30 +326,13 @@ async fn verify_transaction(
         ));
     }
 
-    let (price_id, catalog_amount, amount_is_valid) = match product {
-        PaddleProduct::Lifetime => {
-            let price_id = configured_lifetime_price_id(config)?;
-            let catalog_amount = expected_lifetime_catalog_amount_minor(config);
-            (
-                price_id,
-                catalog_amount,
-                expected_amount > 0 && expected_amount <= catalog_amount,
-            )
-        }
-        PaddleProduct::Subscription(interval) => {
-            let price_id = configured_price_id(config, interval)?;
-            let catalog_amount = expected_catalog_amount_minor(config, interval);
-            (
-                price_id,
-                catalog_amount,
-                expected_amount > 0
-                    && (expected_amount == catalog_amount
-                        || (interval == BillingInterval::Year
-                            && switching_from_monthly
-                            && expected_amount < catalog_amount)),
-            )
-        }
-    };
+    let price_id = configured_price_id(config, interval)?;
+    let catalog_amount = expected_catalog_amount_minor(config, interval);
+    let amount_is_valid = expected_amount > 0
+        && (expected_amount == catalog_amount
+            || (interval == BillingInterval::Year
+                && switching_from_monthly
+                && expected_amount < catalog_amount));
     if transaction.items.len() != 1
         || transaction.items[0].price_id() != Some(price_id)
         || transaction.items[0].quantity != 1
@@ -393,13 +346,7 @@ async fn verify_transaction(
     let paid =
         validate_transaction_amounts(&transaction.details.totals, catalog_amount, expected_amount)?;
 
-    Ok((
-        transaction,
-        user_id,
-        product,
-        paid,
-        catalog_amount.saturating_sub(expected_amount),
-    ))
+    Ok((transaction, user_id, interval, paid))
 }
 
 pub async fn complete_transaction(
@@ -408,48 +355,28 @@ pub async fn complete_transaction(
     transaction_id: &str,
     expected_user_id: Option<&str>,
 ) -> Result<PaddleCompletion, AppError> {
-    let (transaction, user_id, product, amount_minor, credit_minor) =
+    let (transaction, user_id, interval, amount_minor) =
         verify_transaction(config, transaction_id, expected_user_id).await?;
-    let (interval, expires_at) = match product {
-        PaddleProduct::Lifetime => {
-            let activated = super::activate_lifetime_purchase(
-                db,
-                &user_id,
-                "paddle",
-                transaction_id,
-                transaction_id,
-                amount_minor,
-                credit_minor,
-                "USD",
-            )
-            .await?;
-            ("lifetime".to_string(), activated.expires_at)
-        }
-        PaddleProduct::Subscription(interval) => {
-            let activated = activate_pro_subscription(
-                db,
-                &user_id,
-                interval,
-                &format!("paddle_{transaction_id}"),
-                transaction_id,
-                transaction_id,
-                amount_minor,
-                "USD",
-            )
-            .await?;
-            (
-                activated.interval.as_str().to_string(),
-                activated.expires_at,
-            )
-        }
-    };
+    let activated = activate_pro_subscription(
+        db,
+        &user_id,
+        interval,
+        &format!("paddle_{transaction_id}"),
+        transaction_id,
+        transaction_id,
+        amount_minor,
+        "USD",
+    )
+    .await?;
 
     Ok(PaddleCompletion {
         success: true,
         status: transaction.status,
         plan: "pro".to_string(),
-        interval,
-        expires_at: expires_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        interval: activated.interval.as_str().to_string(),
+        expires_at: activated
+            .expires_at
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         amount_minor,
         currency: transaction.currency_code.trim().to_uppercase(),
     })

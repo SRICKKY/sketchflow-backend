@@ -462,7 +462,7 @@ fn pro_required_page(client_name: &str, pricing_url: &str, cancel_url: &str) -> 
          background:#0f766e;color:#fff;text-decoration:none}}a.secondary{{background:none;color:#0f766e}}</style>\
          <h1>MCP is a Pro feature</h1>\
          <p><strong>{}</strong> wants access to your SketchFlow boards, but connecting AI clients \
-         through MCP needs SketchFlow Pro (monthly, annual, or lifetime).</p>\
+         through MCP needs SketchFlow Pro (monthly or annual).</p>\
          <p>Upgrade, then connect the client again.</p>\
          <a class=\"button\" href=\"{}\">Upgrade to Pro</a>\
          <a class=\"button secondary\" href=\"{}\">Cancel</a>\

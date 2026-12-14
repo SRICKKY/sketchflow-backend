@@ -104,6 +104,8 @@ pub struct BillingOverviewResponse {
     pub status: String,
     pub plan: String,
     pub interval: Option<String>,
+    /// Always false: there is no lifetime plan. Kept because released UI
+    /// builds reject a billing response without it.
     #[serde(rename = "lifetimePro")]
     pub lifetime_pro: bool,
     pub starts_at: Option<String>,
@@ -278,34 +280,6 @@ pub async fn paddle_webhook(
         billing::paddle::complete_transaction(&state.db, &state.config, transaction_id, None)
             .await?;
         invalidate_paddle_payment_caches(&state, transaction_id).await?;
-    } else if matches!(
-        event_type,
-        Some("adjustment.created") | Some("adjustment.updated")
-    ) {
-        let data = event.get("data");
-        let action = data
-            .and_then(|data| data.get("action"))
-            .and_then(Value::as_str);
-        let status = data
-            .and_then(|data| data.get("status"))
-            .and_then(Value::as_str);
-        let transaction_id = data
-            .and_then(|data| data.get("transaction_id"))
-            .and_then(Value::as_str)
-            .filter(|id| !id.trim().is_empty());
-        if let (Some(action), Some(transaction_id)) = (action, transaction_id) {
-            let revoke_status = if action == "chargeback" {
-                Some("chargeback")
-            } else if action == "refund" && status == Some("approved") {
-                Some("refunded")
-            } else {
-                None
-            };
-            if let Some(revoke_status) = revoke_status {
-                billing::revoke_lifetime_purchase(&state.db, transaction_id, revoke_status).await?;
-                invalidate_paddle_payment_caches(&state, transaction_id).await?;
-            }
-        }
     }
 
     attempt.succeed();

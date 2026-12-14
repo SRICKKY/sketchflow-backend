@@ -99,8 +99,9 @@ its own for up to 30 days. After that, run **Authenticate** again.
 
 | Tool | What it does |
 | --- | --- |
-| `list_boards` | Lists the boards you can open |
-| `create_board` | Creates a new, empty board (optionally in a workspace) and returns its link |
+| `list_workspaces` | Lists your workspaces with their plan, your role, and whether Claude can draw there |
+| `list_boards` | Lists the boards you can open in Pro workspaces, each with its workspace; can list just one workspace |
+| `create_board` | Creates a new, empty board in the Pro workspace you name, or the one you last had open, and returns its link |
 | `get_board` | Reads a board's elements and current revision |
 | `draw_shapes` | Adds rectangles, ellipses and diamonds |
 | `draw_connector` | Adds lines and arrows between two points |
@@ -114,6 +115,11 @@ its own for up to 30 days. After that, run **Authenticate** again.
 | `add_image` | Places a PNG, JPEG, GIF or WebP image from a public URL or from a local file Claude reads |
 | `get_presentation` | Reads the board's slides, in order, with their settings |
 | `set_presentation` | Adds, reorders, edits and removes slides, and sets auto-play and animation |
+
+There is no need to switch workspaces: name one in your request, for example
+"Create a board in Acme and draw our deployment". This doesn't change which
+workspace is open in your dashboard. Claude can't create boards in a Free
+workspace, because drawing on them needs Pro.
 
 A slide is a rectangle on the board: presenting it shows whatever is drawn
 inside it. To build a deck, ask Claude to draw each slide's content and then

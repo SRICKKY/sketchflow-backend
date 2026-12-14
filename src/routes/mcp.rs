@@ -10,6 +10,7 @@ mod presentation;
 mod render;
 mod rough;
 mod routing;
+pub(crate) mod workspaces;
 
 use std::{sync::Arc, time::Duration};
 
@@ -46,6 +47,7 @@ use crate::{
         dashboard,
     },
     state::AppState,
+    workspaces::WorkspaceRole,
 };
 
 pub const MCP_READ_SCOPE: &str = "boards:read";
@@ -218,7 +220,15 @@ struct ListBoardsInput {
     offset: Option<i64>,
     #[schemars(description = "Maximum boards to return (1-100).")]
     limit: Option<i64>,
+    #[schemars(
+        description = "Only boards in this workspace. Get IDs from list_workspaces. Omit for every board you can open."
+    )]
+    workspace_id: Option<String>,
 }
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ListWorkspacesInput {}
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
 #[serde(rename_all = "camelCase")]
@@ -228,6 +238,8 @@ struct BoardListEntry {
     role: String,
     revision: i64,
     updated_at: DateTime<Utc>,
+    workspace_id: Option<String>,
+    workspace_name: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -623,7 +635,7 @@ struct CreateBoardInput {
     #[schemars(description = "Board name, up to 80 characters. Defaults to \"Untitled board\".")]
     name: Option<String>,
     #[schemars(
-        description = "Optional workspace ID to create the board in. Omit to create a personal board."
+        description = "Workspace ID to create the board in, from list_workspaces. Omit to use the workspace the user last had open in SketchFlow (isDefault), which may be shared with their team."
     )]
     workspace_id: Option<String>,
 }
@@ -675,7 +687,7 @@ impl McpServer {
 /// The message a non-Pro caller sees in their AI client.
 pub(crate) fn pro_required_message(frontend_base_url: &str) -> String {
     format!(
-        "SketchFlow MCP is a Pro feature. Upgrade to Pro (monthly, annual, or lifetime) at {}/payment to let AI agents read and draw on your boards.",
+        "SketchFlow MCP is a Pro feature. Upgrade to Pro (monthly or annual) at {}/payment to let AI agents read and draw on your boards.",
         frontend_base_url.trim_end_matches('/')
     )
 }
@@ -684,7 +696,7 @@ pub(crate) fn pro_required_message(frontend_base_url: &str) -> String {
 impl McpServer {
     #[tool(
         name = "list_boards",
-        description = "List boards the authenticated user can view. Use the returned board ID with get_board or drawing tools."
+        description = "List boards the authenticated user can view in Pro workspaces, newest change first, each with its workspace. Pass workspaceId to list one workspace's boards. Use the returned board ID with get_board or drawing tools."
     )]
     async fn list_boards(
         &self,
@@ -704,10 +716,47 @@ impl McpServer {
         };
         let offset = input.offset.unwrap_or(0).clamp(0, 100_000);
         let limit = input.limit.unwrap_or(50).clamp(1, 100);
-        match list_accessible_boards(&self.app, &principal, offset, limit).await {
+        match list_accessible_boards(
+            &self.app,
+            &principal,
+            input.workspace_id.as_deref(),
+            offset,
+            limit,
+        )
+        .await
+        {
             Ok(boards) => {
                 audit_read(&principal, "list_boards", None);
                 Ok(structured_result(json!({ "boards": boards })))
+            }
+            Err(error) => Ok(tool_error(error)),
+        }
+    }
+
+    #[tool(
+        name = "list_workspaces",
+        description = "List the workspaces the user belongs to, with each one's ID, name, plan and the user's role. canDraw says whether you can create boards and draw there: it needs the Pro plan and a role above guest. isDefault marks the workspace create_board uses when none is named. Drawing tools only need a board ID, so there is no need to switch workspaces."
+    )]
+    async fn list_workspaces(
+        &self,
+        Parameters(_input): Parameters<ListWorkspacesInput>,
+        McpExtension(parts): McpExtension<Parts>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let principal = match self
+            .authorize_tool(
+                &parts,
+                MCP_READ_SCOPE,
+                "This authorization does not include boards:read.",
+            )
+            .await?
+        {
+            Ok(principal) => principal,
+            Err(denied) => return Ok(denied),
+        };
+        match workspaces::list_workspaces(&self.app.db, &principal.user_id).await {
+            Ok(entries) => {
+                audit_read(&principal, "list_workspaces", None);
+                Ok(structured_result(json!({ "workspaces": entries })))
             }
             Err(error) => Ok(tool_error(error)),
         }
@@ -786,7 +835,7 @@ impl McpServer {
 
     #[tool(
         name = "create_board",
-        description = "Create a new, empty board owned by the user and return its ID, revision 0 and link. Each call creates a separate board, so do not repeat a call that succeeded. Draw on it with the drawing tools, using base_revision from this result."
+        description = "Create a new, empty board owned by the user and return its ID, workspace, revision 0 and link. When the user names a workspace, get its ID from list_workspaces and pass it as workspaceId. The workspace must be on Pro. Each call creates a separate board, so do not repeat a call that succeeded. Draw on it with the drawing tools, using base_revision from this result."
     )]
     async fn create_board(
         &self,
@@ -1206,28 +1255,44 @@ impl McpServer {
 async fn list_accessible_boards(
     app: &AppState,
     principal: &McpPrincipal,
+    workspace_id: Option<&str>,
     offset: i64,
     limit: i64,
 ) -> AppResult<Vec<BoardListEntry>> {
-    let workspace_access = true;
+    if let Some(workspace_id) = workspace_id {
+        // Say why, rather than returning an empty list.
+        workspaces::require_ai_workspace(
+            &app.db,
+            &principal.user_id,
+            Some(workspace_id),
+            WorkspaceRole::Guest,
+            &app.config.frontend_base_url,
+        )
+        .await?;
+    }
+    // AI drawing is a Pro feature: boards in Free workspaces aren't offered.
     let board_ids = sqlx::query_scalar::<_, String>(
         "SELECT b.id FROM boards b
-         WHERE b.deleted_at IS NULL AND (
+         JOIN workspaces w ON w.id = b.workspace_id
+         WHERE b.deleted_at IS NULL
+           AND w.plan_tier = 'PRO' AND w.billing_status <> 'CANCELED'
+           AND ($2::text IS NULL OR b.workspace_id = $2)
+           AND (
            b.owner_id = $1
            OR EXISTS (
              SELECT 1 FROM board_members bm
              WHERE bm.board_id = b.id AND bm.user_id = $1
            )
-           OR ($2 AND EXISTS (
+           OR EXISTS (
              SELECT 1 FROM workspace_members wm
              WHERE wm.workspace_id = b.workspace_id AND wm.user_id = $1
-           ))
+           )
          )
          ORDER BY b.updated_at DESC, b.id DESC
          OFFSET $3 LIMIT $4",
     )
     .bind(&principal.user_id)
-    .bind(workspace_access)
+    .bind(workspace_id)
     .bind(offset)
     .bind(limit)
     .fetch_all(&app.db)
@@ -1239,17 +1304,18 @@ async fn list_accessible_boards(
         else {
             continue;
         };
-        // AI drawing is a Pro feature: boards in Free workspaces aren't offered.
-        if !store::board_is_pro(&app.db, &board_id).await? {
-            continue;
-        }
-        let entry = sqlx::query_as::<_, BoardListEntry>(
-            "SELECT b.id, b.name, $2::text AS role,
-                    COALESCE(s.revision, 0) AS revision, b.updated_at
+        let entry = sqlx::query_as::<_, BoardListEntry>(&format!(
+            "SELECT b.id, b.name, $3::text AS role,
+                    COALESCE(s.revision, 0) AS revision, b.updated_at,
+                    b.workspace_id, {} AS workspace_name
              FROM boards b
              LEFT JOIN board_collaboration_state s ON s.board_id = b.id
-             WHERE b.id = $1 AND b.deleted_at IS NULL",
-        )
+             LEFT JOIN workspaces w ON w.id = b.workspace_id
+             LEFT JOIN users wo ON wo.id = w.owner_id
+             WHERE b.id = $2 AND b.deleted_at IS NULL",
+            workspaces::WORKSPACE_NAME_SQL
+        ))
+        .bind(&principal.user_id)
         .bind(&board_id)
         .bind(role_name(access.role))
         .fetch_optional(&app.db)
@@ -1266,8 +1332,18 @@ async fn create_board(
     principal: &McpPrincipal,
     input: CreateBoardInput,
 ) -> AppResult<Value> {
+    // Refuse before creating: the agent couldn't draw on a board in a Free
+    // workspace, and it would use up one of that workspace's boards.
+    let workspace = workspaces::require_ai_workspace(
+        &app.db,
+        &principal.user_id,
+        input.workspace_id.as_deref(),
+        WorkspaceRole::Member,
+        &app.config.frontend_base_url,
+    )
+    .await?;
     let summary =
-        dashboard::create_empty_board(app, &principal.user_id, input.name, input.workspace_id)
+        dashboard::create_empty_board(app, &principal.user_id, input.name, Some(workspace.id))
             .await?;
     let summary =
         serde_json::to_value(summary).map_err(|error| AppError::Internal(error.into()))?;

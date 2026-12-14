@@ -61,7 +61,7 @@ docs/                  deployment, Redis cache policy, MCP plan/setup, Paddle sa
 
 ## MCP server
 
-`POST /api/mcp` with OAuth 2.1 + PKCE (`routes/mcp/oauth.rs`, scopes `boards:read` / `boards:write`; 1h access tokens, rotating 30-day refresh tokens). Tools: `list_boards`, `get_board`, `render_board`, `create_board`, `apply_operations` (atomic batch with temp `ref`s), `draw_shapes`, `draw_freehand`, `draw_connector`, `search_icons`, `add_icon`, `add_text`, `update_elements`, `delete_elements`, `group_elements`, `ungroup_elements`, `create_frame`, `add_image`, `get_presentation`, `set_presentation`. Submodules handle labels, connector routing, frames, groups, icons, fonts, SSRF-safe image fetching (`image.rs`), and PNG rendering via resvg (`render.rs`). Keep existing tool inputs backward compatible. `.mcp.json` points Claude Code at the local server (`http://localhost:8080/api/mcp`).
+`POST /api/mcp` with OAuth 2.1 + PKCE (`routes/mcp/oauth.rs`, scopes `boards:read` / `boards:write`; 1h access tokens, rotating 30-day refresh tokens). Tools: `list_workspaces`, `list_boards`, `get_board`, `render_board`, `create_board`, `apply_operations` (atomic batch with temp `ref`s), `draw_shapes`, `draw_freehand`, `draw_connector`, `search_icons`, `add_icon`, `add_text`, `update_elements`, `delete_elements`, `group_elements`, `ungroup_elements`, `create_frame`, `add_image`, `get_presentation`, `set_presentation`. Submodules handle labels, connector routing, frames, groups, icons, fonts, SSRF-safe image fetching (`image.rs`), and PNG rendering via resvg (`render.rs`). Keep existing tool inputs backward compatible. `.mcp.json` points Claude Code at the local server (`http://localhost:8080/api/mcp`).
 
 ## Built-in templates
 

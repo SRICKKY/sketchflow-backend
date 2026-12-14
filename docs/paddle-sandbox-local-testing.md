@@ -21,7 +21,6 @@ PADDLE_CLIENT_TOKEN=
 PADDLE_WEBHOOK_SECRET=
 PADDLE_PRICE_ID_MONTHLY=
 PADDLE_PRICE_ID_YEARLY=
-PADDLE_PRICE_ID_LIFETIME=
 ```
 
 Keep these values local. Do not commit or deploy the sandbox `.env` values.

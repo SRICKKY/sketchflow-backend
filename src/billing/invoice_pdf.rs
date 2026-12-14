@@ -20,7 +20,6 @@ use super::InvoiceRecord;
 
 const PRO_MONTHLY_USD: i64 = 5;
 const PRO_YEARLY_USD: i64 = 50;
-const LIFETIME_PRO_USD: i64 = 300;
 
 const PAGE_WIDTH_PT: f32 = 612.0;
 const PAGE_HEIGHT_PT: f32 = 792.0;
@@ -71,7 +70,6 @@ pub fn pdf_amount_label(amount_minor: i32, currency: &str) -> String {
 /// Mirrors `planLabel` from `lib/billing/invoice.ts`.
 fn plan_label(interval: &str) -> &'static str {
     match interval {
-        "lifetime" => "SketchFlow Lifetime Pro",
         "year" => "SketchFlow Pro (annual)",
         _ => "SketchFlow Pro (monthly)",
     }
@@ -81,7 +79,6 @@ fn plan_label(interval: &str) -> &'static str {
 /// default of zero fraction digits, e.g. `$5`).
 fn plan_usd_label(interval: &str) -> String {
     match interval {
-        "lifetime" => format!("${} USD, one time", LIFETIME_PRO_USD),
         "year" => format!("${} USD / year", PRO_YEARLY_USD),
         _ => format!("${} USD / month", PRO_MONTHLY_USD),
     }
