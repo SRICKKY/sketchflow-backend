@@ -125,7 +125,8 @@ List query parameters:
 - `scope=favorites`: favorite boards the caller can currently access.
 - `scope=trash`: caller-owned boards in Trash.
 - `collectionId=<id>`: filter caller-owned boards by a private collection.
-  Requires an active Pro subscription and collection ownership.
+  Requires collection ownership, and the collection must be in the workspace
+  being listed, which must be on Pro.
 - `workspaceId=<id>`: list the boards in that workspace instead of the active
   one. Requires an active seat there.
 - `q=<text>`: case-insensitive literal substring of the name, trimmed, at most
@@ -168,11 +169,13 @@ collection placement and operation history. It does not delete
 unrelated/shared uploaded assets.
 
 `BoardSummary.isFavorite` is private to the caller and can include any
-accessible board. Private collections are also owner-private, but can contain
-only boards owned by the collection owner. Creating, listing and deleting
-collections, and placing boards in them, require an active Pro subscription
-(monthly or annual). If Pro expires, collection data is retained but its API
-remains locked until Pro becomes active again.
+accessible board. Private collections belong to one workspace and only their
+owner sees them, not other members. They can contain only boards that the owner
+owns in that workspace. Listing and creating act on the workspace in
+`x-workspace-id` (or the active one); the other endpoints act on the
+collection's own workspace. That workspace must be on Pro. If Pro expires,
+collection data is retained but its API remains locked until Pro becomes active
+again.
 
 | Method / endpoint | Request | Response / permission |
 | --- | --- | --- |

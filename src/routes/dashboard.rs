@@ -450,7 +450,7 @@ fn member_role(value: &str, workspace: bool) -> AppResult<&str> {
 }
 
 /// Whether the user's active workspace is on Pro. Plans belong to
-/// workspaces; personal features (saved templates, collections) follow the
+/// workspaces; personal features (saved templates) follow the
 /// workspace the user is working in.
 async fn is_pro(db: &PgPool, user_id: &str) -> AppResult<bool> {
     Ok(
@@ -628,8 +628,10 @@ async fn list_boards(
         ));
     }
     if let Some(collection_id) = collection_id {
-        require_private_collections_pro(&state.db, &user.id).await?;
-        require_owned_collection(&state.db, collection_id, &user.id).await?;
+        require_collections_pro(ctx.is_pro())?;
+        if owned_collection_workspace(&state.db, collection_id, &user.id).await? != workspace {
+            return Err(AppError::NotFound("Collection not found".into()));
+        }
     }
     let condition = match scope {
         // Shared directly with the user, outside workspaces they belong to.
@@ -1083,47 +1085,54 @@ async fn unfavorite_board(
     Ok(Json(json!({"success":true,"isFavorite":false})))
 }
 
-async fn require_private_collections_pro(db: &PgPool, user_id: &str) -> AppResult<()> {
-    crate::workspaces::require_feature(
-        is_pro(db, user_id).await?,
-        crate::workspaces::Feature::Organisation,
-    )
+fn require_collections_pro(is_pro: bool) -> AppResult<()> {
+    crate::workspaces::require_feature(is_pro, crate::workspaces::Feature::Organisation)
 }
 
-async fn require_owned_collection(
+/// The workspace a collection is in, if `user_id` owns the collection.
+async fn owned_collection_workspace(
     db: &PgPool,
     collection_id: &str,
     user_id: &str,
-) -> AppResult<()> {
-    let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM private_collections WHERE id=$1 AND owner_id=$2)",
-    )
-    .bind(collection_id)
-    .bind(user_id)
-    .fetch_one(db)
-    .await?;
-    if !exists {
-        return Err(AppError::NotFound("Collection not found".into()));
-    }
-    Ok(())
+) -> AppResult<String> {
+    sqlx::query_scalar("SELECT workspace_id FROM private_collections WHERE id=$1 AND owner_id=$2")
+        .bind(collection_id)
+        .bind(user_id)
+        .fetch_optional(db)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Collection not found".into()))
+}
+
+/// Checks the user owns the collection, still has a seat in its workspace,
+/// and that workspace is on Pro. Returns the workspace id.
+async fn require_usable_collection(
+    db: &PgPool,
+    collection_id: &str,
+    user_id: &str,
+) -> AppResult<String> {
+    let workspace_id = owned_collection_workspace(db, collection_id, user_id).await?;
+    workspace_role(db, &workspace_id, user_id, "GUEST").await?;
+    let workspace = crate::workspaces::load_workspace(db, &workspace_id).await?;
+    require_collections_pro(workspace.is_pro())?;
+    Ok(workspace_id)
 }
 
 async fn list_private_collections(
     State(state): State<AppState>,
-    cookies: Cookies,
+    ctx: WorkspaceContext,
 ) -> AppResult<Json<Items<PrivateCollectionSummary>>> {
-    let user = session::require_current_user(&cookies, &state).await?;
-    require_private_collections_pro(&state.db, &user.id).await?;
+    require_collections_pro(ctx.is_pro())?;
     let items = sqlx::query_as::<_, PrivateCollectionSummary>(
         "SELECT c.id,c.name,count(cb.board_id)::bigint AS board_count
          FROM private_collections c
          LEFT JOIN private_collection_boards cb
            ON cb.collection_id=c.id AND cb.owner_id=c.owner_id
-         WHERE c.owner_id=$1
+         WHERE c.owner_id=$1 AND c.workspace_id=$2
          GROUP BY c.id
          ORDER BY c.created_at,c.id",
     )
-    .bind(&user.id)
+    .bind(&ctx.user.id)
+    .bind(&ctx.workspace.id)
     .fetch_all(&state.db)
     .await?;
     Ok(Json(Items { items }))
@@ -1131,19 +1140,21 @@ async fn list_private_collections(
 
 async fn create_private_collection(
     State(state): State<AppState>,
-    cookies: Cookies,
+    ctx: WorkspaceContext,
     AppJson(input): AppJson<PrivateCollectionInput>,
 ) -> AppResult<(StatusCode, Json<PrivateCollectionSummary>)> {
-    let user = session::require_current_user(&cookies, &state).await?;
-    require_private_collections_pro(&state.db, &user.id).await?;
+    require_collections_pro(ctx.is_pro())?;
     let collection_name = name(&input.name, 40)?;
     let collection_id = id();
-    sqlx::query("INSERT INTO private_collections(id,owner_id,name) VALUES($1,$2,$3)")
-        .bind(&collection_id)
-        .bind(&user.id)
-        .bind(collection_name)
-        .execute(&state.db)
-        .await?;
+    sqlx::query(
+        "INSERT INTO private_collections(id,owner_id,workspace_id,name) VALUES($1,$2,$3,$4)",
+    )
+    .bind(&collection_id)
+    .bind(&ctx.user.id)
+    .bind(&ctx.workspace.id)
+    .bind(collection_name)
+    .execute(&state.db)
+    .await?;
     let collection = sqlx::query_as::<_, PrivateCollectionSummary>(
         "SELECT id,name,0::bigint AS board_count FROM private_collections WHERE id=$1",
     )
@@ -1159,7 +1170,7 @@ async fn delete_private_collection(
     Path(collection_id): Path<String>,
 ) -> AppResult<Json<Value>> {
     let user = session::require_current_user(&cookies, &state).await?;
-    require_private_collections_pro(&state.db, &user.id).await?;
+    require_usable_collection(&state.db, &collection_id, &user.id).await?;
     let result = sqlx::query("DELETE FROM private_collections WHERE id=$1 AND owner_id=$2")
         .bind(collection_id)
         .bind(&user.id)
@@ -1177,9 +1188,17 @@ async fn add_board_to_collection(
     Path((collection_id, board_id)): Path<(String, String)>,
 ) -> AppResult<Json<Value>> {
     let user = session::require_current_user(&cookies, &state).await?;
-    require_private_collections_pro(&state.db, &user.id).await?;
-    require_owned_collection(&state.db, &collection_id, &user.id).await?;
+    let workspace_id = require_usable_collection(&state.db, &collection_id, &user.id).await?;
     authz::require_board_role(&state.db, &board_id, &user.id, BoardRole::Owner).await?;
+    let board_workspace: String = sqlx::query_scalar("SELECT workspace_id FROM boards WHERE id=$1")
+        .bind(&board_id)
+        .fetch_one(&state.db)
+        .await?;
+    if board_workspace != workspace_id {
+        return Err(AppError::BadRequest(
+            "This board is in another workspace. Choose a collection from that workspace.".into(),
+        ));
+    }
     sqlx::query(
         "INSERT INTO private_collection_boards(owner_id,board_id,collection_id)
          VALUES($1,$2,$3)
@@ -1199,8 +1218,7 @@ async fn remove_board_from_collection(
     Path((collection_id, board_id)): Path<(String, String)>,
 ) -> AppResult<Json<Value>> {
     let user = session::require_current_user(&cookies, &state).await?;
-    require_private_collections_pro(&state.db, &user.id).await?;
-    require_owned_collection(&state.db, &collection_id, &user.id).await?;
+    require_usable_collection(&state.db, &collection_id, &user.id).await?;
     sqlx::query(
         "DELETE FROM private_collection_boards
          WHERE owner_id=$1 AND board_id=$2 AND collection_id=$3",

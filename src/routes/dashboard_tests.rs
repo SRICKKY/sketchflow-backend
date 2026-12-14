@@ -1807,3 +1807,94 @@ async fn workspace_activity_shows_who_did_what() {
         .unwrap();
     request(&app, Some(&ben), "GET", feed, None, 403).await;
 }
+
+#[tokio::test]
+#[ignore = "requires explicit loopback DASHBOARD_TEST_DATABASE_URL ending in _test"]
+async fn private_collections_stay_in_their_workspace() {
+    use crate::workspaces::{integration_tests as it, testing};
+
+    let db = it::test_db().await;
+    for name in ["ana", "ben"] {
+        it::user(&db, name).await;
+    }
+    for workspace in ["acme", "globex"] {
+        it::pro_workspace(&db, workspace, "ana", 5, "MONTH").await;
+        it::add_member(&db, workspace, "ben", "MEMBER").await;
+        it::boards(&db, workspace, "ana", 1).await;
+    }
+    let state = it::state(
+        &db,
+        &testing::RecordingSeatBilling::default(),
+        &testing::RecordingMailer::default(),
+    );
+    let secret = state.config.jwt_secret.clone();
+    let app = router().layer(CookieManagerLayer::new()).with_state(state);
+    let ana = crate::auth::jwt::issue_token("ana", &secret, 1).unwrap();
+    let ben = crate::auth::jwt::issue_token("ben", &secret, 1).unwrap();
+    let call = |token: &str, workspace: &str, method: &str, path: &str, body: Option<Value>| {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("cookie", format!("sketchflow_session={token}"))
+            .header("x-workspace-id", workspace)
+            .header("content-type", "application/json")
+            .body(body.map_or(Body::empty(), |body| Body::from(body.to_string())))
+            .unwrap();
+        let app = app.clone();
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status().as_u16();
+            let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+            (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+        }
+    };
+    let names = |body: &Value| -> Vec<String> {
+        body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    let research = Some(json!({"name":"Research"}));
+    let (status, created) = call(&ana, "acme", "POST", "/api/collections", research).await;
+    assert_eq!(status, 201, "{created}");
+    let collection = created["id"].as_str().unwrap();
+
+    // Listed in its own workspace only, and only for its owner.
+    let list = "/api/collections";
+    let (_, body) = call(&ana, "acme", "GET", list, None).await;
+    assert_eq!(names(&body), ["Research"]);
+    let (_, body) = call(&ana, "globex", "GET", list, None).await;
+    assert!(names(&body).is_empty());
+    let (_, body) = call(&ben, "acme", "GET", list, None).await;
+    assert!(names(&body).is_empty());
+
+    // It takes boards from its workspace, not from another one.
+    let put = |board: &str| format!("/api/collections/{collection}/boards/{board}");
+    let (status, _) = call(&ana, "acme", "PUT", &put("acme-board-1"), None).await;
+    assert_eq!(status, 200);
+    let (status, body) = call(&ana, "acme", "PUT", &put("globex-board-1"), None).await;
+    assert_eq!(status, 400);
+    assert!(body["error"]
+        .as_str()
+        .unwrap()
+        .contains("another workspace"));
+
+    let boards = format!("/api/boards?collectionId={collection}");
+    let (status, body) = call(&ana, "acme", "GET", &boards, None).await;
+    assert_eq!((status, names(&body)), (200, vec!["Board 1".to_string()]));
+    let (status, _) = call(&ana, "globex", "GET", &boards, None).await;
+    assert_eq!(status, 404);
+
+    // The collection's own workspace must be on Pro, wherever the user is.
+    sqlx::query("UPDATE workspaces SET plan_tier='FREE' WHERE id='acme'")
+        .execute(&db)
+        .await
+        .unwrap();
+    let (status, _) = call(&ana, "globex", "DELETE", &put("acme-board-1"), None).await;
+    assert_eq!(status, 402);
+    let (status, _) = call(&ana, "globex", "GET", list, None).await;
+    assert_eq!(status, 200);
+}
