@@ -18,6 +18,7 @@ use crate::{
     email,
     error::{AppError, AppResult},
     extract::AppJson,
+    routes::invoices::InvoiceResponse,
     state::AppState,
     workspaces::{
         self,
@@ -67,6 +68,16 @@ pub fn router() -> Router<AppState> {
             post(confirm_checkout),
         )
         .route("/api/workspaces/{id}/billing/cancel", post(cancel))
+        .route("/api/workspaces/{id}/billing/invoices", get(invoices))
+        .route(
+            "/api/workspaces/{id}/billing/payment-method",
+            get(payment_method),
+        )
+        .route(
+            "/api/workspaces/{id}/billing/interval",
+            get(interval_preview).post(change_interval),
+        )
+        .route("/api/billing/workspaces", get(owned_workspaces))
         .route("/api/workspaces/{id}/billing/resume", post(resume))
         .route("/api/invitations/{token}", get(preview_invitation))
         .route("/api/invitations/{token}/accept", post(accept_invitation))
@@ -258,7 +269,10 @@ async fn rename(
         .bind(name)
         .execute(&state.db)
         .await?;
-    Ok(Json(load_workspace(&state.db, &workspace_id).await?))
+    let workspace = load_workspace(&state.db, &workspace_id).await?;
+    // The payer's cached invoice list names the workspace.
+    crate::routes::billing::forget_invoices(&state, &workspace.owner_id).await;
+    Ok(Json(workspace))
 }
 
 async fn remove(
@@ -285,11 +299,18 @@ async fn remove(
             .bind(&workspace_id)
             .fetch_all(&mut *tx)
             .await?;
+    // The payer keeps the invoices, under the workspace's last name.
+    sqlx::query("UPDATE invoices SET workspace_name=$2 WHERE workspace_id=$1")
+        .bind(&workspace_id)
+        .bind(&workspace.name)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM workspaces WHERE id=$1")
         .bind(&workspace_id)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    crate::routes::billing::forget_invoices(&state, &workspace.owner_id).await;
     for user_id in affected {
         crate::routes::dashboard::invalidate_dashboard_counts_cache(&state.cache, &user_id).await;
     }
@@ -648,6 +669,117 @@ async fn billing_summary(
         costs.seats = i64::from(workspace.seat_limit);
     }
     Ok(Json(costs))
+}
+
+/// Every invoice paid for this workspace, newest first. Admins see them too,
+/// not only the owner who pays.
+async fn invoices(
+    State(state): State<AppState>,
+    cookies: Cookies,
+    Path(workspace_id): Path<String>,
+) -> AppResult<Json<Vec<InvoiceResponse>>> {
+    let user = session::require_current_user(&cookies, &state).await?;
+    require_member(&state.db, &workspace_id, &user.id, WorkspaceRole::Admin).await?;
+    let invoices = crate::billing::list_invoices_for_workspace(&state.db, &workspace_id).await?;
+    Ok(Json(invoices.into_iter().map(Into::into).collect()))
+}
+
+/// How Pro is paid for; `null` without a subscription. Only the owner gets
+/// the update link: it opens their own Paddle portal.
+async fn payment_method(
+    State(state): State<AppState>,
+    cookies: Cookies,
+    Path(workspace_id): Path<String>,
+) -> AppResult<Json<Option<workspaces::billing::PaymentMethod>>> {
+    let Some((workspace, subscription, _)) =
+        admin_subscription(&state, &cookies, &workspace_id).await?
+    else {
+        return Ok(Json(None));
+    };
+    let user = session::require_current_user(&cookies, &state).await?;
+    let mut method = state.seat_billing.payment_method(&subscription).await?;
+    if workspace.owner_id != user.id {
+        method.update_url = None;
+    }
+    Ok(Json(Some(method)))
+}
+
+/// What switching to the other billing period would cost: the charge now (or
+/// the credit left over) and the price from then on. Nothing is changed.
+async fn interval_preview(
+    State(state): State<AppState>,
+    cookies: Cookies,
+    Path(workspace_id): Path<String>,
+) -> AppResult<Json<workspaces::billing::SeatCosts>> {
+    let user = session::require_current_user(&cookies, &state).await?;
+    require_member(&state.db, &workspace_id, &user.id, WorkspaceRole::Owner).await?;
+    let workspace = load_workspace(&state.db, &workspace_id).await?;
+    let subscription = workspaces::billing::interval_change_subscription(&workspace)?;
+    let other = match workspace.billing_interval {
+        Some(BillingInterval::Year) => BillingInterval::Month,
+        _ => BillingInterval::Year,
+    };
+    Ok(Json(
+        state
+            .seat_billing
+            .preview_seats(&subscription, other, i64::from(workspace.seat_limit))
+            .await?,
+    ))
+}
+
+async fn change_interval(
+    State(state): State<AppState>,
+    cookies: Cookies,
+    Path(workspace_id): Path<String>,
+    AppJson(input): AppJson<CheckoutInput>,
+) -> AppResult<Json<Workspace>> {
+    let user = session::require_current_user(&cookies, &state).await?;
+    require_member(&state.db, &workspace_id, &user.id, WorkspaceRole::Owner).await?;
+    workspaces::billing::change_interval(
+        &state.db,
+        &*state.seat_billing,
+        &workspace_id,
+        input.interval,
+    )
+    .await?;
+    Ok(Json(load_workspace(&state.db, &workspace_id).await?))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OwnedWorkspace {
+    #[serde(flatten)]
+    workspace: Workspace,
+    is_pro: bool,
+}
+
+#[derive(Serialize)]
+struct OwnedWorkspaces {
+    items: Vec<OwnedWorkspace>,
+}
+
+/// The workspaces the signed-in user owns, and so pays for, with their plans.
+async fn owned_workspaces(
+    State(state): State<AppState>,
+    cookies: Cookies,
+) -> AppResult<Json<OwnedWorkspaces>> {
+    let user = session::require_current_user(&cookies, &state).await?;
+    let workspaces = sqlx::query_as::<_, Workspace>(&format!(
+        "SELECT {} FROM workspaces w WHERE w.owner_id=$1
+         ORDER BY w.is_personal DESC, w.created_at, w.id",
+        workspaces::WORKSPACE_COLUMNS
+    ))
+    .bind(&user.id)
+    .fetch_all(&state.db)
+    .await?;
+    let items = workspaces
+        .into_iter()
+        .map(|workspace| OwnedWorkspace {
+            is_pro: workspace.is_pro(),
+            workspace,
+        })
+        .collect();
+    Ok(Json(OwnedWorkspaces { items }))
 }
 
 /// What inviting one more Member or Admin would cost: the prorated charge

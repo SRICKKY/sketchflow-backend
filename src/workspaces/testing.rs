@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use super::{
-    billing::{CheckoutSubscription, PaddleCheckout, SeatBilling, SeatCosts},
+    billing::{CheckoutSubscription, PaddleCheckout, PaymentMethod, SeatBilling, SeatCosts},
     notifier::Mailer,
     BillingInterval, BoxFuture,
 };
@@ -52,6 +52,30 @@ impl SeatBilling for RecordingSeatBilling {
         })
     }
 
+    fn change_interval<'a>(
+        &'a self,
+        subscription_id: &'a str,
+        interval: BillingInterval,
+        seats: i64,
+    ) -> BoxFuture<'a, AppResult<serde_json::Value>> {
+        Box::pin(async move {
+            self.set_seat_quantity(subscription_id, interval, seats)
+                .await?;
+            let (name, ends_at) = match interval {
+                BillingInterval::Month => ("month", "2027-01-14T00:00:00Z"),
+                BillingInterval::Year => ("year", "2027-12-14T00:00:00Z"),
+            };
+            Ok(serde_json::json!({
+                "id": subscription_id,
+                "status": "active",
+                "updated_at": "2026-12-14T00:00:00Z",
+                "billing_cycle": { "interval": name },
+                "items": [{ "quantity": seats }],
+                "current_billing_period": { "ends_at": ends_at },
+            }))
+        })
+    }
+
     fn cancel_at_period_end<'a>(
         &'a self,
         subscription_id: &'a str,
@@ -82,6 +106,8 @@ impl SeatBilling for RecordingSeatBilling {
                 price_per_seat_minor: 500,
                 seats,
                 charge_now_minor: 500,
+                credit_minor: 0,
+                period_total_minor: 500 * seats,
                 next_charge_minor: 500 * seats,
                 next_billed_at: None,
             })
@@ -93,6 +119,20 @@ impl SeatBilling for RecordingSeatBilling {
         _subscription_id: &'a str,
     ) -> BoxFuture<'a, AppResult<SeatCosts>> {
         Box::pin(async move { Ok(SeatCosts::default()) })
+    }
+
+    fn payment_method<'a>(
+        &'a self,
+        _subscription_id: &'a str,
+    ) -> BoxFuture<'a, AppResult<PaymentMethod>> {
+        Box::pin(async move {
+            Ok(PaymentMethod {
+                kind: Some("card".into()),
+                last4: Some("4242".into()),
+                update_url: Some("https://pay.example/update".into()),
+                ..PaymentMethod::default()
+            })
+        })
     }
 
     fn checkout_subscription<'a>(

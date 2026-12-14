@@ -42,6 +42,16 @@ pub trait SeatBilling: Send + Sync {
         seats: i64,
     ) -> BoxFuture<'a, AppResult<()>>;
 
+    /// Switches between monthly and yearly now, keeping `seats`. Unused time
+    /// is credited. Changes nothing if the payment fails. Returns Paddle's
+    /// updated subscription object.
+    fn change_interval<'a>(
+        &'a self,
+        subscription_id: &'a str,
+        interval: BillingInterval,
+        seats: i64,
+    ) -> BoxFuture<'a, AppResult<Value>>;
+
     /// Cancels at the end of the current billing period.
     fn cancel_at_period_end<'a>(&'a self, subscription_id: &'a str)
         -> BoxFuture<'a, AppResult<()>>;
@@ -64,6 +74,12 @@ pub trait SeatBilling: Send + Sync {
         subscription_id: &'a str,
     ) -> BoxFuture<'a, AppResult<SeatCosts>>;
 
+    /// How the subscription is paid, and where the payer can change that.
+    fn payment_method<'a>(
+        &'a self,
+        subscription_id: &'a str,
+    ) -> BoxFuture<'a, AppResult<PaymentMethod>>;
+
     /// The subscription a paid checkout created, as Paddle reports it now.
     /// `None` while the payment is still processing.
     fn checkout_subscription<'a>(
@@ -84,9 +100,62 @@ pub struct SeatCosts {
     pub price_per_seat_minor: i64,
     pub seats: i64,
     pub charge_now_minor: i64,
-    /// The next renewal for all `seats`, tax included.
+    /// Unused time worth more than the new charge: kept as Paddle credit for
+    /// later payments. Only set on a preview.
+    pub credit_minor: i64,
+    /// The price of all `seats` for one period, tax included.
+    pub period_total_minor: i64,
+    /// What the next renewal will charge: the period total less any Paddle
+    /// credit.
     pub next_charge_minor: i64,
     pub next_billed_at: Option<DateTime<Utc>>,
+}
+
+/// The payment method of the latest successful payment. Card details are
+/// `None` for other kinds, such as PayPal.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PaymentMethod {
+    /// Paddle's method type: "card", "paypal", "apple_pay"...
+    pub kind: Option<String>,
+    /// Paddle's card type: "visa", "mastercard"...
+    pub brand: Option<String>,
+    pub last4: Option<String>,
+    pub expiry_month: Option<i64>,
+    pub expiry_year: Option<i64>,
+    /// Opens the payer's Paddle portal. The link expires, so it is read
+    /// fresh each time and never stored.
+    pub update_url: Option<String>,
+}
+
+/// Reads a subscription's transactions, newest first, for the method of the
+/// latest payment that went through.
+pub fn parse_payment_method(transactions: &Value) -> PaymentMethod {
+    let payment = transactions
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|transaction| transaction.get("payments").and_then(Value::as_array))
+        .flatten()
+        .find(|payment| payment.get("status").and_then(Value::as_str) == Some("captured"));
+    let Some(details) = payment.and_then(|payment| payment.get("method_details")) else {
+        return PaymentMethod::default();
+    };
+    let text = |path: &str| {
+        details
+            .pointer(path)
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    let number = |path: &str| details.pointer(path).and_then(Value::as_i64);
+    PaymentMethod {
+        kind: text("/type"),
+        brand: text("/card/type"),
+        last4: text("/card/last4"),
+        expiry_month: number("/card/expiry_month"),
+        expiry_year: number("/card/expiry_year"),
+        update_url: None,
+    }
 }
 
 fn minor(value: Option<&Value>) -> i64 {
@@ -121,6 +190,10 @@ pub fn parse_seat_costs(data: &Value) -> SeatCosts {
         price_per_seat_minor: minor(data.pointer("/items/0/price/unit_price/amount")),
         seats,
         charge_now_minor: minor(data.pointer("/immediate_transaction/details/totals/grand_total")),
+        credit_minor: minor(
+            data.pointer("/immediate_transaction/details/totals/credit_to_balance"),
+        ),
+        period_total_minor: minor(next_totals.and_then(|totals| totals.get("total"))),
         next_charge_minor: minor(next_totals.and_then(|totals| totals.get("grand_total"))),
         next_billed_at: parse_time(data.get("next_billed_at")),
     }
@@ -160,8 +233,8 @@ pub async fn record_workspace_invoice(
         .pointer("/custom_data/sketchflow_workspace_id")
         .and_then(Value::as_str);
     let subscription_id = transaction.get("subscription_id").and_then(Value::as_str);
-    let owner: Option<String> = sqlx::query_scalar(
-        "SELECT owner_id FROM workspaces
+    let workspace: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT owner_id, id, name FROM workspaces
          WHERE id = $1 OR ($2::text IS NOT NULL AND paddle_subscription_id = $2)
          ORDER BY (id = $1) DESC LIMIT 1",
     )
@@ -169,7 +242,7 @@ pub async fn record_workspace_invoice(
     .bind(subscription_id)
     .fetch_optional(db)
     .await?;
-    let Some(owner) = owner else {
+    let Some((owner, workspace_id, workspace_name)) = workspace else {
         return Ok(None);
     };
     let amount_minor = transaction
@@ -198,8 +271,9 @@ pub async fn record_workspace_invoice(
     let inserted = sqlx::query(
         "INSERT INTO invoices
            (id, user_id, subscription_id, number, interval, amount_minor, currency, status,
-            paid_at, period_start, period_end, gateway_order_id, gateway_payment_id)
-         VALUES ($1, $2, NULL, $3, $4, $5, $6, 'paid', $7, $8, $9, $10, $11)
+            paid_at, period_start, period_end, gateway_order_id, gateway_payment_id,
+            workspace_id, workspace_name)
+         VALUES ($1, $2, NULL, $3, $4, $5, $6, 'paid', $7, $8, $9, $10, $11, $12, $13)
          ON CONFLICT (gateway_payment_id) DO NOTHING",
     )
     .bind(cuid2::create_id())
@@ -213,6 +287,8 @@ pub async fn record_workspace_invoice(
     .bind(period_end)
     .bind(subscription_id)
     .bind(transaction_id)
+    .bind(workspace_id)
+    .bind(workspace_name)
     .execute(db)
     .await?
     .rows_affected();
@@ -375,6 +451,31 @@ impl SeatBilling for PaddleSeatBilling {
         })
     }
 
+    fn change_interval<'a>(
+        &'a self,
+        subscription_id: &'a str,
+        interval: BillingInterval,
+        seats: i64,
+    ) -> BoxFuture<'a, AppResult<Value>> {
+        Box::pin(async move {
+            let config = &*self.config;
+            let price_id = paddle::configured_price_id(config, legacy_interval(interval))?;
+            let mut response = paddle::paddle_request(
+                config,
+                &subscription_path(subscription_id, "")?,
+                reqwest::Method::PATCH,
+                Some(json!({
+                    "items": [{ "price_id": price_id, "quantity": seats.max(1) }],
+                    "proration_billing_mode": "prorated_immediately",
+                    "on_payment_failure": "prevent_change",
+                })),
+                None,
+            )
+            .await?;
+            Ok(response["data"].take())
+        })
+    }
+
     fn preview_seats<'a>(
         &'a self,
         subscription_id: &'a str,
@@ -420,6 +521,34 @@ impl SeatBilling for PaddleSeatBilling {
             let mut costs = parse_seat_costs(subscription.get("data").unwrap_or(&Value::Null));
             costs.charge_now_minor = 0;
             Ok(costs)
+        })
+    }
+
+    fn payment_method<'a>(
+        &'a self,
+        subscription_id: &'a str,
+    ) -> BoxFuture<'a, AppResult<PaymentMethod>> {
+        Box::pin(async move {
+            let path = subscription_path(subscription_id, "")?;
+            let transactions_path = format!(
+                "/transactions?subscription_id={subscription_id}&status=paid,completed&per_page=10"
+            );
+            let (subscription, transactions) = tokio::try_join!(
+                paddle::paddle_request(&self.config, &path, reqwest::Method::GET, None, None),
+                paddle::paddle_request(
+                    &self.config,
+                    &transactions_path,
+                    reqwest::Method::GET,
+                    None,
+                    None,
+                ),
+            )?;
+            let mut method = parse_payment_method(transactions.get("data").unwrap_or(&Value::Null));
+            method.update_url = subscription
+                .pointer("/data/management_urls/update_payment_method")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            Ok(method)
         })
     }
 
@@ -598,6 +727,79 @@ pub fn parse_subscription(data: &Value) -> Option<ActiveSubscription> {
             .and_then(Value::as_str)
             .map(str::to_string),
     })
+}
+
+/// Switches a Pro workspace between monthly and yearly billing. The charge
+/// and the renewal date come from Paddle's answer, so the workspace is right
+/// at once; the `subscription.updated` webhook then confirms the same state.
+pub async fn change_interval(
+    db: &PgPool,
+    billing: &dyn SeatBilling,
+    workspace_id: &str,
+    interval: BillingInterval,
+) -> AppResult<()> {
+    let mut tx = db.begin().await?;
+    // Held until Paddle answers, so a double click or a seat change waits.
+    let workspace = lock_workspace(&mut tx, workspace_id).await?;
+    let subscription_id = interval_change_subscription(&workspace)?;
+    if workspace.billing_interval == Some(interval) {
+        return Err(AppError::Conflict(
+            "This workspace already has that plan.".into(),
+        ));
+    }
+    let data = billing
+        .change_interval(&subscription_id, interval, i64::from(workspace.seat_limit))
+        .await?;
+    match parse_subscription(&data) {
+        Some(subscription) if subscription.status != BillingStatus::Canceled => {
+            lifecycle::activate_pro(&mut tx, workspace_id, &subscription).await?;
+        }
+        // Paddle accepted the change; the webhook brings the details.
+        _ => {
+            sqlx::query("UPDATE workspaces SET billing_interval=$2,updated_at=now() WHERE id=$1")
+                .bind(workspace_id)
+                .bind(interval)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    if let Some(updated_at) = parse_time(data.get("updated_at")) {
+        // An older webhook still on its way must not undo this.
+        sqlx::query(
+            "UPDATE workspaces SET paddle_event_at=GREATEST(paddle_event_at,$2) WHERE id=$1",
+        )
+        .bind(workspace_id)
+        .bind(updated_at)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// The subscription to switch, or why it can't be switched now.
+pub fn interval_change_subscription(workspace: &super::Workspace) -> AppResult<String> {
+    let Some(subscription_id) = workspace
+        .paddle_subscription_id
+        .clone()
+        .filter(|_| workspace.is_pro())
+    else {
+        return Err(AppError::BadRequest(
+            "This workspace has no Pro subscription.".into(),
+        ));
+    };
+    if workspace.cancel_at_period_end {
+        return Err(AppError::Conflict(
+            "This subscription is cancelled. Choose Keep Pro before changing the plan.".into(),
+        ));
+    }
+    if workspace.billing_status == BillingStatus::PastDue {
+        return Err(AppError::Conflict(
+            "The last payment didn't go through. Update the payment method before changing the plan."
+                .into(),
+        ));
+    }
+    Ok(subscription_id)
 }
 
 /// Finds the workspace an event is about: the checkout's custom data first,
@@ -810,6 +1012,7 @@ mod tests {
         assert_eq!(costs.seats, 3);
         assert_eq!(costs.charge_now_minor, 590);
         assert_eq!(costs.next_charge_minor, 1770);
+        assert_eq!(costs.credit_minor, 0);
         assert!(costs.next_billed_at.is_some());
 
         // A plain subscription has no immediate charge.
@@ -821,6 +1024,52 @@ mod tests {
         assert_eq!(summary.charge_now_minor, 0);
         assert_eq!(summary.next_charge_minor, 11800);
         assert_eq!(summary.interval, Some(BillingInterval::Year));
+    }
+
+    #[test]
+    fn going_back_to_monthly_leaves_credit_and_charges_nothing() {
+        // Totals Paddle's sandbox returned for 3 seats, yearly to monthly.
+        let costs = parse_seat_costs(&json!({
+            "items": [{ "quantity": 3, "price": { "unit_price": { "amount": "500" } } }],
+            "billing_cycle": { "interval": "month" },
+            "immediate_transaction": { "details": { "totals": {
+                "total": "-15930", "grand_total": "0", "credit_to_balance": "15930" } } },
+            "recurring_transaction_details": { "totals": { "total": "1770", "grand_total": "0" } }
+        }));
+        assert_eq!((costs.charge_now_minor, costs.credit_minor), (0, 15930));
+        // The credit pays the next renewal, but the plan's price is the same.
+        assert_eq!(
+            (costs.period_total_minor, costs.next_charge_minor),
+            (1770, 0)
+        );
+    }
+
+    #[test]
+    fn reads_the_method_of_the_latest_successful_payment() {
+        let transactions = json!([
+            { "id": "txn_3", "payments": [] },
+            { "id": "txn_2", "payments": [
+                { "status": "error", "method_details": { "type": "card",
+                    "card": { "type": "visa", "last4": "0002", "expiry_month": 1, "expiry_year": 2030 } } },
+                { "status": "captured", "method_details": { "type": "card",
+                    "card": { "type": "mastercard", "last4": "8100", "expiry_month": 2, "expiry_year": 2033 } } }
+            ] },
+            { "id": "txn_1", "payments": [
+                { "status": "captured", "method_details": { "type": "paypal", "card": null } }
+            ] }
+        ]);
+        assert_eq!(
+            parse_payment_method(&transactions),
+            PaymentMethod {
+                kind: Some("card".into()),
+                brand: Some("mastercard".into()),
+                last4: Some("8100".into()),
+                expiry_month: Some(2),
+                expiry_year: Some(2033),
+                update_url: None,
+            }
+        );
+        assert_eq!(parse_payment_method(&json!([])), PaymentMethod::default());
     }
 
     #[test]

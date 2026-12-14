@@ -12,7 +12,7 @@ for credentials; never commit the connection URL.
 | Owned board list first page (`scope=owned&limit=12`) | User | 60 minutes | Only the unfiltered first page is cached; create, duplicate, rename, delete, restore, and favorite changes invalidate it. The next GET refills it from PostgreSQL. |
 | Saved-template list | User and workspace context | 24 hours | The cache is deleted after save, import, and delete operations. Built-in templates ship with the UI and are not cached here. |
 | Billing overview | User | Up to 5 hours | Successful payments invalidate it. Active billing entries expire from cache no later than their subscription expiry. |
-| Invoice list | User | 5 hours | Successful payments invalidate it. |
+| Invoice list | User | 5 hours | Successful payments, and renaming or deleting a workspace, invalidate it. The per-workspace invoice list is not cached. |
 | Collaboration snapshot elements | Board and current revision | 5 hours | Authorization and current revision are checked before a cache hit is used; revision changes make older entries unreachable, and they expire by TTL. |
 
 ## Clearing a user's cached data

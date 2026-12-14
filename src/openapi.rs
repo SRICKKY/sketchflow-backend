@@ -54,6 +54,7 @@ use crate::routes::{
         notifications::mark_notification_read,
         notifications::mark_all_notifications_read,
         invoices::list_invoices,
+        invoices::get_invoice,
         invoices::download_invoice_pdf
     ),
     components(schemas(
