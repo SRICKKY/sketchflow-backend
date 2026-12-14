@@ -9,7 +9,7 @@
 pub mod billing;
 pub mod context;
 #[cfg(test)]
-mod integration_tests;
+pub(crate) mod integration_tests;
 pub mod lifecycle;
 pub mod notifier;
 pub mod onboarding;

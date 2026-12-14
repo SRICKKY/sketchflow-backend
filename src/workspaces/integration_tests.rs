@@ -34,7 +34,7 @@ use super::{
 };
 use crate::{error::AppError, models::user::User, state::AppState};
 
-async fn test_db() -> PgPool {
+pub(crate) async fn test_db() -> PgPool {
     let url =
         std::env::var("DASHBOARD_TEST_DATABASE_URL").expect("set DASHBOARD_TEST_DATABASE_URL");
     let options = PgConnectOptions::from_str(&url).unwrap();
@@ -62,7 +62,11 @@ async fn test_db() -> PgPool {
     db
 }
 
-fn state(db: &PgPool, billing: &RecordingSeatBilling, mailer: &RecordingMailer) -> AppState {
+pub(crate) fn state(
+    db: &PgPool,
+    billing: &RecordingSeatBilling,
+    mailer: &RecordingMailer,
+) -> AppState {
     AppState {
         db: db.clone(),
         config: Arc::new(crate::config::AppConfig::from_env()),
@@ -73,7 +77,7 @@ fn state(db: &PgPool, billing: &RecordingSeatBilling, mailer: &RecordingMailer) 
     }
 }
 
-async fn user(db: &PgPool, id: &str) {
+pub(crate) async fn user(db: &PgPool, id: &str) {
     sqlx::query("INSERT INTO users(id,name,email) VALUES($1,$1,$2)")
         .bind(id)
         .bind(format!("{id}@test.invalid"))
@@ -92,7 +96,7 @@ async fn load_user(db: &PgPool, id: &str) -> User {
 
 /// A Pro workspace owned by `owner`, billed for `seats` seats through the
 /// Paddle subscription `sub_<id>`.
-async fn pro_workspace(db: &PgPool, id: &str, owner: &str, seats: i32, interval: &str) {
+pub(crate) async fn pro_workspace(db: &PgPool, id: &str, owner: &str, seats: i32, interval: &str) {
     sqlx::query(
         "INSERT INTO workspaces(id,name,slug,created_by_id,owner_id,plan_tier,billing_status,
                                 seat_limit,billing_interval,paddle_subscription_id,current_period_end)
@@ -109,7 +113,7 @@ async fn pro_workspace(db: &PgPool, id: &str, owner: &str, seats: i32, interval:
     add_member(db, id, owner, "OWNER").await;
 }
 
-async fn add_member(db: &PgPool, workspace: &str, user_id: &str, role: &str) {
+pub(crate) async fn add_member(db: &PgPool, workspace: &str, user_id: &str, role: &str) {
     sqlx::query(
         "INSERT INTO workspace_members(id,workspace_id,user_id,role,is_billable,seat_status)
          VALUES($1||':'||$2,$1,$2,$3::workspace_role,$3<>'GUEST','ACTIVE')",
@@ -122,7 +126,7 @@ async fn add_member(db: &PgPool, workspace: &str, user_id: &str, role: &str) {
     .unwrap();
 }
 
-async fn boards(db: &PgPool, workspace: &str, owner: &str, count: i32) {
+pub(crate) async fn boards(db: &PgPool, workspace: &str, owner: &str, count: i32) {
     sqlx::query(
         "INSERT INTO boards(id,name,owner_id,workspace_id,updated_at)
          SELECT $1||'-board-'||n,'Board '||n,$2,$1,
@@ -137,7 +141,7 @@ async fn boards(db: &PgPool, workspace: &str, owner: &str, count: i32) {
     .unwrap();
 }
 
-async fn last_active(db: &PgPool, user_id: &str) -> Option<String> {
+pub(crate) async fn last_active(db: &PgPool, user_id: &str) -> Option<String> {
     sqlx::query_scalar("SELECT last_active_workspace_id FROM users WHERE id=$1")
         .bind(user_id)
         .fetch_one(db)
