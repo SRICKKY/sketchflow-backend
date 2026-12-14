@@ -1656,3 +1656,154 @@ async fn dashboard_http_flows_and_authorization() {
         .unwrap();
     admin.close().await;
 }
+
+#[tokio::test]
+#[ignore = "requires explicit loopback DASHBOARD_TEST_DATABASE_URL ending in _test"]
+async fn workspace_activity_shows_who_did_what() {
+    use crate::workspaces::{integration_tests as it, testing};
+
+    let db = it::test_db().await;
+    for name in ["ana", "ben", "gus", "eve"] {
+        it::user(&db, name).await;
+    }
+    it::pro_workspace(&db, "acme", "ana", 5, "MONTH").await;
+    it::add_member(&db, "acme", "gus", "GUEST").await;
+    let state = it::state(
+        &db,
+        &testing::RecordingSeatBilling::default(),
+        &testing::RecordingMailer::default(),
+    );
+    let secret = state.config.jwt_secret.clone();
+    let app = router()
+        .merge(super::super::workspaces::router())
+        .merge(super::super::editor::router())
+        .layer(CookieManagerLayer::new())
+        .with_state(state);
+    let token = |user_id| crate::auth::jwt::issue_token(user_id, &secret, 1).unwrap();
+    let (ana, ben, gus, eve) = (token("ana"), token("ben"), token("gus"), token("eve"));
+    let feed = "/api/workspaces/acme/activity";
+
+    join_workspace(&app, &ana, "/api/workspaces/acme", "ben", "MEMBER", &ben).await;
+    let create = json!({"name":"Roadmap","workspaceId":"acme"});
+    let board = request(&app, Some(&ana), "POST", "/api/boards", Some(create), 201).await;
+    let path = format!("/api/boards/{}", board["id"].as_str().unwrap());
+    let save = |revision: i64| {
+        json!({"baseRevision":revision,"clientOperationId":format!("save-{revision}"),
+               "presentation":{"frames":[]}})
+    };
+    let presentation = format!("{path}/presentation");
+    // Two saves in a row are one "edited" entry.
+    for revision in 0..2 {
+        let body = Some(save(revision));
+        request(&app, Some(&ben), "PATCH", &presentation, body, 200).await;
+    }
+    let comment = json!({"body":"Looks good","x":1.0,"y":1.0});
+    let comments = format!("{path}/comments");
+    request(&app, Some(&gus), "POST", &comments, Some(comment), 200).await;
+    for name in ["Plan", "Plan"] {
+        let body = Some(json!({ "name": name }));
+        request(&app, Some(&ana), "PATCH", &path, body, 200).await;
+    }
+
+    // Guests can open every board in the workspace, so they see its activity.
+    let page = request(&app, Some(&gus), "GET", feed, None, 200).await;
+    let entry = |item: &Value| {
+        (
+            item["type"].as_str().unwrap().to_string(),
+            item["actor"]["name"].as_str().unwrap().to_string(),
+        )
+    };
+    let entries: Vec<_> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(entry)
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            ("BOARD_RENAMED", "ana"),
+            ("BOARD_COMMENTED", "gus"),
+            ("BOARD_EDITED", "ben"),
+            ("BOARD_CREATED", "ana"),
+            ("MEMBER_JOINED", "ben"),
+        ]
+        .map(|(kind, name)| (kind.to_string(), name.to_string()))
+    );
+    assert_eq!(page["items"][0]["previousName"], "Roadmap");
+    assert_eq!(page["items"][3]["board"]["name"], "Plan");
+    assert_eq!(page["items"][3]["board"]["available"], true);
+    assert_eq!(page["items"][4]["board"], Value::Null);
+    assert_eq!(page["nextCursor"], Value::Null);
+
+    // Pages follow on without gaps or repeats.
+    let mut paged = Vec::new();
+    let mut cursor = String::new();
+    loop {
+        let url = format!("{feed}?limit=2{cursor}");
+        let page = request(&app, Some(&gus), "GET", &url, None, 200).await;
+        paged.extend(page["items"].as_array().unwrap().iter().map(entry));
+        match page["nextCursor"].as_str() {
+            Some(next) => cursor = format!("&cursor={next}"),
+            None => break,
+        }
+    }
+    assert_eq!(paged, entries);
+
+    // An edit over an hour later is a new entry; within the hour it isn't.
+    let age = |minutes: i32| {
+        sqlx::query(
+            "UPDATE workspace_activity SET occurred_at=now()-make_interval(mins=>$1)
+             WHERE kind='BOARD_EDITED'",
+        )
+        .bind(minutes)
+        .execute(&db)
+    };
+    let edits = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM workspace_activity WHERE kind='BOARD_EDITED'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap()
+    };
+    age(30).await.unwrap();
+    request(&app, Some(&ben), "PATCH", &presentation, Some(save(2)), 200).await;
+    assert_eq!(edits().await, 1);
+    let page = request(&app, Some(&gus), "GET", feed, None, 200).await;
+    assert_eq!(page["items"][0]["type"], "BOARD_EDITED");
+    age(61).await.unwrap();
+    request(&app, Some(&ben), "PATCH", &presentation, Some(save(3)), 200).await;
+    assert_eq!(edits().await, 2);
+
+    // Trash and restore are recorded; deleting for good leaves one entry.
+    request(&app, Some(&ana), "DELETE", &path, None, 200).await;
+    let page = request(&app, Some(&gus), "GET", feed, None, 200).await;
+    assert_eq!(page["items"][0]["type"], "BOARD_TRASHED");
+    assert_eq!(page["items"][0]["board"]["available"], false);
+    let trash = format!("/api/trash/{}", board["id"].as_str().unwrap());
+    let restore = format!("{trash}/restore");
+    request(&app, Some(&ana), "POST", &restore, None, 200).await;
+    let page = request(&app, Some(&gus), "GET", feed, None, 200).await;
+    assert_eq!(page["items"][0]["type"], "BOARD_RESTORED");
+    request(&app, Some(&ana), "DELETE", &path, None, 200).await;
+    request(&app, Some(&ana), "DELETE", &trash, None, 200).await;
+    let page = request(&app, Some(&gus), "GET", feed, None, 200).await;
+    assert_eq!(page["items"].as_array().unwrap().len(), 2);
+    assert_eq!(page["items"][0]["type"], "BOARD_DELETED");
+    assert_eq!(page["items"][0]["board"]["id"], Value::Null);
+    assert_eq!(page["items"][0]["board"]["name"], "Plan");
+
+    // Only people in the workspace, with a working seat, can read it.
+    request(&app, None, "GET", feed, None, 401).await;
+    request(&app, Some(&eve), "GET", feed, None, 404).await;
+    for bad in ["limit=0", "limit=51", "limit=x", "cursor=nope"] {
+        let url = format!("{feed}?{bad}");
+        request(&app, Some(&gus), "GET", &url, None, 400).await;
+    }
+    sqlx::query("UPDATE workspace_members SET seat_status='SUSPENDED_BY_PLAN' WHERE user_id='ben'")
+        .execute(&db)
+        .await
+        .unwrap();
+    request(&app, Some(&ben), "GET", feed, None, 403).await;
+}

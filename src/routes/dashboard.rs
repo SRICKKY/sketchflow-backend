@@ -20,7 +20,10 @@ use crate::{
     extract::AppJson,
     routes::notifications::{self, NewNotification, NotificationType},
     state::AppState,
-    workspaces::context::WorkspaceContext,
+    workspaces::{
+        activity::{self, BoardEvent},
+        context::WorkspaceContext,
+    },
 };
 
 const TEMPLATES_CACHE_TTL_SECONDS: u64 = 24 * 60 * 60;
@@ -841,6 +844,7 @@ async fn insert_board(
         .bind(&board_id)
         .execute(&mut *tx)
         .await?;
+    activity::record_board_event(&mut tx, &board_id, user_id, BoardEvent::Created).await?;
     tx.commit().await?;
     invalidate_owned_boards_first_page_cache(&state.cache, user_id).await;
     board_summary(&state.db, &board_id, user_id).await
@@ -934,11 +938,21 @@ async fn rename_board(
     let mut tx = state.db.begin().await?;
     lock_resource(&mut tx, "boards", &board_id).await?;
     authz::require_board_role(&state.db, &board_id, &user.id, BoardRole::Owner).await?;
+    let previous: String = sqlx::query_scalar("SELECT name FROM boards WHERE id=$1")
+        .bind(&board_id)
+        .fetch_one(&mut *tx)
+        .await?;
     sqlx::query("UPDATE boards SET name=$2,updated_at=now() WHERE id=$1")
         .bind(&board_id)
-        .bind(name)
+        .bind(&name)
         .execute(&mut *tx)
         .await?;
+    if previous != name {
+        let event = BoardEvent::Renamed {
+            previous: &previous,
+        };
+        activity::record_board_event(&mut tx, &board_id, &user.id, event).await?;
+    }
     tx.commit().await?;
     invalidate_owned_boards_first_page_cache(&state.cache, &user.id).await;
     Ok(Json(board_summary(&state.db, &board_id, &user.id).await?))
@@ -956,9 +970,10 @@ async fn delete_board(
     authz::require_board_role_even_if_locked(&state.db, &board_id, &user.id, BoardRole::Owner)
         .await?;
     sqlx::query("UPDATE boards SET deleted_at=now(),updated_at=now() WHERE id=$1")
-        .bind(board_id)
+        .bind(&board_id)
         .execute(&mut *tx)
         .await?;
+    activity::record_board_event(&mut tx, &board_id, &user.id, BoardEvent::Trashed).await?;
     tx.commit().await?;
     invalidate_owned_boards_first_page_cache(&state.cache, &user.id).await;
     Ok(Json(json!({"success":true})))
@@ -994,6 +1009,7 @@ async fn restore_board(
         .bind(lock)
         .execute(&mut *tx)
         .await?;
+    activity::record_board_event(&mut tx, &board_id, &user.id, BoardEvent::Restored).await?;
     tx.commit().await?;
     invalidate_owned_boards_first_page_cache(&state.cache, &user.id).await;
     Ok(Json(json!({"success":true})))
@@ -1023,6 +1039,7 @@ async fn permanently_delete_board(
             "Move the board to Trash before permanently deleting it.".into(),
         ));
     }
+    activity::record_board_deleted(&mut tx, &board_id, &user.id).await?;
     sqlx::query("DELETE FROM boards WHERE id=$1")
         .bind(&board_id)
         .execute(&mut *tx)

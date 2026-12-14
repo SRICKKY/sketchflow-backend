@@ -180,7 +180,7 @@ pub async fn accept_invitation(
             invitation.email
         )));
     }
-    sqlx::query(
+    let joined = sqlx::query(
         "INSERT INTO workspace_members(id,workspace_id,user_id,role,is_billable,seat_status)
          VALUES($1,$2,$3,$4,$5,'ACTIVE')
          ON CONFLICT (workspace_id,user_id) DO NOTHING",
@@ -192,6 +192,9 @@ pub async fn accept_invitation(
     .bind(invitation.role.is_billable())
     .execute(&mut **tx)
     .await?;
+    if joined.rows_affected() > 0 {
+        super::activity::record_member_joined(tx, &invitation.workspace_id, user_id).await?;
+    }
     sqlx::query("UPDATE workspace_invitations SET status='ACCEPTED' WHERE id=$1")
         .bind(&invitation.id)
         .execute(&mut **tx)

@@ -21,6 +21,7 @@ use crate::{
     routes::collaboration::{self, ElementBatch},
     routes::notifications::{self, NewNotification, NotificationType},
     state::AppState,
+    workspaces::activity,
 };
 
 const COMMENT_EMOJIS: [&str; 11] = [
@@ -760,6 +761,13 @@ async fn create_comment(
     .bind(input.x)
     .bind(input.y)
     .fetch_one(&mut *tx)
+    .await?;
+    activity::record_ongoing(
+        &mut tx,
+        &board_id,
+        &user.id,
+        activity::OngoingEvent::Commented,
+    )
     .await?;
     let recipients =
         notifications::eligible_board_recipients(&mut tx, &board_id, &recipient_candidates).await?;
