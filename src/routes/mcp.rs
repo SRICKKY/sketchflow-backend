@@ -687,7 +687,7 @@ impl McpServer {
 /// The message a non-Pro caller sees in their AI client.
 pub(crate) fn pro_required_message(frontend_base_url: &str) -> String {
     format!(
-        "SketchFlow MCP is a Pro feature. Upgrade to Pro (monthly, annual, or lifetime) at {}/payment to let AI agents read and draw on your boards.",
+        "SketchFlow MCP is a Pro feature. Upgrade to Pro (monthly or annual) at {}/payment to let AI agents read and draw on your boards.",
         frontend_base_url.trim_end_matches('/')
     )
 }
