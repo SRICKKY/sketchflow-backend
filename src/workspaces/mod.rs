@@ -6,6 +6,7 @@
 //! Every board belongs to a workspace, so "is this Pro?" is always asked of
 //! a workspace: `workspace_is_pro`, or `board_is_pro` for a board's workspace.
 
+pub mod activity;
 pub mod billing;
 pub mod context;
 #[cfg(test)]

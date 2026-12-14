@@ -2,7 +2,7 @@
 //! board selection, and the workspace's Pro subscription.
 
 use axum::{
-    extract::{Path, State},
+    extract::{rejection::QueryRejection, Path, Query, State},
     http::StatusCode,
     routing::{delete, get, patch, post},
     Json, Router,
@@ -20,7 +20,9 @@ use crate::{
     extract::AppJson,
     state::AppState,
     workspaces::{
-        self, lifecycle, load_workspace, lock_workspace, onboarding, require_member,
+        self,
+        activity::{ActivityPage, MAX_PAGE},
+        lifecycle, load_workspace, lock_workspace, onboarding, require_member,
         seats::{self, Invitation},
         BillingInterval, BillingStatus, PlanTier, SeatStatus, Workspace, WorkspaceRole,
         FREE_MAX_BOARDS, INVITE_TTL_DAYS,
@@ -41,6 +43,7 @@ pub fn router() -> Router<AppState> {
             patch(change_member_role).delete(remove_member),
         )
         .route("/api/workspaces/{id}/leave", post(leave))
+        .route("/api/workspaces/{id}/activity", get(activity))
         .route(
             "/api/workspaces/{id}/invitations",
             get(invitations).post(invite),
@@ -117,6 +120,33 @@ async fn list(State(state): State<AppState>, cookies: Cookies) -> AppResult<Json
         items: workspace_items(&state, &user.id).await?,
         active_workspace_id: active.id,
     }))
+}
+
+#[derive(Deserialize)]
+struct ActivityQuery {
+    limit: Option<i64>,
+    cursor: Option<String>,
+}
+
+async fn activity(
+    State(state): State<AppState>,
+    cookies: Cookies,
+    Path(id): Path<String>,
+    query: Result<Query<ActivityQuery>, QueryRejection>,
+) -> AppResult<Json<ActivityPage>> {
+    let user = session::require_current_user(&cookies, &state).await?;
+    let Query(query) =
+        query.map_err(|_| AppError::BadRequest("Invalid query parameters.".into()))?;
+    let limit = query.limit.unwrap_or(20);
+    if !(1..=MAX_PAGE).contains(&limit) {
+        return Err(AppError::BadRequest(format!(
+            "limit must be between 1 and {MAX_PAGE}."
+        )));
+    }
+    require_member(&state.db, &id, &user.id, WorkspaceRole::Guest).await?;
+    Ok(Json(
+        workspaces::activity::list(&state.db, &id, limit, query.cursor.as_deref()).await?,
+    ))
 }
 
 #[derive(Deserialize)]

@@ -14,6 +14,7 @@ use crate::{
     billing::limits,
     error::{AppError, AppResult},
     routes::collaboration::ElementBatch,
+    workspaces::activity,
 };
 
 /// Operations older than this are pruned; stale bases beyond it must resync.
@@ -279,6 +280,7 @@ async fn record_operation(
         .bind(board_id)
         .execute(&mut **tx)
         .await?;
+    activity::record_ongoing(tx, board_id, actor_id, activity::OngoingEvent::Edited).await?;
     if next > OPERATION_RETENTION {
         sqlx::query("DELETE FROM board_operations WHERE board_id = $1 AND revision <= $2")
             .bind(board_id)
