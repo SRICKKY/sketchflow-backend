@@ -103,11 +103,16 @@ pub struct NotificationQuery {
 impl NotificationQuery {
     fn validate(self) -> AppResult<ValidatedQuery> {
         let filter = self.filter.unwrap_or_else(|| "all".to_string());
-        if filter != "all" && filter != "unread" {
-            return Err(AppError::BadRequest(
-                "Notification filter must be 'all' or 'unread'.".into(),
-            ));
-        }
+        let category = match filter.as_str() {
+            "all" | "unread" => None,
+            "comments" => Some(NotificationCategory::Comments),
+            "updates" => Some(NotificationCategory::Updates),
+            _ => {
+                return Err(AppError::BadRequest(
+                    "Notification filter must be 'all', 'unread', 'comments' or 'updates'.".into(),
+                ))
+            }
+        };
         let limit = self.limit.unwrap_or(DEFAULT_PAGE_SIZE);
         if !(1..=MAX_PAGE_SIZE).contains(&limit) {
             return Err(AppError::BadRequest(
@@ -123,14 +128,26 @@ impl NotificationQuery {
         }
         Ok(ValidatedQuery {
             unread_only: filter == "unread",
+            category,
             limit,
             cursor: self.cursor.map(|value| decode_cursor(&value)).transpose()?,
         })
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NotificationCategory {
+    Comments,
+    Updates,
+}
+
+/// Comment notifications; everything else (shares, roles, workspaces) is an update.
+const COMMENT_TYPES_SQL: &str =
+    "n.notification_type::text IN ('BOARD_COMMENT', 'COMMENT_REPLY', 'COMMENT_REACTION')";
+
 struct ValidatedQuery {
     unread_only: bool,
+    category: Option<NotificationCategory>,
     limit: i64,
     cursor: Option<NotificationCursor>,
 }
@@ -183,6 +200,26 @@ pub struct NotificationItem {
     href: String,
     created_at: DateTime<Utc>,
     read_at: Option<DateTime<Utc>>,
+    /// Who caused it; null once they have deleted their account.
+    actor: Option<NotificationActor>,
+    /// The board or workspace name.
+    resource_name: String,
+    /// The start of the comment, for comment notifications.
+    excerpt: Option<String>,
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationActor {
+    name: String,
+    image: Option<String>,
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UnreadByCategory {
+    comments: i64,
+    updates: i64,
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -191,6 +228,7 @@ pub struct NotificationPage {
     items: Vec<NotificationItem>,
     next_cursor: Option<String>,
     unread_count: i64,
+    unread_by_category: UnreadByCategory,
     read_all_before: Option<String>,
 }
 
@@ -233,6 +271,8 @@ struct NotificationRow {
     comment_id: Option<String>,
     created_at: DateTime<Utc>,
     read_at: Option<DateTime<Utc>>,
+    actor_image: Option<String>,
+    comment_body: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -272,6 +312,15 @@ impl NotificationRow {
         } else {
             "A former member"
         };
+        let actor_info = self.actor_id.as_ref().map(|_| NotificationActor {
+            name: payload.actor_name.clone(),
+            image: self.actor_image.clone(),
+        });
+        let excerpt = self
+            .comment_body
+            .as_deref()
+            .map(comment_excerpt)
+            .filter(|text| !text.is_empty());
         let resource = &payload.resource_name;
         let message = match notification_type {
             NotificationType::BoardShared => format!("{actor} shared {resource} with you."),
@@ -307,8 +356,30 @@ impl NotificationRow {
             href,
             created_at: self.created_at,
             read_at: self.read_at,
+            actor: actor_info,
+            resource_name: payload.resource_name,
+            excerpt,
         })
     }
+}
+
+const EXCERPT_CHARS: usize = 140;
+
+/// One line of the comment, cut at a word boundary with an ellipsis.
+fn comment_excerpt(body: &str) -> String {
+    let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= EXCERPT_CHARS {
+        return flat;
+    }
+    let cut: String = flat.chars().take(EXCERPT_CHARS).collect();
+    let trimmed = match cut.rfind(' ') {
+        Some(space) if space > cut.len() / 2 => &cut[..space],
+        _ => cut.as_str(),
+    };
+    format!(
+        "{}…",
+        trimmed.trim_end_matches(|c: char| c.is_ascii_punctuation())
+    )
 }
 
 fn encode_path_segment(value: &str) -> String {
@@ -372,7 +443,7 @@ fn push_eligible_filter(query: &mut QueryBuilder<'_, Postgres>, user_id: &str) {
     path = "/api/notifications",
     tag = "notifications",
     params(
-        ("filter" = Option<String>, Query, description = "all or unread; defaults to all"),
+        ("filter" = Option<String>, Query, description = "all, unread, comments or updates; defaults to all"),
         ("limit" = Option<i64>, Query, description = "Page size from 1 to 50; defaults to 20"),
         ("cursor" = Option<String>, Query, description = "Opaque cursor returned by the previous page")
     ),
@@ -398,12 +469,28 @@ pub async fn list_notifications(
 
     let mut rows_query = QueryBuilder::<Postgres>::new(
         "SELECT n.id, n.notification_type::text AS type_name, n.payload_version, n.payload, n.actor_id, \
-         n.board_id, n.workspace_id, n.comment_id, n.created_at, n.read_at \
-         FROM notifications n WHERE ",
+         n.board_id, n.workspace_id, n.comment_id, n.created_at, n.read_at, \
+         actor.image AS actor_image, bc.body AS comment_body \
+         FROM notifications n \
+         LEFT JOIN users actor ON actor.id = n.actor_id \
+         LEFT JOIN board_comments bc ON bc.id = n.comment_id AND bc.board_id = n.board_id \
+         WHERE ",
     );
     push_eligible_filter(&mut rows_query, &user.id);
     if input.unread_only {
         rows_query.push(" AND n.read_at IS NULL");
+    }
+    match input.category {
+        Some(NotificationCategory::Comments) => {
+            rows_query.push(" AND ").push(COMMENT_TYPES_SQL);
+        }
+        Some(NotificationCategory::Updates) => {
+            rows_query
+                .push(" AND NOT (")
+                .push(COMMENT_TYPES_SQL)
+                .push(")");
+        }
+        None => {}
     }
     if let Some(cursor) = &input.cursor {
         rows_query
@@ -433,12 +520,14 @@ pub async fn list_notifications(
         .map(NotificationRow::serialize)
         .collect::<AppResult<Vec<_>>>()?;
 
-    let mut count_query =
-        QueryBuilder::<Postgres>::new("SELECT count(*) FROM notifications n WHERE ");
+    let mut count_query = QueryBuilder::<Postgres>::new("SELECT count(*), count(*) FILTER (WHERE ");
+    count_query
+        .push(COMMENT_TYPES_SQL)
+        .push(") FROM notifications n WHERE ");
     push_eligible_filter(&mut count_query, &user.id);
     count_query.push(" AND n.read_at IS NULL");
-    let unread_count = count_query
-        .build_query_scalar::<i64>()
+    let (unread_count, unread_comments) = count_query
+        .build_query_as::<(i64, i64)>()
         .fetch_one(&mut *tx)
         .await?;
 
@@ -456,6 +545,10 @@ pub async fn list_notifications(
         items,
         next_cursor,
         unread_count,
+        unread_by_category: UnreadByCategory {
+            comments: unread_comments,
+            updates: unread_count - unread_comments,
+        },
         read_all_before,
     }))
 }
@@ -752,6 +845,8 @@ mod tests {
                 .unwrap()
                 .with_timezone(&Utc),
             read_at: None,
+            actor_image: Some("/api/assets/avatar-1".into()),
+            comment_body: Some("Looks good to me".into()),
         }
     }
 
@@ -786,6 +881,20 @@ mod tests {
             }
             .validate()
             .is_err());
+        }
+        for (filter, category) in [
+            ("comments", NotificationCategory::Comments),
+            ("updates", NotificationCategory::Updates),
+        ] {
+            let query = NotificationQuery {
+                filter: Some(filter.into()),
+                limit: None,
+                cursor: None,
+            }
+            .validate()
+            .unwrap();
+            assert_eq!(query.category, Some(category));
+            assert!(!query.unread_only);
         }
         assert!(NotificationQuery {
             filter: Some("recent".into()),
@@ -825,6 +934,39 @@ mod tests {
         assert_eq!(item.message, "Ada commented on Ideas.");
         assert_eq!(item.href, "/board/board%201?comment=comment%3F1");
         assert_eq!(item.r#type, NotificationType::BoardComment);
+        assert_eq!(item.resource_name, "Ideas");
+        assert_eq!(item.excerpt.as_deref(), Some("Looks good to me"));
+        let actor = item.actor.unwrap();
+        assert_eq!(actor.name, "Ada");
+        assert_eq!(actor.image.as_deref(), Some("/api/assets/avatar-1"));
+    }
+
+    #[test]
+    fn former_members_have_no_actor() {
+        let mut former = row(
+            "BOARD_SHARED",
+            json!({"actorName":"Ada","resourceName":"Ideas"}),
+        );
+        former.actor_id = None;
+        former.comment_body = None;
+        let item = former.serialize().unwrap();
+        assert!(item.actor.is_none());
+        assert!(item.excerpt.is_none());
+        assert_eq!(item.message, "A former member shared Ideas with you.");
+    }
+
+    #[test]
+    fn comment_excerpts_are_one_short_line() {
+        assert_eq!(comment_excerpt("  Two\n\nlines  "), "Two lines");
+        let long = "word ".repeat(60);
+        let excerpt = comment_excerpt(&long);
+        assert!(excerpt.ends_with("word…"), "{excerpt}");
+        assert!(excerpt.chars().count() <= EXCERPT_CHARS + 1);
+        let unbroken = "é".repeat(200);
+        assert_eq!(
+            comment_excerpt(&unbroken).chars().count(),
+            EXCERPT_CHARS + 1
+        );
     }
 
     #[test]
@@ -1078,6 +1220,9 @@ mod tests {
             request(&app, Some(&owner_token), "GET", "/api/notifications", None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(owner_page["items"][0]["type"], "BOARD_COMMENT");
+        assert_eq!(owner_page["items"][0]["excerpt"], "First comment");
+        assert_eq!(owner_page["items"][0]["resourceName"], "Planning");
+        assert!(owner_page["items"][0]["actor"]["name"].is_string());
 
         let (status, _) = request(
             &app,
@@ -1113,6 +1258,28 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(first_page["items"].as_array().unwrap().len(), 2);
         assert_eq!(first_page["unreadCount"], 5);
+        let by_category = &first_page["unreadByCategory"];
+        assert_eq!(
+            by_category["comments"].as_i64().unwrap() + by_category["updates"].as_i64().unwrap(),
+            5
+        );
+        for (filter, comment) in [("comments", true), ("updates", false)] {
+            let (status, page) = request(
+                &app,
+                Some(&token),
+                "GET",
+                &format!("/api/notifications?filter={filter}"),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let items = page["items"].as_array().unwrap();
+            assert_eq!(items.len() as i64, by_category[filter].as_i64().unwrap());
+            assert!(items.iter().all(|item| {
+                let kind = item["type"].as_str().unwrap();
+                kind.starts_with("COMMENT_") || kind == "BOARD_COMMENT"
+            } == comment));
+        }
         let cursor = first_page["nextCursor"].as_str().unwrap();
         let (status, second_page) = request(
             &app,

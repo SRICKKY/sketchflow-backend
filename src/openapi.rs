@@ -81,6 +81,8 @@ use crate::routes::{
         notifications::NotificationType,
         notifications::NotificationItem,
         notifications::NotificationPage,
+        notifications::NotificationActor,
+        notifications::UnreadByCategory,
         notifications::UnreadCount,
         notifications::MarkReadResponse,
         notifications::MarkAllReadInput,
