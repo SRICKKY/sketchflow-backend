@@ -289,6 +289,8 @@ straight away.
 | `GET /api/workspaces/{id}/billing/interval` | — | `SeatCosts` for the other billing period with the same seats; OWNER. A Paddle preview, nothing changes |
 | `POST /api/workspaces/{id}/billing/interval` | `{interval:"MONTH"\|"YEAR"}` | `WorkspaceInfo`; OWNER. Switches now, prorated; a declined payment changes nothing. 409 if it already has that plan, is cancelled or has a failed payment |
 | `POST /api/workspaces/{id}/billing/cancel` | — | `{success:true}`; OWNER. Pro runs to the end of the paid period |
+| `GET /api/workspaces/{id}/billing/refund` | — | `{eligible, contactSupport, amountMinor, currency, refundableUntil}`; OWNER. What cancelling now would pay back: an annual plan's payments within 15 days of the first one, otherwise `eligible:false`. `contactSupport` when Paddle credit is involved. Nothing changes |
+| `POST /api/workspaces/{id}/billing/refund` | — | Same shape; OWNER. Asks Paddle for the refund, then cancels and moves the workspace to Free now. 409 when not eligible. Invoices read `refund pending` until Paddle decides (`adjustment.updated` webhook), then `refunded` or `paid` |
 | `POST /api/workspaces/{id}/billing/resume` | — | `{success:true}`; OWNER, before the period ends |
 | `GET /api/invitations/{token}` | — | `{workspaceName, inviterName, email, role, status, expired}`; no session needed |
 | `POST /api/invitations/{token}/accept` | — | `WorkspaceInfo`; signed in as the invited email |

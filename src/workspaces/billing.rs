@@ -56,6 +56,18 @@ pub trait SeatBilling: Send + Sync {
     fn cancel_at_period_end<'a>(&'a self, subscription_id: &'a str)
         -> BoxFuture<'a, AppResult<()>>;
 
+    /// Cancels right away. Returns Paddle's updated subscription object.
+    fn cancel_now<'a>(&'a self, subscription_id: &'a str) -> BoxFuture<'a, AppResult<Value>>;
+
+    /// Every paid transaction of the subscription, with its adjustments.
+    fn transactions<'a>(&'a self, subscription_id: &'a str)
+        -> BoxFuture<'a, AppResult<Vec<Value>>>;
+
+    /// Asks Paddle to refund a whole transaction. Returns the adjustment;
+    /// Paddle may still have to approve it.
+    fn refund_transaction<'a>(&'a self, transaction_id: &'a str)
+        -> BoxFuture<'a, AppResult<Value>>;
+
     /// Removes a scheduled cancellation.
     fn resume<'a>(&'a self, subscription_id: &'a str) -> BoxFuture<'a, AppResult<()>>;
 
@@ -156,6 +168,105 @@ pub fn parse_payment_method(transactions: &Value) -> PaymentMethod {
         expiry_year: number("/card/expiry_year"),
         update_url: None,
     }
+}
+
+/// An annual plan is refunded in full when its owner asks within this many
+/// days of buying it. Monthly payments and renewals are not refunded. The UI's
+/// Refund Policy page states the same number.
+pub const ANNUAL_REFUND_DAYS: i64 = 15;
+
+/// What cancelling an annual plan now would pay back.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefundOffer {
+    pub eligible: bool,
+    /// Within the 15 days, but part of the price was already turned into, or
+    /// paid with, Paddle credit, so support has to work out the amount.
+    pub contact_support: bool,
+    pub amount_minor: i64,
+    pub currency: String,
+    /// When the 15 days end. `None` without an annual payment.
+    pub refundable_until: Option<DateTime<Utc>>,
+    /// Payments still to refund.
+    #[serde(skip)]
+    pub transaction_ids: Vec<String>,
+}
+
+fn buys_annual_plan(transaction: &Value) -> bool {
+    transaction
+        .get("items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|item| {
+            // Leaving the annual plan lists it with a negative quantity.
+            item.get("quantity").and_then(Value::as_i64).unwrap_or(0) > 0
+                && item
+                    .pointer("/price/billing_cycle/interval")
+                    .and_then(Value::as_str)
+                    == Some("year")
+        })
+}
+
+/// A refund that was asked for and not turned down.
+fn already_refunded(transaction: &Value) -> bool {
+    transaction
+        .get("adjustments")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|adjustment| {
+            let text = |key: &str| adjustment.get(key).and_then(Value::as_str);
+            text("action") == Some("refund") && text("status") != Some("rejected")
+        })
+}
+
+/// Works out the refund from a subscription's transactions. The 15 days start
+/// at its first annual payment, so renewals and switching away and back don't
+/// restart them. Seats added to the annual plan since then are refunded too.
+pub fn annual_refund(transactions: &[Value], now: DateTime<Utc>) -> RefundOffer {
+    let mut paid: Vec<(DateTime<Utc>, &Value)> = transactions
+        .iter()
+        .filter_map(|transaction| Some((parse_time(transaction.get("billed_at"))?, transaction)))
+        .collect();
+    paid.sort_by_key(|(billed_at, _)| *billed_at);
+    let Some(first) = paid.iter().position(|(_, item)| buys_annual_plan(item)) else {
+        return RefundOffer::default();
+    };
+    let until = paid[first].0 + chrono::Duration::days(ANNUAL_REFUND_DAYS);
+    let mut offer = RefundOffer {
+        refundable_until: Some(until),
+        currency: paid[first]
+            .1
+            .get("currency_code")
+            .and_then(Value::as_str)
+            .unwrap_or("USD")
+            .to_string(),
+        ..RefundOffer::default()
+    };
+    if now >= until {
+        return offer;
+    }
+    for (_, transaction) in &paid[first..] {
+        let total = |key: &str| minor(transaction.pointer(&format!("/details/totals/{key}")));
+        if total("credit_to_balance") > 0 || total("credit") > 0 {
+            offer.contact_support = true;
+        }
+        let amount = total("grand_total");
+        if amount <= 0 || already_refunded(transaction) {
+            continue;
+        }
+        if let Some(id) = transaction.get("id").and_then(Value::as_str) {
+            offer.amount_minor += amount;
+            offer.transaction_ids.push(id.to_string());
+        }
+    }
+    if offer.contact_support {
+        offer.amount_minor = 0;
+        offer.transaction_ids.clear();
+    }
+    offer.eligible = !offer.contact_support;
+    offer
 }
 
 fn minor(value: Option<&Value>) -> i64 {
@@ -569,6 +680,83 @@ impl SeatBilling for PaddleSeatBilling {
         })
     }
 
+    fn cancel_now<'a>(&'a self, subscription_id: &'a str) -> BoxFuture<'a, AppResult<Value>> {
+        Box::pin(async move {
+            let mut response = paddle::paddle_request(
+                &self.config,
+                &subscription_path(subscription_id, "/cancel")?,
+                reqwest::Method::POST,
+                Some(json!({ "effective_from": "immediately" })),
+                None,
+            )
+            .await?;
+            Ok(response["data"].take())
+        })
+    }
+
+    fn transactions<'a>(
+        &'a self,
+        subscription_id: &'a str,
+    ) -> BoxFuture<'a, AppResult<Vec<Value>>> {
+        Box::pin(async move {
+            subscription_path(subscription_id, "")?;
+            let mut found: Vec<Value> = Vec::new();
+            let mut after = String::new();
+            loop {
+                let mut page = paddle::paddle_request(
+                    &self.config,
+                    &format!(
+                        "/transactions?subscription_id={subscription_id}&status=paid,completed\
+                         &include=adjustments&order_by=id[ASC]&per_page=30{after}"
+                    ),
+                    reqwest::Method::GET,
+                    None,
+                    None,
+                )
+                .await?;
+                let more = page
+                    .pointer("/meta/pagination/has_more")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if let Value::Array(items) = page["data"].take() {
+                    found.extend(items);
+                }
+                let last = found
+                    .last()
+                    .and_then(|item| item.get("id"))
+                    .and_then(Value::as_str)
+                    .filter(|id| paddle::valid_path_id(id))
+                    .map(|id| format!("&after={id}"));
+                match last {
+                    Some(next) if more && next != after => after = next,
+                    _ => return Ok(found),
+                }
+            }
+        })
+    }
+
+    fn refund_transaction<'a>(
+        &'a self,
+        transaction_id: &'a str,
+    ) -> BoxFuture<'a, AppResult<Value>> {
+        Box::pin(async move {
+            let mut response = paddle::paddle_request(
+                &self.config,
+                "/adjustments",
+                reqwest::Method::POST,
+                Some(json!({
+                    "action": "refund",
+                    "type": "full",
+                    "transaction_id": transaction_id,
+                    "reason": "Annual plan cancelled within the refund period",
+                })),
+                None,
+            )
+            .await?;
+            Ok(response["data"].take())
+        })
+    }
+
     fn resume<'a>(&'a self, subscription_id: &'a str) -> BoxFuture<'a, AppResult<()>> {
         Box::pin(async move {
             paddle::paddle_request(
@@ -775,6 +963,112 @@ pub async fn change_interval(
     }
     tx.commit().await?;
     Ok(())
+}
+
+/// What the workspace's owner would get back by cancelling now. Only Pro on
+/// annual billing can get anything; Paddle isn't asked for the rest.
+pub async fn refund_offer(
+    billing: &dyn SeatBilling,
+    workspace: &super::Workspace,
+) -> AppResult<RefundOffer> {
+    match &workspace.paddle_subscription_id {
+        Some(subscription_id)
+            if workspace.is_pro() && workspace.billing_interval == Some(BillingInterval::Year) =>
+        {
+            let transactions = billing.transactions(subscription_id).await?;
+            Ok(annual_refund(&transactions, Utc::now()))
+        }
+        _ => Ok(RefundOffer::default()),
+    }
+}
+
+/// Refunds an annual plan bought in the last 15 days and ends it now. The
+/// refund is asked for first: if Paddle refuses it, the plan stays. If ending
+/// the plan then fails, trying again skips what was already refunded.
+pub async fn cancel_with_refund(
+    db: &PgPool,
+    billing: &dyn SeatBilling,
+    workspace_id: &str,
+) -> AppResult<RefundOffer> {
+    let mut tx = db.begin().await?;
+    // Held until Paddle answers, so a double click can't refund twice.
+    let workspace = lock_workspace(&mut tx, workspace_id).await?;
+    let offer = refund_offer(billing, &workspace).await?;
+    let Some(subscription_id) = workspace
+        .paddle_subscription_id
+        .as_deref()
+        .filter(|_| offer.eligible)
+    else {
+        return Err(AppError::Conflict(if offer.contact_support {
+            "Part of this plan was paid with credit, so we need to work out the refund. \
+             Please email help@sketchflow.online."
+                .into()
+        } else {
+            format!(
+                "Only annual plans can be refunded, within {ANNUAL_REFUND_DAYS} days of purchase."
+            )
+        }));
+    };
+    for transaction_id in &offer.transaction_ids {
+        let adjustment = billing.refund_transaction(transaction_id).await?;
+        // Outside `tx`: the refund stands even if a later step fails.
+        set_refund_status(db, transaction_id, adjustment.get("status")).await?;
+    }
+    let data = billing.cancel_now(subscription_id).await?;
+    lifecycle::downgrade_to_free(&mut tx, workspace_id).await?;
+    // An older webhook still on its way must not turn Pro back on.
+    sqlx::query("UPDATE workspaces SET paddle_event_at=GREATEST(paddle_event_at,$2) WHERE id=$1")
+        .bind(workspace_id)
+        .bind(parse_time(data.get("updated_at")).unwrap_or_else(Utc::now))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    tracing::info!(
+        subsystem = "billing",
+        event = "annual_plan_refunded",
+        workspace_id,
+        amount_minor = offer.amount_minor,
+        currency = %offer.currency,
+        "Annual plan cancelled with a refund"
+    );
+    Ok(offer)
+}
+
+/// Shows a refund on the payment's invoice: "refund pending" until Paddle
+/// approves it, back to "paid" if Paddle turns it down. Returns the payer.
+async fn set_refund_status(
+    db: &PgPool,
+    transaction_id: &str,
+    adjustment_status: Option<&Value>,
+) -> AppResult<Option<String>> {
+    let status = match adjustment_status.and_then(Value::as_str) {
+        Some("approved") => "refunded",
+        Some("rejected") => "paid",
+        _ => "refund pending",
+    };
+    Ok(sqlx::query_scalar(
+        "UPDATE invoices SET status=$2 WHERE gateway_payment_id=$1 RETURNING user_id",
+    )
+    .bind(transaction_id)
+    .bind(status)
+    .fetch_optional(db)
+    .await?)
+}
+
+/// Applies Paddle's decision on a full refund (`adjustment.*` events) to the
+/// invoice. Returns the payer, whose invoice list changed.
+pub async fn apply_refund_event(db: &PgPool, adjustment: &Value) -> AppResult<Option<String>> {
+    let text = |key: &str| adjustment.get(key).and_then(Value::as_str);
+    let (Some("refund"), Some("full"), Some(transaction_id)) =
+        (text("action"), text("type"), text("transaction_id"))
+    else {
+        return Ok(None);
+    };
+    // Events can arrive out of order; only a decision is worth recording.
+    if !matches!(text("status"), Some("approved") | Some("rejected")) {
+        return Ok(None);
+    }
+    set_refund_status(db, transaction_id, adjustment.get("status")).await
 }
 
 /// The subscription to switch, or why it can't be switched now.
@@ -1024,6 +1318,63 @@ mod tests {
         assert_eq!(summary.charge_now_minor, 0);
         assert_eq!(summary.next_charge_minor, 11800);
         assert_eq!(summary.interval, Some(BillingInterval::Year));
+    }
+
+    #[test]
+    fn annual_plans_are_refunded_for_15_days_from_the_first_annual_payment() {
+        let transaction = |id: &str, billed_at: &str, interval: &str, total: &str| {
+            json!({ "id": id, "billed_at": billed_at, "currency_code": "USD",
+                "items": [{ "quantity": 1, "price": { "billing_cycle": { "interval": interval } } }],
+                "details": { "totals": { "grand_total": total, "credit": "0", "credit_to_balance": "0" } } })
+        };
+        let at = |time: &str| parse_time(Some(&json!(time))).unwrap();
+        let monthly = transaction("txn_m", "2026-11-30T00:00:00Z", "month", "590");
+        assert_eq!(
+            annual_refund(&[monthly.clone()], at("2026-12-01T00:00:00Z")),
+            RefundOffer::default()
+        );
+
+        // Monthly, switched to annual, then a seat added. Any order.
+        let mut all = vec![
+            transaction("txn_seat", "2026-12-05T00:00:00Z", "year", "5800"),
+            monthly,
+            transaction("txn_y", "2026-12-01T00:00:00Z", "year", "5310"),
+        ];
+        let offer = annual_refund(&all, at("2026-12-15T23:59:59Z"));
+        assert!(offer.eligible);
+        assert_eq!(offer.amount_minor, 11110);
+        assert_eq!(offer.transaction_ids, ["txn_y", "txn_seat"]);
+        assert_eq!(offer.refundable_until, Some(at("2026-12-16T00:00:00Z")));
+        assert!(!annual_refund(&all, at("2026-12-16T00:00:00Z")).eligible);
+
+        // A renewal doesn't start a new 15 days.
+        all.push(transaction(
+            "txn_r",
+            "2027-12-01T00:00:00Z",
+            "year",
+            "11800",
+        ));
+        assert!(!annual_refund(&all, at("2027-12-02T00:00:00Z")).eligible);
+        all.pop();
+
+        // Trying again skips what Paddle already refunded, unless turned down.
+        all[2]["adjustments"] = json!([{ "action": "refund", "status": "pending_approval" }]);
+        let retry = annual_refund(&all, at("2026-12-06T00:00:00Z"));
+        assert!(retry.eligible);
+        assert_eq!(retry.transaction_ids, ["txn_seat"]);
+        all[2]["adjustments"][0]["status"] = json!("rejected");
+        assert_eq!(
+            annual_refund(&all, at("2026-12-06T00:00:00Z")).amount_minor,
+            11110
+        );
+
+        // Removing a seat left credit: paying it all back would pay twice.
+        let mut removed = transaction("txn_less", "2026-12-06T00:00:00Z", "year", "0");
+        removed["details"]["totals"]["credit_to_balance"] = json!("5800");
+        all.push(removed);
+        let offer = annual_refund(&all, at("2026-12-07T00:00:00Z"));
+        assert!(offer.contact_support && !offer.eligible);
+        assert_eq!((offer.amount_minor, offer.transaction_ids.len()), (0, 0));
     }
 
     #[test]

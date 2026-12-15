@@ -763,3 +763,94 @@ async fn the_owner_switches_between_monthly_and_yearly() {
     assert!(change_interval(&db, &billing, "pwoli", Year).await.is_err());
     assert_eq!(billing.quantities.lock().unwrap().len(), 1);
 }
+
+#[tokio::test]
+#[ignore = "requires explicit loopback DASHBOARD_TEST_DATABASE_URL ending in _test"]
+async fn an_annual_plan_is_refunded_once_and_ends_now() {
+    use super::billing::{apply_refund_event, cancel_with_refund};
+    let db = test_db().await;
+    for id in ["oli", "ada"] {
+        user(&db, id).await;
+        personal_workspace(&db, id, false).await;
+    }
+    pro_workspace(&db, "acme", "oli", 3, "YEAR").await;
+    add_member(&db, "acme", "ada", "ADMIN").await;
+    let billing = RecordingSeatBilling::default();
+    let state = state(&db, &billing, &RecordingMailer::default());
+    let path = "/api/workspaces/acme/billing/refund";
+    let pay = |days_ago: i64| {
+        json!({ "id": "txn_year", "status": "completed", "subscription_id": "sub_acme",
+            "billed_at": (chrono::Utc::now() - chrono::Duration::days(days_ago)).to_rfc3339(),
+            "currency_code": "USD",
+            "items": [{ "quantity": 3, "price": { "billing_cycle": { "interval": "year" } } }],
+            "details": { "totals": { "grand_total": "17700" } } })
+    };
+    let invoice_status = || async {
+        sqlx::query_scalar::<_, String>(
+            "SELECT status FROM invoices WHERE gateway_payment_id='txn_year'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap()
+    };
+
+    // Too late: refused, and Pro stays.
+    *billing.transactions.lock().unwrap() = vec![pay(16)];
+    assert_eq!(get_json(&state, "oli", path).await.1["eligible"], false);
+    assert!(matches!(
+        cancel_with_refund(&db, &billing, "acme").await,
+        Err(AppError::Conflict(_))
+    ));
+
+    // Monthly: refused, whatever was paid.
+    *billing.transactions.lock().unwrap() = vec![pay(2)];
+    for interval in ["MONTH", "YEAR"] {
+        sqlx::query(&format!(
+            "UPDATE workspaces SET billing_interval='{interval}' WHERE id='acme'"
+        ))
+        .execute(&db)
+        .await
+        .unwrap();
+        if interval == "MONTH" {
+            assert!(cancel_with_refund(&db, &billing, "acme").await.is_err());
+        }
+    }
+    assert!(billing.refunded.lock().unwrap().is_empty());
+    assert!(super::load_workspace(&db, "acme").await.unwrap().is_pro());
+
+    record_workspace_invoice(&db, &pay(2)).await.unwrap();
+    let (status, offer) = get_json(&state, "oli", path).await;
+    assert_eq!((status, &offer["amountMinor"]), (200, &json!(17700)));
+    assert_eq!(get_json(&state, "ada", path).await.0, 403);
+
+    // Two clicks at once refund once.
+    let (first, second) = tokio::join!(
+        cancel_with_refund(&db, &billing, "acme"),
+        cancel_with_refund(&db, &billing, "acme"),
+    );
+    assert!(first.is_ok() != second.is_ok());
+    assert_eq!(*billing.refunded.lock().unwrap(), ["txn_year"]);
+    assert_eq!(*billing.canceled.lock().unwrap(), ["sub_acme"]);
+    assert!(!super::load_workspace(&db, "acme").await.unwrap().is_pro());
+    assert_eq!(invoice_status().await, "refund pending");
+
+    // A webhook from before the refund doesn't bring Pro back.
+    let late = json!({
+        "event_id": "evt_late_refund", "event_type": "subscription.updated",
+        "occurred_at": (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339(),
+        "data": { "id": "sub_acme", "status": "active", "items": [{ "quantity": 3 }],
+                  "billing_cycle": { "interval": "year" } }
+    });
+    handle_webhook_event(&db, &late).await.unwrap();
+    assert!(!super::load_workspace(&db, "acme").await.unwrap().is_pro());
+
+    let mut decision = json!({ "action": "refund", "type": "partial", "status": "approved",
+        "transaction_id": "txn_year" });
+    assert_eq!(apply_refund_event(&db, &decision).await.unwrap(), None);
+    decision["type"] = json!("full");
+    assert_eq!(
+        apply_refund_event(&db, &decision).await.unwrap().as_deref(),
+        Some("oli")
+    );
+    assert_eq!(invoice_status().await, "refunded");
+}

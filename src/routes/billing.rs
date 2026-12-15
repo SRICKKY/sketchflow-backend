@@ -242,6 +242,18 @@ pub async fn paddle_webhook(
             }
         }
     }
+    if matches!(
+        event.get("event_type").and_then(Value::as_str),
+        Some("adjustment.created") | Some("adjustment.updated")
+    ) {
+        if let Some(data) = event.get("data") {
+            if let Some(payer) =
+                crate::workspaces::billing::apply_refund_event(&state.db, data).await?
+            {
+                forget_invoices(&state, &payer).await;
+            }
+        }
+    }
     crate::workspaces::notifier::send_in_background(
         state.db.clone(),
         state.mailer.clone(),
