@@ -63,6 +63,7 @@ pub enum NotificationType {
     BoardComment,
     CommentReply,
     CommentReaction,
+    CommentMention,
 }
 
 impl NotificationType {
@@ -74,6 +75,7 @@ impl NotificationType {
             Self::BoardComment => "BOARD_COMMENT",
             Self::CommentReply => "COMMENT_REPLY",
             Self::CommentReaction => "COMMENT_REACTION",
+            Self::CommentMention => "COMMENT_MENTION",
         }
     }
 
@@ -85,6 +87,7 @@ impl NotificationType {
             "BOARD_COMMENT" => Ok(Self::BoardComment),
             "COMMENT_REPLY" => Ok(Self::CommentReply),
             "COMMENT_REACTION" => Ok(Self::CommentReaction),
+            "COMMENT_MENTION" => Ok(Self::CommentMention),
             _ => Err(AppError::Internal(anyhow::anyhow!(
                 "unknown persisted notification type"
             ))),
@@ -143,7 +146,7 @@ enum NotificationCategory {
 
 /// Comment notifications; everything else (shares, roles, workspaces) is an update.
 const COMMENT_TYPES_SQL: &str =
-    "n.notification_type::text IN ('BOARD_COMMENT', 'COMMENT_REPLY', 'COMMENT_REACTION')";
+    "n.notification_type::text IN ('BOARD_COMMENT', 'COMMENT_REPLY', 'COMMENT_REACTION', 'COMMENT_MENTION')";
 
 struct ValidatedQuery {
     unread_only: bool,
@@ -335,6 +338,9 @@ impl NotificationRow {
             }
             NotificationType::CommentReaction => {
                 format!("{actor} reacted to your comment on {resource}.")
+            }
+            NotificationType::CommentMention => {
+                format!("{actor} mentioned you in a comment on {resource}.")
             }
         };
         let href = if let Some(board_id) = self.board_id {

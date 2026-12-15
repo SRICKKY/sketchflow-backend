@@ -388,6 +388,112 @@ async fn editor_http_flows_and_revision_checks() {
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert!(error["error"].is_string());
 
+    // Unread threads: the owner's thread is unread for the viewer until opened.
+    assert_eq!(comments[0]["unread"], true);
+    let (status, _) = request(
+        &app,
+        Some(&viewer),
+        "POST",
+        &format!("{board}/comments/{comment_id}/read"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, comments) = request(
+        &app,
+        Some(&viewer),
+        "GET",
+        &format!("{board}/comments"),
+        None,
+    )
+    .await;
+    assert_eq!(comments[0]["unread"], false);
+    let (_, comments) = request(
+        &app,
+        Some(&owner),
+        "GET",
+        &format!("{board}/comments"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        comments[0]["unread"], false,
+        "your own comments are never unread"
+    );
+
+    // Mentions: anyone who can see the board can be mentioned, and gets notified.
+    let (status, people) = request(
+        &app,
+        Some(&owner),
+        "GET",
+        &format!("{board}/mentionable-users"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{people}");
+    let ids: Vec<&str> = people
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|person| person["id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&"editor_owner") && ids.contains(&"editor_viewer"));
+    let (status, reply) = request(
+        &app,
+        Some(&owner),
+        "POST",
+        &format!("{board}/comments"),
+        Some(json!({
+            "body": "@Viewer can you check?",
+            "x": 10,
+            "y": 20,
+            "parentId": comment_id,
+            "mentions": ["editor_viewer", "editor_viewer"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["mentions"].as_array().unwrap().len(), 1);
+    assert_eq!(reply["mentions"][0]["id"], "editor_viewer");
+    let (_, notifications) = request(&app, Some(&viewer), "GET", "/api/notifications", None).await;
+    assert_eq!(
+        notifications["items"][0]["type"], "COMMENT_MENTION",
+        "{notifications}"
+    );
+    assert_eq!(
+        notifications["items"][0]["message"],
+        "A member mentioned you in a comment on Editor board."
+    );
+    let (_, comments) = request(
+        &app,
+        Some(&viewer),
+        "GET",
+        &format!("{board}/comments"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        comments[0]["unread"], true,
+        "a new reply makes the thread unread"
+    );
+    assert_eq!(comments[1]["mentions"][0]["id"], "editor_viewer");
+
+    sqlx::query(
+        "INSERT INTO users (id, email) VALUES ('editor_outsider', 'outsider@test.invalid')",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let (status, error) = request(
+        &app,
+        Some(&owner),
+        "POST",
+        &format!("{board}/comments"),
+        Some(json!({"body": "@Outsider", "x": 1, "y": 1, "mentions": ["editor_outsider"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+
     db.close().await;
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
         .execute(&admin)

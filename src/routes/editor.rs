@@ -24,8 +24,8 @@ use crate::{
     workspaces::activity,
 };
 
-const COMMENT_EMOJIS: [&str; 11] = [
-    "👍", "👀", "😊", "❤️", "🎉", "🙏", "✅", "🔥", "🚀", "👏", "😕",
+const COMMENT_EMOJIS: [&str; 12] = [
+    "👍", "👀", "😊", "😀", "❤️", "🎉", "🙏", "✅", "🔥", "🚀", "👏", "😕",
 ];
 
 fn request_id_value(request_id: Option<Extension<RequestId>>) -> String {
@@ -107,6 +107,14 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/boards/{board_id}/comments/{comment_id}/reactions",
             post(toggle_reaction),
+        )
+        .route(
+            "/api/boards/{board_id}/comments/{comment_id}/read",
+            post(mark_thread_read),
+        )
+        .route(
+            "/api/boards/{board_id}/mentionable-users",
+            get(list_mentionable_users),
         )
 }
 
@@ -636,6 +644,18 @@ struct CommentInput {
     x: f64,
     y: f64,
     parent_id: Option<String>,
+    /// Ids of the people @mentioned in the body. Each must be able to see the board.
+    #[serde(default)]
+    mentions: Vec<String>,
+}
+
+/// Someone a comment mentions, or who can be mentioned on a board.
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct MentionUser {
+    id: String,
+    name: Option<String>,
+    image: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -653,6 +673,7 @@ struct BoardComment {
     board_id: String,
     author_id: String,
     author_name: Option<String>,
+    author_image: Option<String>,
     parent_id: Option<String>,
     body: String,
     x: f64,
@@ -660,6 +681,11 @@ struct BoardComment {
     resolved: bool,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
+    /// The people this comment @mentions.
+    mentions: Vec<MentionUser>,
+    /// On a thread's root comment: someone else has commented in the thread
+    /// since the current user last opened it. Always false on replies.
+    unread: bool,
     can_edit: bool,
     can_resolve: bool,
     can_delete: bool,
@@ -678,7 +704,10 @@ type CommentRow = (
     bool,
     DateTime<Utc>,
     DateTime<Utc>,
+    Option<String>,
 );
+
+const MAX_MENTIONS: usize = 20;
 
 async fn list_comments(
     State(state): State<AppState>,
@@ -690,13 +719,33 @@ async fn list_comments(
         authz::require_board_role(&state.db, &board_id, &user.id, BoardRole::Viewer).await?;
     let rows = sqlx::query_as::<_, CommentRow>(
         "SELECT c.id, c.board_id, c.author_id, u.name, c.parent_id, c.body,
-                c.x, c.y, c.resolved, c.created_at, c.updated_at
+                c.x, c.y, c.resolved, c.created_at, c.updated_at, u.image
          FROM board_comments c JOIN users u ON u.id = c.author_id
          WHERE c.board_id = $1 ORDER BY c.created_at ASC",
     )
     .bind(&board_id)
     .fetch_all(&state.db)
     .await?;
+    let mut mentions = comment_mentions_for_board(&state.db, &board_id).await?;
+    // Threads with a comment from someone else newer than the user's last read.
+    let unread: std::collections::HashSet<String> = sqlx::query_scalar(
+        "SELECT root.id
+         FROM board_comments root
+         LEFT JOIN comment_thread_reads r ON r.thread_id = root.id AND r.user_id = $2
+         WHERE root.board_id = $1 AND root.parent_id IS NULL
+           AND EXISTS (
+               SELECT 1 FROM board_comments c
+               WHERE (c.id = root.id OR c.parent_id = root.id)
+                 AND c.author_id <> $2
+                 AND c.created_at > COALESCE(r.read_at, '-infinity'::timestamptz)
+           )",
+    )
+    .bind(&board_id)
+    .bind(&user.id)
+    .fetch_all(&state.db)
+    .await?
+    .into_iter()
+    .collect();
     let reaction_rows = sqlx::query_as::<_, (String, String, String)>(
         "SELECT r.comment_id, r.emoji, r.user_id FROM comment_reactions r
          JOIN board_comments c ON c.id = r.comment_id WHERE c.board_id = $1",
@@ -717,7 +766,12 @@ async fn list_comments(
         rows.into_iter()
             .map(|row| {
                 let reactions = reaction_map.remove(&row.0).unwrap_or_default();
-                comment_from_row(row, access.role, &user.id, reactions)
+                let comment_mentions = mentions.remove(&row.0).unwrap_or_default();
+                let is_unread = unread.contains(&row.0);
+                let mut comment = comment_from_row(row, access.role, &user.id, reactions);
+                comment.mentions = comment_mentions;
+                comment.unread = is_unread;
+                comment
             })
             .collect(),
     ))
@@ -737,6 +791,7 @@ async fn create_comment(
         return Err(AppError::BadRequest("Invalid comment position.".into()));
     }
     let mut tx = state.db.begin().await?;
+    let mentioned = validate_mentions(&mut tx, &board_id, input.mentions).await?;
     let mut recipient_candidates = vec![access.owner_id.clone()];
     if let Some(parent_id) = &input.parent_id {
         let parent = sqlx::query_as::<_, (Option<String>, String)>(
@@ -768,7 +823,7 @@ async fn create_comment(
             VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *
          )
          SELECT c.id, c.board_id, c.author_id, u.name, c.parent_id, c.body,
-                c.x, c.y, c.resolved, c.created_at, c.updated_at
+                c.x, c.y, c.resolved, c.created_at, c.updated_at, u.image
          FROM inserted c JOIN users u ON u.id = c.author_id",
     )
     .bind(&id)
@@ -787,8 +842,30 @@ async fn create_comment(
         activity::OngoingEvent::Commented,
     )
     .await?;
+    let mention_users = save_mentions(&mut tx, &row.0, &mentioned).await?;
+    // The author has read their own thread.
+    let thread_id = input.parent_id.clone().unwrap_or_else(|| row.0.clone());
+    mark_read(&mut tx, &thread_id, &user.id).await?;
+    // People who are mentioned get a mention notification instead.
+    recipient_candidates.retain(|id| !mentioned.contains(id));
     let recipients =
         notifications::eligible_board_recipients(&mut tx, &board_id, &recipient_candidates).await?;
+    notifications::write(
+        &mut tx,
+        NewNotification {
+            actor_id: user.id.clone(),
+            actor_name: row.3.clone(),
+            recipient_ids: mentioned.clone(),
+            notification_type: NotificationType::CommentMention,
+            event_key: format!("mention:{}", row.0),
+            board_id: Some(board_id.clone()),
+            workspace_id: None,
+            comment_id: Some(row.0.clone()),
+            resource_name: board_name.clone(),
+            role: None,
+        },
+    )
+    .await?;
     notifications::write(
         &mut tx,
         NewNotification {
@@ -810,12 +887,9 @@ async fn create_comment(
     )
     .await?;
     tx.commit().await?;
-    Ok(Json(comment_from_row(
-        row,
-        access.role,
-        &user.id,
-        HashMap::new(),
-    )))
+    let mut comment = comment_from_row(row, access.role, &user.id, HashMap::new());
+    comment.mentions = mention_users;
+    Ok(Json(comment))
 }
 
 #[derive(Deserialize)]
@@ -823,6 +897,8 @@ async fn create_comment(
 struct UpdateCommentInput {
     body: Option<String>,
     resolved: Option<bool>,
+    /// With `body`: everyone the edited body mentions. Newly added people are notified.
+    mentions: Option<Vec<String>>,
 }
 
 async fn update_comment(
@@ -834,6 +910,11 @@ async fn update_comment(
     let user = session::require_current_user(&cookies, &state).await?;
     let access =
         authz::require_board_role(&state.db, &board_id, &user.id, BoardRole::Viewer).await?;
+    if input.mentions.is_some() && input.body.is_none() {
+        return Err(AppError::BadRequest(
+            "Mentions can only change with the comment text.".into(),
+        ));
+    }
     if input.body.is_none() && input.resolved.is_none() {
         return Err(AppError::BadRequest("No comment changes supplied.".into()));
     }
@@ -856,6 +937,7 @@ async fn update_comment(
         ));
     }
     let body = input.body.map(validate_comment_body).transpose()?;
+    let mut tx = state.db.begin().await?;
     let row = sqlx::query_as::<_, CommentRow>(
         "UPDATE board_comments SET
             body = COALESCE($3, body),
@@ -864,20 +946,221 @@ async fn update_comment(
          WHERE id = $1 AND board_id = $2
          RETURNING id, board_id, author_id,
             (SELECT name FROM users WHERE id = author_id), parent_id, body,
-            x, y, resolved, created_at, updated_at",
+            x, y, resolved, created_at, updated_at,
+            (SELECT image FROM users WHERE id = author_id)",
     )
     .bind(&comment_id)
     .bind(&board_id)
     .bind(body)
     .bind(input.resolved)
-    .fetch_one(&state.db)
+    .fetch_one(&mut *tx)
     .await?;
-    Ok(Json(comment_from_row(
-        row,
-        access.role,
-        &user.id,
-        HashMap::new(),
-    )))
+    if let Some(next) = input.mentions {
+        let mentioned = validate_mentions(&mut tx, &board_id, next).await?;
+        let previous: Vec<String> =
+            sqlx::query_scalar("SELECT user_id FROM comment_mentions WHERE comment_id = $1")
+                .bind(&comment_id)
+                .fetch_all(&mut *tx)
+                .await?;
+        sqlx::query("DELETE FROM comment_mentions WHERE comment_id = $1")
+            .bind(&comment_id)
+            .execute(&mut *tx)
+            .await?;
+        save_mentions(&mut tx, &comment_id, &mentioned).await?;
+        let added: Vec<String> = mentioned
+            .into_iter()
+            .filter(|id| !previous.contains(id))
+            .collect();
+        let board_name = sqlx::query_scalar::<_, String>("SELECT name FROM boards WHERE id=$1")
+            .bind(&board_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        notifications::write(
+            &mut tx,
+            NewNotification {
+                actor_id: user.id.clone(),
+                actor_name: row.3.clone(),
+                recipient_ids: added,
+                notification_type: NotificationType::CommentMention,
+                event_key: format!("mention:{comment_id}"),
+                board_id: Some(board_id.clone()),
+                workspace_id: None,
+                comment_id: Some(comment_id.clone()),
+                resource_name: board_name,
+                role: None,
+            },
+        )
+        .await?;
+    }
+    let mentions: Vec<MentionUser> = sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
+        "SELECT u.id, u.name, u.image FROM comment_mentions m JOIN users u ON u.id = m.user_id
+         WHERE m.comment_id = $1 ORDER BY u.name, u.id",
+    )
+    .bind(&comment_id)
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .map(|(id, name, image)| MentionUser { id, name, image })
+    .collect();
+    tx.commit().await?;
+    let mut comment = comment_from_row(row, access.role, &user.id, HashMap::new());
+    comment.mentions = mentions;
+    Ok(Json(comment))
+}
+
+/// Marks a thread as read by the current user, up to now.
+async fn mark_thread_read(
+    State(state): State<AppState>,
+    cookies: Cookies,
+    Path((board_id, comment_id)): Path<(String, String)>,
+) -> AppResult<StatusCode> {
+    let user = session::require_current_user(&cookies, &state).await?;
+    authz::require_board_role_even_if_locked(&state.db, &board_id, &user.id, BoardRole::Viewer)
+        .await?;
+    let mut tx = state.db.begin().await?;
+    let root = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT parent_id FROM board_comments WHERE id = $1 AND board_id = $2",
+    )
+    .bind(&comment_id)
+    .bind(&board_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Comment not found".into()))?;
+    let thread_id = root.unwrap_or(comment_id);
+    mark_read(&mut tx, &thread_id, &user.id).await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Everyone who can see the board, and so can be @mentioned on it: the owner,
+/// people it is shared with, and the workspace's active members.
+async fn list_mentionable_users(
+    State(state): State<AppState>,
+    cookies: Cookies,
+    Path(board_id): Path<String>,
+) -> AppResult<Json<Vec<MentionUser>>> {
+    let user = session::require_current_user(&cookies, &state).await?;
+    authz::require_board_role(&state.db, &board_id, &user.id, BoardRole::Viewer).await?;
+    let users = sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
+        "SELECT u.id, u.name, u.image
+         FROM users u
+         JOIN boards b ON b.id = $1
+         WHERE u.id = b.owner_id
+            OR EXISTS (
+                SELECT 1 FROM board_members bm
+                WHERE bm.board_id = b.id AND bm.user_id = u.id
+            )
+            OR EXISTS (
+                SELECT 1 FROM workspace_members wm
+                WHERE wm.workspace_id = b.workspace_id
+                  AND wm.user_id = u.id
+                  AND wm.seat_status = 'ACTIVE'
+            )
+         ORDER BY lower(COALESCE(u.name, '')), u.id
+         LIMIT 500",
+    )
+    .bind(&board_id)
+    .fetch_all(&state.db)
+    .await?
+    .into_iter()
+    .map(|(id, name, image)| MentionUser { id, name, image })
+    .collect();
+    Ok(Json(users))
+}
+
+async fn mark_read(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    thread_id: &str,
+    user_id: &str,
+) -> AppResult<()> {
+    sqlx::query(
+        "INSERT INTO comment_thread_reads (thread_id, user_id, read_at) VALUES ($1, $2, now())
+         ON CONFLICT (thread_id, user_id) DO UPDATE SET read_at = now()",
+    )
+    .bind(thread_id)
+    .bind(user_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Dedupes the mentioned ids and checks each person can see the board.
+async fn validate_mentions(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    board_id: &str,
+    ids: Vec<String>,
+) -> AppResult<Vec<String>> {
+    let mut unique: Vec<String> = Vec::new();
+    for id in ids {
+        if !unique.contains(&id) {
+            unique.push(id);
+        }
+    }
+    if unique.len() > MAX_MENTIONS {
+        return Err(AppError::BadRequest(format!(
+            "A comment can mention at most {MAX_MENTIONS} people."
+        )));
+    }
+    let eligible = notifications::eligible_board_recipients(tx, board_id, &unique).await?;
+    if eligible.len() != unique.len() {
+        return Err(AppError::BadRequest(
+            "You can only mention people who can see this board.".into(),
+        ));
+    }
+    Ok(unique)
+}
+
+async fn save_mentions(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    comment_id: &str,
+    mentioned: &[String],
+) -> AppResult<Vec<MentionUser>> {
+    if mentioned.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query(
+        "INSERT INTO comment_mentions (comment_id, user_id)
+         SELECT $1, unnest($2::text[]) ON CONFLICT DO NOTHING",
+    )
+    .bind(comment_id)
+    .bind(mentioned)
+    .execute(&mut **tx)
+    .await?;
+    Ok(
+        sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
+            "SELECT id, name, image FROM users WHERE id = ANY($1) ORDER BY name, id",
+        )
+        .bind(mentioned)
+        .fetch_all(&mut **tx)
+        .await?
+        .into_iter()
+        .map(|(id, name, image)| MentionUser { id, name, image })
+        .collect(),
+    )
+}
+
+async fn comment_mentions_for_board(
+    db: &sqlx::PgPool,
+    board_id: &str,
+) -> AppResult<HashMap<String, Vec<MentionUser>>> {
+    let rows = sqlx::query_as::<_, (String, String, Option<String>, Option<String>)>(
+        "SELECT m.comment_id, u.id, u.name, u.image
+         FROM comment_mentions m
+         JOIN board_comments c ON c.id = m.comment_id
+         JOIN users u ON u.id = m.user_id
+         WHERE c.board_id = $1
+         ORDER BY u.name, u.id",
+    )
+    .bind(board_id)
+    .fetch_all(db)
+    .await?;
+    let mut map: HashMap<String, Vec<MentionUser>> = HashMap::new();
+    for (comment_id, id, name, image) in rows {
+        map.entry(comment_id)
+            .or_default()
+            .push(MentionUser { id, name, image });
+    }
+    Ok(map)
 }
 
 async fn delete_comment(
@@ -1021,6 +1304,7 @@ fn comment_from_row(
         board_id: row.1,
         author_id: author_id.clone(),
         author_name: row.3,
+        author_image: row.11,
         parent_id: row.4,
         body: row.5,
         x: row.6,
@@ -1028,6 +1312,8 @@ fn comment_from_row(
         resolved: row.8,
         created_at: row.9,
         updated_at: row.10,
+        mentions: Vec::new(),
+        unread: false,
         can_edit,
         can_resolve: can_edit || role >= BoardRole::Editor,
         can_delete: can_edit || role == BoardRole::Owner,
