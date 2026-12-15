@@ -16,7 +16,7 @@ use crate::{
     state::AppState,
 };
 
-#[derive(Deserialize, Serialize, ToSchema)]
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct InvoiceResponse {
     pub id: String,
@@ -30,6 +30,11 @@ pub struct InvoiceResponse {
     pub period_end: Option<String>,
     pub gateway_order_id: Option<String>,
     pub gateway_payment_id: Option<String>,
+    /// The workspace it paid for, or null if that was deleted or unknown.
+    pub workspace_id: Option<String>,
+    pub workspace_name: Option<String>,
+    pub billed_to_name: Option<String>,
+    pub billed_to_email: String,
 }
 
 impl From<InvoiceRecord> for InvoiceResponse {
@@ -46,11 +51,15 @@ impl From<InvoiceRecord> for InvoiceResponse {
             period_end: invoice.period_end.map(|value| value.to_rfc3339()),
             gateway_order_id: invoice.gateway_order_id,
             gateway_payment_id: invoice.gateway_payment_id,
+            workspace_id: invoice.workspace_id,
+            workspace_name: invoice.workspace_name,
+            billed_to_name: invoice.billed_to_name,
+            billed_to_email: invoice.billed_to_email,
         }
     }
 }
 
-/// List the signed-in user's payment invoices.
+/// List the invoices the signed-in user paid, across all their workspaces.
 #[utoipa::path(
     get,
     path = "/api/billing/invoices",
@@ -100,6 +109,30 @@ pub async fn list_invoices(
         );
     }
     Ok(Json(response))
+}
+
+/// One invoice, for the person who paid it or an admin of its workspace.
+#[utoipa::path(
+    get,
+    path = "/api/billing/invoices/{invoiceId}",
+    tag = "invoices",
+    params(("invoiceId" = String, Path, description = "Invoice id")),
+    responses(
+        (status = 200, description = "The invoice", body = InvoiceResponse),
+        (status = 401, description = "Not signed in"),
+        (status = 404, description = "Invoice not found")
+    )
+)]
+pub async fn get_invoice(
+    State(state): State<AppState>,
+    cookies: Cookies,
+    Path(invoice_id): Path<String>,
+) -> AppResult<Json<InvoiceResponse>> {
+    let user = session::require_current_user(&cookies, &state).await?;
+    get_invoice_for_user(&state.db, &state.config, &user.id, &invoice_id)
+        .await?
+        .map(|invoice| Json(invoice.into()))
+        .ok_or_else(|| AppError::NotFound("Invoice not found.".into()))
 }
 
 /// Download a paid invoice as a PDF. Mirrors
@@ -158,13 +191,17 @@ pub async fn download_invoice_pdf(
         return (StatusCode::NOT_FOUND, "Invoice not found.").into_response();
     };
 
-    let billed_to_name = user
-        .name
+    let billed_to_name = invoice
+        .billed_to_name
         .as_deref()
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .unwrap_or("SketchFlow customer");
-    let bytes = build_invoice_pdf(&invoice, billed_to_name, Some(user.email.as_str()));
+    let bytes = build_invoice_pdf(
+        &invoice,
+        billed_to_name,
+        Some(invoice.billed_to_email.as_str()),
+    );
 
     let filename = format!("{}.pdf", invoice.number);
     (

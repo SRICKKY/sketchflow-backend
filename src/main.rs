@@ -230,6 +230,10 @@ async fn main() {
             "/api/billing/invoices",
             get(routes::invoices::list_invoices),
         )
+        .route(
+            "/api/billing/invoices/{invoice_id}",
+            get(routes::invoices::get_invoice),
+        )
         .route("/api/paddle/webhook", post(routes::billing::paddle_webhook))
         .route(
             "/api/webhooks/paddle",

@@ -574,3 +574,283 @@ async fn paid_workspace_transactions_become_one_invoice_each_for_the_owner() {
                         "custom_data": { "sketchflow_workspace_id": "pwpia" } });
     assert_eq!(record_workspace_invoice(&db, &draft).await.unwrap(), None);
 }
+
+/// GET `path` as `user_id` through the real routes.
+async fn get_json(state: &AppState, user_id: &str, path: &str) -> (u16, Value) {
+    use tower::ServiceExt;
+    let app = crate::routes::workspaces::router()
+        .route(
+            "/api/billing/invoices/{invoice_id}",
+            axum::routing::get(crate::routes::invoices::get_invoice),
+        )
+        .layer(tower_cookies::CookieManagerLayer::new())
+        .with_state(state.clone());
+    let token = crate::auth::jwt::issue_token(user_id, &state.config.jwt_secret, 1).unwrap();
+    let response = app
+        .oneshot(
+            axum::http::Request::builder()
+                .uri(path)
+                .header("cookie", format!("sketchflow_session={token}"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+}
+
+#[tokio::test]
+#[ignore = "requires explicit loopback DASHBOARD_TEST_DATABASE_URL ending in _test"]
+async fn each_workspace_shows_only_its_own_billing() {
+    let db = test_db().await;
+    for id in ["oli", "ada", "mem", "out"] {
+        user(&db, id).await;
+        personal_workspace(&db, id, false).await;
+    }
+    pro_workspace(&db, "acme", "oli", 3, "MONTH").await;
+    pro_workspace(&db, "beta", "oli", 1, "YEAR").await;
+    add_member(&db, "acme", "ada", "ADMIN").await;
+    add_member(&db, "acme", "mem", "MEMBER").await;
+    // The renewal carries no custom data, only the subscription.
+    for (id, data) in [
+        ("txn_acme", json!({ "subscription_id": "sub_acme" })),
+        (
+            "txn_beta",
+            json!({ "custom_data": { "sketchflow_workspace_id": "beta" } }),
+        ),
+    ] {
+        let mut transaction = data;
+        transaction["id"] = json!(id);
+        transaction["status"] = json!("completed");
+        transaction["billed_at"] = json!("2026-12-13T08:54:00Z");
+        record_workspace_invoice(&db, &transaction).await.unwrap();
+    }
+    let state = state(
+        &db,
+        &RecordingSeatBilling::default(),
+        &RecordingMailer::default(),
+    );
+
+    let invoices = "/api/workspaces/acme/billing/invoices";
+    let (status, body) = get_json(&state, "oli", invoices).await;
+    assert_eq!(status, 200);
+    assert_eq!(body.as_array().unwrap().len(), 1);
+    assert_eq!(body[0]["gatewayPaymentId"], "txn_acme");
+    assert_eq!(body[0]["workspaceName"], "acme");
+    let acme = format!("/api/billing/invoices/{}", body[0]["id"].as_str().unwrap());
+    let (_, beta) = get_json(&state, "oli", "/api/workspaces/beta/billing/invoices").await;
+    let beta = format!("/api/billing/invoices/{}", beta[0]["id"].as_str().unwrap());
+
+    // An admin sees this workspace's billing, named for the payer, and
+    // nothing of the owner's other workspace.
+    assert_eq!(get_json(&state, "ada", invoices).await.0, 200);
+    let (status, body) = get_json(&state, "ada", &acme).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["billedToEmail"], "oli@test.invalid");
+    assert_eq!(get_json(&state, "ada", &beta).await.0, 404);
+    assert_eq!(get_json(&state, "mem", invoices).await.0, 403);
+    assert_eq!(get_json(&state, "mem", &acme).await.0, 404);
+    assert_eq!(get_json(&state, "out", invoices).await.0, 404);
+    assert_eq!(get_json(&state, "out", &acme).await.0, 404);
+
+    // Only the owner gets the link into their Paddle portal.
+    let method = "/api/workspaces/acme/billing/payment-method";
+    let (_, body) = get_json(&state, "oli", method).await;
+    assert_eq!(body["updateUrl"], "https://pay.example/update");
+    let (_, body) = get_json(&state, "ada", method).await;
+    assert_eq!(body["last4"], "4242");
+    assert_eq!(body["updateUrl"], Value::Null);
+    assert_eq!(get_json(&state, "mem", method).await.0, 403);
+    let (status, body) = get_json(
+        &state,
+        "oli",
+        "/api/workspaces/pwoli/billing/payment-method",
+    )
+    .await;
+    assert_eq!((status, body), (200, Value::Null));
+
+    let (_, owned) = get_json(&state, "oli", "/api/billing/workspaces").await;
+    let ids: Vec<_> = owned["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| (item["id"].as_str().unwrap(), item["isPro"] == true))
+        .collect();
+    assert_eq!(ids, [("pwoli", false), ("acme", true), ("beta", true)]);
+    let (_, owned) = get_json(&state, "ada", "/api/billing/workspaces").await;
+    assert_eq!(owned["items"].as_array().unwrap().len(), 1);
+
+    // The payer keeps the invoice of a deleted workspace; its admins don't.
+    sqlx::query("DELETE FROM workspaces WHERE id='acme'")
+        .execute(&db)
+        .await
+        .unwrap();
+    let (status, body) = get_json(&state, "oli", &acme).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["workspaceId"], Value::Null);
+    assert_eq!(body["workspaceName"], "acme");
+    assert_eq!(get_json(&state, "ada", &acme).await.0, 404);
+}
+
+#[tokio::test]
+#[ignore = "requires explicit loopback DASHBOARD_TEST_DATABASE_URL ending in _test"]
+async fn the_owner_switches_between_monthly_and_yearly() {
+    use super::billing::change_interval;
+    use super::BillingInterval::{Month, Year};
+    let db = test_db().await;
+    for id in ["oli", "ada"] {
+        user(&db, id).await;
+        personal_workspace(&db, id, false).await;
+    }
+    pro_workspace(&db, "acme", "oli", 3, "MONTH").await;
+    add_member(&db, "acme", "ada", "ADMIN").await;
+    let billing = RecordingSeatBilling::default();
+    let state = state(&db, &billing, &RecordingMailer::default());
+
+    let preview = "/api/workspaces/acme/billing/interval";
+    let (status, costs) = get_json(&state, "oli", preview).await;
+    assert_eq!((status, &costs["interval"]), (200, &json!("YEAR")));
+    assert_eq!(costs["seats"], 3);
+    assert_eq!(get_json(&state, "ada", preview).await.0, 403);
+
+    // Two clicks at once: one change, one refusal.
+    let (first, second) = tokio::join!(
+        change_interval(&db, &billing, "acme", Year),
+        change_interval(&db, &billing, "acme", Year),
+    );
+    assert!(first.is_ok() != second.is_ok());
+    assert_eq!(
+        *billing.quantities.lock().unwrap(),
+        [("sub_acme".to_string(), 3)]
+    );
+    let workspace = super::load_workspace(&db, "acme").await.unwrap();
+    assert_eq!(workspace.billing_interval, Some(Year));
+    assert_eq!(workspace.seat_limit, 3);
+    assert_eq!(
+        workspace.current_period_end.unwrap().to_rfc3339(),
+        "2027-12-14T00:00:00+00:00"
+    );
+
+    // A webhook from before the switch arrives late and is ignored.
+    let late = json!({
+        "event_id": "evt_late", "event_type": "subscription.updated",
+        "occurred_at": "2026-12-13T00:00:00Z",
+        "data": { "id": "sub_acme", "status": "active", "items": [{ "quantity": 3 }],
+                  "billing_cycle": { "interval": "month" } }
+    });
+    handle_webhook_event(&db, &late).await.unwrap();
+    let workspace = super::load_workspace(&db, "acme").await.unwrap();
+    assert_eq!(workspace.billing_interval, Some(Year));
+
+    // Not while cancelled, past due, or on Free; Paddle isn't called.
+    for change in [
+        "cancel_at_period_end=true",
+        "cancel_at_period_end=false, billing_status='PAST_DUE'",
+    ] {
+        sqlx::query(&format!("UPDATE workspaces SET {change} WHERE id='acme'"))
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(matches!(
+            change_interval(&db, &billing, "acme", Month).await,
+            Err(AppError::Conflict(_))
+        ));
+    }
+    assert!(change_interval(&db, &billing, "pwoli", Year).await.is_err());
+    assert_eq!(billing.quantities.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+#[ignore = "requires explicit loopback DASHBOARD_TEST_DATABASE_URL ending in _test"]
+async fn an_annual_plan_is_refunded_once_and_ends_now() {
+    use super::billing::{apply_refund_event, cancel_with_refund};
+    let db = test_db().await;
+    for id in ["oli", "ada"] {
+        user(&db, id).await;
+        personal_workspace(&db, id, false).await;
+    }
+    pro_workspace(&db, "acme", "oli", 3, "YEAR").await;
+    add_member(&db, "acme", "ada", "ADMIN").await;
+    let billing = RecordingSeatBilling::default();
+    let state = state(&db, &billing, &RecordingMailer::default());
+    let path = "/api/workspaces/acme/billing/refund";
+    let pay = |days_ago: i64| {
+        json!({ "id": "txn_year", "status": "completed", "subscription_id": "sub_acme",
+            "billed_at": (chrono::Utc::now() - chrono::Duration::days(days_ago)).to_rfc3339(),
+            "currency_code": "USD",
+            "items": [{ "quantity": 3, "price": { "billing_cycle": { "interval": "year" } } }],
+            "details": { "totals": { "grand_total": "17700" } } })
+    };
+    let invoice_status = || async {
+        sqlx::query_scalar::<_, String>(
+            "SELECT status FROM invoices WHERE gateway_payment_id='txn_year'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap()
+    };
+
+    // Too late: refused, and Pro stays.
+    *billing.transactions.lock().unwrap() = vec![pay(16)];
+    assert_eq!(get_json(&state, "oli", path).await.1["eligible"], false);
+    assert!(matches!(
+        cancel_with_refund(&db, &billing, "acme").await,
+        Err(AppError::Conflict(_))
+    ));
+
+    // Monthly: refused, whatever was paid.
+    *billing.transactions.lock().unwrap() = vec![pay(2)];
+    for interval in ["MONTH", "YEAR"] {
+        sqlx::query(&format!(
+            "UPDATE workspaces SET billing_interval='{interval}' WHERE id='acme'"
+        ))
+        .execute(&db)
+        .await
+        .unwrap();
+        if interval == "MONTH" {
+            assert!(cancel_with_refund(&db, &billing, "acme").await.is_err());
+        }
+    }
+    assert!(billing.refunded.lock().unwrap().is_empty());
+    assert!(super::load_workspace(&db, "acme").await.unwrap().is_pro());
+
+    record_workspace_invoice(&db, &pay(2)).await.unwrap();
+    let (status, offer) = get_json(&state, "oli", path).await;
+    assert_eq!((status, &offer["amountMinor"]), (200, &json!(17700)));
+    assert_eq!(get_json(&state, "ada", path).await.0, 403);
+
+    // Two clicks at once refund once.
+    let (first, second) = tokio::join!(
+        cancel_with_refund(&db, &billing, "acme"),
+        cancel_with_refund(&db, &billing, "acme"),
+    );
+    assert!(first.is_ok() != second.is_ok());
+    assert_eq!(*billing.refunded.lock().unwrap(), ["txn_year"]);
+    assert_eq!(*billing.canceled.lock().unwrap(), ["sub_acme"]);
+    assert!(!super::load_workspace(&db, "acme").await.unwrap().is_pro());
+    assert_eq!(invoice_status().await, "refund pending");
+
+    // A webhook from before the refund doesn't bring Pro back.
+    let late = json!({
+        "event_id": "evt_late_refund", "event_type": "subscription.updated",
+        "occurred_at": (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339(),
+        "data": { "id": "sub_acme", "status": "active", "items": [{ "quantity": 3 }],
+                  "billing_cycle": { "interval": "year" } }
+    });
+    handle_webhook_event(&db, &late).await.unwrap();
+    assert!(!super::load_workspace(&db, "acme").await.unwrap().is_pro());
+
+    let mut decision = json!({ "action": "refund", "type": "partial", "status": "approved",
+        "transaction_id": "txn_year" });
+    assert_eq!(apply_refund_event(&db, &decision).await.unwrap(), None);
+    decision["type"] = json!("full");
+    assert_eq!(
+        apply_refund_event(&db, &decision).await.unwrap().as_deref(),
+        Some("oli")
+    );
+    assert_eq!(invoice_status().await, "refunded");
+}

@@ -19,7 +19,7 @@ pub(crate) fn billing_overview_cache_key(user_id: &str) -> String {
 
 pub(crate) fn invoice_list_cache_key(user_id: &str) -> String {
     format!(
-        "sketchflow:api-cache:v1:{}:billing-invoices:{user_id}",
+        "sketchflow:api-cache:v1:{}:billing-invoices-v2:{user_id}",
         crate::request_logging::app_environment()
     )
 }
@@ -242,6 +242,18 @@ pub async fn paddle_webhook(
             }
         }
     }
+    if matches!(
+        event.get("event_type").and_then(Value::as_str),
+        Some("adjustment.created") | Some("adjustment.updated")
+    ) {
+        if let Some(data) = event.get("data") {
+            if let Some(payer) =
+                crate::workspaces::billing::apply_refund_event(&state.db, data).await?
+            {
+                forget_invoices(&state, &payer).await;
+            }
+        }
+    }
     crate::workspaces::notifier::send_in_background(
         state.db.clone(),
         state.mailer.clone(),
@@ -310,7 +322,7 @@ mod tests {
         let invoices_key = invoice_list_cache_key("user-123");
 
         assert!(overview_key.contains(":billing-overview:user-123"));
-        assert!(invoices_key.contains(":billing-invoices:user-123"));
+        assert!(invoices_key.contains(":billing-invoices-v2:user-123"));
         assert!(overview_key.contains(crate::request_logging::app_environment()));
         assert!(invoices_key.contains(crate::request_logging::app_environment()));
     }

@@ -213,7 +213,23 @@ pub struct InvoiceRecord {
     pub period_end: Option<DateTime<Utc>>,
     pub gateway_order_id: Option<String>,
     pub gateway_payment_id: Option<String>,
+    /// The workspace it paid for; `None` once that workspace is deleted, and
+    /// for payments made before plans belonged to workspaces.
+    pub workspace_id: Option<String>,
+    pub workspace_name: Option<String>,
+    /// Who paid, which is not always who is reading it.
+    pub billed_to_name: Option<String>,
+    pub billed_to_email: String,
 }
+
+const SELECT_INVOICES: &str =
+    "SELECT i.id, i.number, i.interval, i.amount_minor, i.currency, i.status, i.paid_at,
+            i.period_start, i.period_end, i.gateway_order_id, i.gateway_payment_id,
+            i.workspace_id, COALESCE(w.name, i.workspace_name) AS workspace_name,
+            u.name AS billed_to_name, u.email AS billed_to_email
+     FROM invoices i
+     JOIN users u ON u.id = i.user_id
+     LEFT JOIN workspaces w ON w.id = i.workspace_id";
 
 #[derive(sqlx::FromRow)]
 struct SubscriptionInvoiceSource {
@@ -286,18 +302,28 @@ pub async fn list_invoices_for_user(
     user_id: &str,
 ) -> Result<Vec<InvoiceRecord>, AppError> {
     backfill_invoices_for_user(db, config, user_id).await?;
-    let invoices = sqlx::query_as::<_, InvoiceRecord>(
-        r#"SELECT id, number, interval, amount_minor, currency, status, paid_at,
-                  period_start, period_end, gateway_order_id, gateway_payment_id
-           FROM invoices
-           WHERE user_id = $1
-           ORDER BY paid_at DESC, id DESC"#,
-    )
+    let invoices = sqlx::query_as::<_, InvoiceRecord>(&format!(
+        "{SELECT_INVOICES} WHERE i.user_id = $1 ORDER BY i.paid_at DESC, i.id DESC"
+    ))
     .bind(user_id)
     .fetch_all(db)
     .await?;
 
     Ok(invoices)
+}
+
+/// Every invoice paid for a workspace, newest first, whoever paid it. The
+/// caller checks that the reader is an admin there.
+pub async fn list_invoices_for_workspace(
+    db: &PgPool,
+    workspace_id: &str,
+) -> Result<Vec<InvoiceRecord>, AppError> {
+    Ok(sqlx::query_as::<_, InvoiceRecord>(&format!(
+        "{SELECT_INVOICES} WHERE i.workspace_id = $1 ORDER BY i.paid_at DESC, i.id DESC"
+    ))
+    .bind(workspace_id)
+    .fetch_all(db)
+    .await?)
 }
 
 pub async fn user_id_for_gateway_payment(
@@ -312,8 +338,8 @@ pub async fn user_id_for_gateway_payment(
     .await?)
 }
 
-/// Fetch an invoice by id, scoped to the requesting user. Mirrors
-/// `getInvoiceForUser` from `server/billing.ts`.
+/// Fetch an invoice by id, for the person who paid it or an admin of the
+/// workspace it paid for.
 pub async fn get_invoice_for_user(
     db: &PgPool,
     config: &AppConfig,
@@ -321,12 +347,13 @@ pub async fn get_invoice_for_user(
     invoice_id: &str,
 ) -> Result<Option<InvoiceRecord>, AppError> {
     backfill_invoices_for_user(db, config, user_id).await?;
-    let invoice = sqlx::query_as::<_, InvoiceRecord>(
-        r#"SELECT id, number, interval, amount_minor, currency, status, paid_at,
-                  period_start, period_end, gateway_order_id, gateway_payment_id
-           FROM invoices
-           WHERE id = $1 AND user_id = $2"#,
-    )
+    let invoice = sqlx::query_as::<_, InvoiceRecord>(&format!(
+        "{SELECT_INVOICES}
+         WHERE i.id = $1 AND (i.user_id = $2 OR EXISTS (
+             SELECT 1 FROM workspace_members m
+             WHERE m.workspace_id = i.workspace_id AND m.user_id = $2
+               AND m.role::text IN ('OWNER', 'ADMIN') AND m.seat_status = 'ACTIVE'))"
+    ))
     .bind(invoice_id)
     .bind(user_id)
     .fetch_optional(db)
