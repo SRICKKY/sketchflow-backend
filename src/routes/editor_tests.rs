@@ -149,6 +149,49 @@ async fn editor_http_flows_and_revision_checks() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(detail["revision"], 0);
     assert_eq!(detail["elements"], json!([]));
+    assert_eq!(detail["liveCollaboration"], true);
+
+    // A Free board only its owner can open stays off the live connection...
+    sqlx::query(
+        "INSERT INTO boards (id, name, owner_id) VALUES ('solo-board', 'Solo', 'editor_viewer')",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let solo = "/api/boards/solo-board/detail";
+    let (status, detail) = request(&app, Some(&viewer), "GET", solo, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(detail["liveCollaboration"], false);
+    // ...until it is shared with someone...
+    sqlx::query(
+        "INSERT INTO board_members (id, board_id, user_id, role)
+         VALUES ('solo-share', 'solo-board', 'editor_owner', 'EDITOR')",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let (_, detail) = request(&app, Some(&viewer), "GET", solo, None).await;
+    assert_eq!(detail["liveCollaboration"], true);
+    sqlx::query("DELETE FROM board_members WHERE id = 'solo-share'")
+        .execute(&db)
+        .await
+        .unwrap();
+    let (_, detail) = request(&app, Some(&viewer), "GET", solo, None).await;
+    assert_eq!(detail["liveCollaboration"], false);
+    // ...or someone else joins the workspace.
+    sqlx::query(
+        "INSERT INTO workspace_members(id,workspace_id,user_id,role,is_billable,seat_status)
+         VALUES('solo-member','pweditor_viewer','editor_owner','MEMBER',false,'ACTIVE')",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let (_, detail) = request(&app, Some(&viewer), "GET", solo, None).await;
+    assert_eq!(detail["liveCollaboration"], true);
+    sqlx::query("DELETE FROM workspace_members WHERE id = 'solo-member'")
+        .execute(&db)
+        .await
+        .unwrap();
 
     let (status, result) = request(
         &app,

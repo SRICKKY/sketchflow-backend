@@ -126,6 +126,10 @@ struct BoardDetail {
     presentation: Option<Value>,
     members: Vec<BoardMember>,
     owner_is_pro: bool,
+    /// Whether the editor should open the live connection: the workspace is
+    /// on Pro, someone else is in the workspace, or the board is shared. A
+    /// Free board only its owner can open needs no live updates.
+    live_collaboration: bool,
     /// Read-only because the workspace went back to Free and this board isn't
     /// one of the ones kept editable.
     locked: bool,
@@ -180,7 +184,7 @@ async fn board_detail(
     .fetch_optional(&mut *snapshot)
     .await?
     .ok_or_else(|| AppError::NotFound("Board not found".into()))?;
-    let members = sqlx::query_as::<
+    let members: Vec<BoardMember> = sqlx::query_as::<
         _,
         (
             String,
@@ -219,8 +223,21 @@ async fn board_detail(
     })
     .collect();
     let elements = store::current_elements(&mut snapshot, &board_id).await?;
+    let shared_workspace = match row.4.as_deref() {
+        Some(workspace_id) => {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT count(*) > 1 FROM workspace_members
+                 WHERE workspace_id = $1 AND seat_status = 'ACTIVE'",
+            )
+            .bind(workspace_id)
+            .fetch_one(&mut *snapshot)
+            .await?
+        }
+        None => false,
+    };
     snapshot.commit().await?;
     let owner_is_pro = store::board_is_pro(&state.db, &board_id).await?;
+    let live_collaboration = owner_is_pro || shared_workspace || members.len() > 1;
     Ok(Json(BoardDetail {
         id: row.0,
         name: row.1,
@@ -235,6 +252,7 @@ async fn board_detail(
         elements,
         role: role_name(access.role),
         owner_is_pro,
+        live_collaboration,
         locked: access.locked,
     }))
 }
