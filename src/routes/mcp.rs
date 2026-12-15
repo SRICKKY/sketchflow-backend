@@ -1198,7 +1198,7 @@ impl McpServer {
 
     #[tool(
         name = "get_presentation",
-        description = "Read a board's saved slideshow: its slides in presentation order (each a rectangle in canvas world coordinates with name, transition, duration and speaker notes; elementId is the frame a slide follows), auto-play and animation settings, and the board revision to pass to set_presentation. Frames not listed here still show as slides in the editor, after the listed ones."
+        description = "Read a board's saved slideshow: its slides in presentation order (each a rectangle in canvas world coordinates with name, transition, duration, speaker notes and animations, its build steps in play order; elementId is the frame a slide follows), auto-play and animation settings, and the board revision to pass to set_presentation. Frames not listed here still show as slides in the editor, after the listed ones."
     )]
     async fn get_presentation(
         &self,
@@ -1227,7 +1227,7 @@ impl McpServer {
 
     #[tool(
         name = "set_presentation",
-        description = "Create, reorder, edit or remove a board's slides. Every frame on the board is a slide in the editor, so the usual way to build a deck is one frame per slide (create_frame or the frame op; 1600x900 side by side works well) with its content inside, then pass each frame's id as frameId here to set the order, transitions and speaker notes. A slide without frameId is a bare rectangle. Pass the complete slide list in order; keep a slide by its id, omit id to add one. Call get_presentation first and pass its revision as baseRevision."
+        description = "Create, reorder, edit or remove a board's slides. Every frame on the board is a slide in the editor, so the usual way to build a deck is one frame per slide (create_frame or the frame op; 1600x900 side by side works well) with its content inside, then pass each frame's id as frameId here to set the order, transitions and speaker notes. Draw each slide's content first: new slides get build animations by default (the top row, usually the title, shows at once and each lower row slides up on the next click). Set a slide's animations to choose the steps and effects yourself, [] for none, or autoAnimate true to rebuild the default steps after changing a slide. A slide without frameId is a bare rectangle. Pass the complete slide list in order; keep a slide by its id, omit id to add one. Call get_presentation first and pass its revision as baseRevision."
     )]
     async fn set_presentation(
         &self,
