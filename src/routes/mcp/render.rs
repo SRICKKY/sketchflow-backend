@@ -840,11 +840,21 @@ fn text_element(element: &Value, by_id: &ById<'_>) -> String {
         &layout.lines,
         &style,
         anchor_x,
-        number(element, "y"),
+        text_content_top(element),
         anchor,
         &extra,
     ));
     out
+}
+
+/// Top of the glyphs. A stretched free-text box keeps its letters in place
+/// and stores the gap above them as `textOffsetY`.
+fn text_content_top(element: &Value) -> f64 {
+    let y = number(element, "y");
+    if element["containerId"].as_str().is_some() {
+        return y;
+    }
+    y + number(element, "textOffsetY").max(0.0)
 }
 
 /// Space around a text background, as the editor draws it.
@@ -1409,6 +1419,26 @@ mod tests {
             .collect();
         assert_eq!(ys.len(), 2);
         assert!((ys[1] - ys[0] - 2.0 * 20.0 * fonts::LINE_HEIGHT).abs() < 1e-6);
+    }
+
+    #[test]
+    fn text_offset_shifts_free_text_without_moving_bound_labels() {
+        let mut text = label("t", "none", "Hello", 10.0, 20.0, 80.0);
+        text["containerId"] = Value::Null;
+        let base = text_element(&text, &HashMap::new());
+        text["textOffsetY"] = json!(40.0);
+        let shifted = text_element(&text, &HashMap::new());
+        let y_of = |svg: &str| {
+            let text = svg.split("<text").nth(1).unwrap();
+            let y = text.split("y=\"").nth(1).unwrap();
+            y[..y.find('"').unwrap()].parse::<f64>().unwrap()
+        };
+        assert!((y_of(&shifted) - y_of(&base) - 40.0).abs() < 1e-6);
+
+        let mut bound = label("t", "box", "Hello", 10.0, 20.0, 80.0);
+        bound["textOffsetY"] = json!(40.0);
+        let bound_svg = text_element(&bound, &HashMap::new());
+        assert!((y_of(&bound_svg) - y_of(&base)).abs() < 1e-6);
     }
 
     #[test]
