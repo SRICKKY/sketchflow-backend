@@ -14,3 +14,4 @@ pub mod public_links;
 pub mod slide_templates;
 pub mod uploads;
 pub mod workspaces;
+pub mod yjs_sync;

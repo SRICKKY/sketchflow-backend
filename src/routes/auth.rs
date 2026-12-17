@@ -1500,6 +1500,7 @@ mod oauth_tests {
             cache: crate::cache::RedisCache::default(),
             seat_billing: Arc::new(crate::workspaces::testing::RecordingSeatBilling::default()),
             mailer: Arc::new(crate::workspaces::testing::RecordingMailer::default()),
+            yjs_rooms: crate::ws::RoomManager::new(db.clone()),
         };
         let sign_in = |provider: &'static str, id: &'static str, email: &'static str| {
             let state = state.clone();

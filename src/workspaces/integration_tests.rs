@@ -74,6 +74,7 @@ pub(crate) fn state(
         cache: crate::cache::RedisCache::default(),
         seat_billing: Arc::new(billing.clone()),
         mailer: Arc::new(mailer.clone()),
+        yjs_rooms: crate::ws::RoomManager::new(db.clone()),
     }
 }
 

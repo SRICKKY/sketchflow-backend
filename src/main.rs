@@ -16,6 +16,7 @@ mod request_logging;
 mod routes;
 mod state;
 mod workspaces;
+mod ws;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -143,6 +144,7 @@ async fn main() {
     };
 
     let shared_config = Arc::new(config.clone());
+    let yjs_rooms = ws::RoomManager::new(pool.clone());
     let state = AppState {
         db: pool,
         config: shared_config.clone(),
@@ -154,6 +156,7 @@ async fn main() {
         mailer: Arc::new(workspaces::notifier::ConfiguredMailer {
             config: shared_config,
         }),
+        yjs_rooms,
     };
     workspaces::notifier::spawn_daily_worker(
         state.db.clone(),
@@ -261,6 +264,14 @@ async fn main() {
         .route(
             "/api/boards/{board_id}/collaboration",
             get(routes::collaboration::websocket),
+        )
+        .route(
+            "/ws/boards/{board_id}",
+            get(routes::yjs_sync::websocket),
+        )
+        .route(
+            "/api/boards/{board_id}/assets/upload-url",
+            post(routes::yjs_sync::upload_url),
         )
         .route(
             "/api/boards/{board_id}/snapshot",

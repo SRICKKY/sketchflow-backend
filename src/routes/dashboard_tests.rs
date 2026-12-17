@@ -255,6 +255,7 @@ async fn dashboard_http_flows_and_authorization() {
         cache: crate::cache::RedisCache::default(),
         seat_billing: Arc::new(crate::workspaces::testing::RecordingSeatBilling::default()),
         mailer: Arc::new(crate::workspaces::testing::RecordingMailer::default()),
+        yjs_rooms: crate::ws::RoomManager::new(db.clone()),
     };
     let app = router()
         .merge(super::super::workspaces::router())

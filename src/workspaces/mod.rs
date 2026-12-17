@@ -201,6 +201,8 @@ pub enum Feature {
     PublicLinks,
     /// More than one billable seat.
     TeamSeats,
+    /// Live Yjs sync and cloud snapshots for a paid workspace.
+    CloudSync,
 }
 
 impl Feature {
@@ -218,6 +220,9 @@ impl Feature {
             }
             Feature::TeamSeats => {
                 "Free workspaces have one seat. Upgrade to Pro to invite members, or invite them as guests."
+            }
+            Feature::CloudSync => {
+                "Live cloud sync is part of Pro. Upgrade this workspace to keep this board online."
             }
         }
     }
