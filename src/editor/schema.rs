@@ -433,6 +433,15 @@ pub fn element_with_svg_limit(value: &Value, path: &str, svg_element_max: usize)
                 false,
                 &["default", "neutral", "dark", "forest", "base"],
             )?;
+            obj.string("d2Source", false, 0, Some(MERMAID_SOURCE_MAX))?;
+            obj.one_of("d2Layout", false, &["dagre", "elk", "tala"])?;
+            obj.number(
+                "d2ThemeId",
+                false,
+                |n| is_int(n) && (0.0..=1000.0).contains(&n),
+                "must be a theme id",
+            )?;
+            obj.boolean("d2Sketch", false)?;
             obj.nested("icon", false, false, icon_ref)?;
         }
         _ => {
@@ -705,6 +714,10 @@ mod tests {
                 "svg",
                 json!({"svg":"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><path d=\"M0 0\"/></svg>","mermaidSource":"flowchart LR; A-->B"}),
             ),
+            with(
+                "svg",
+                json!({"svg":"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><path d=\"M0 0\"/></svg>","d2Source":"x -> y","d2Layout":"elk","d2ThemeId":0,"d2Sketch":true}),
+            ),
         ];
         for sample in samples {
             let parsed = element(&sample, "el").unwrap_or_else(|e| panic!("{e}"));
@@ -817,6 +830,22 @@ mod tests {
             with(
                 "svg",
                 json!({"svg":"<svg xmlns=\"http://www.w3.org/2000/svg\"/>","mermaidSource":"x".repeat(MERMAID_SOURCE_MAX + 1)}),
+            ),
+            with(
+                "svg",
+                json!({"svg":"<svg xmlns=\"http://www.w3.org/2000/svg\"/>","d2Source":"x".repeat(MERMAID_SOURCE_MAX + 1)}),
+            ),
+            with(
+                "svg",
+                json!({"svg":"<svg xmlns=\"http://www.w3.org/2000/svg\"/>","d2Layout":"graphviz"}),
+            ),
+            with(
+                "svg",
+                json!({"svg":"<svg xmlns=\"http://www.w3.org/2000/svg\"/>","d2ThemeId":-1}),
+            ),
+            with(
+                "svg",
+                json!({"svg":"<svg xmlns=\"http://www.w3.org/2000/svg\"/>","d2Sketch":"yes"}),
             ),
             base("script"),
             json!("not an object"),
