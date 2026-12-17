@@ -402,6 +402,8 @@ pub fn element_with_svg_limit(value: &Value, path: &str, svg_element_max: usize)
             obj.one_of("verticalAlign", false, VERTICAL_ALIGN)?;
             obj.nullable_string("containerId", false, 1)?;
             obj.boolean("autoResize", false)?;
+            // Space above the glyphs when the box is taller than the text.
+            obj.number("textOffsetY", false, |n| n >= 0.0, "must be >= 0")?;
         }
         "image" => {
             obj.string("assetId", true, 1, None)?;
@@ -671,6 +673,7 @@ mod tests {
         text["verticalAlign"] = json!("middle");
         text["containerId"] = json!("box");
         text["autoResize"] = json!(false);
+        text["textOffsetY"] = json!(12.0);
         let mut note = text_extra();
         note["createdAt"] = json!("2026-10-24");
         let samples = [
