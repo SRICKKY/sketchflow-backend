@@ -1,8 +1,13 @@
 use std::time::Duration;
 
-use redis::{aio::ConnectionManager, AsyncCommands, Client};
+use redis::{
+    aio::{ConnectionManager, ConnectionManagerConfig},
+    AsyncCommands, Client,
+};
 use serde::{de::DeserializeOwned, Serialize};
 
+// Caps cached payloads at 1 MiB so a single large canvas or response doesn't exhaust
+// ElastiCache memory, saturate network bandwidth, or trigger slow serialization stalls.
 const MAX_CACHE_VALUE_BYTES: usize = 1_048_576;
 
 #[derive(Debug, thiserror::Error)]
@@ -15,6 +20,8 @@ pub enum CacheError {
     ValueTooLarge { size: usize, max: usize },
 }
 
+// Wraps an Option<ConnectionManager> so caching can be cleanly disabled in local dev
+// or tests without changing handler signatures, while cloning cheaply across Axum requests.
 #[derive(Clone, Default)]
 pub struct RedisCache {
     connection: Option<ConnectionManager>,
@@ -23,16 +30,31 @@ pub struct RedisCache {
 impl RedisCache {
     pub async fn connect(redis_url: &str) -> Result<Self, redis::RedisError> {
         let client = Client::open(redis_url)?;
-        let connection = ConnectionManager::new(client).await?;
+
+        // A board snapshot can be up to 1 MiB. One second covers that read or write
+        // inside the VPC without waiting on a dropped socket's TCP retransmit.
+        // Three seconds covers a cold TLS handshake to ElastiCache at startup.
+        let config = ConnectionManagerConfig::new()
+            .set_response_timeout(Some(Duration::from_secs(1)))
+            .set_connection_timeout(Some(Duration::from_secs(3)))
+            .set_number_of_retries(2)
+            .set_max_delay(Duration::from_millis(200));
+
+        // Establishes a multiplexed, auto-reconnecting async connection manager that shares
+        // a single underlying connection safely across all concurrent Tokio tasks.
+        let connection = ConnectionManager::new_with_config(client, config).await?;
         Ok(Self {
             connection: Some(connection),
         })
     }
 
     pub async fn get_json<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>, CacheError> {
+        // Returns a cache miss immediately if Redis is not configured.
         let Some(connection) = &self.connection else {
             return Ok(None);
         };
+        // Cloning ConnectionManager is O(1) (just an Arc/channel handle) and gives us a
+        // mutable handle to send multiplexed commands without locking a connection pool.
         let mut connection = connection.clone();
         let value: Option<String> = connection.get(key).await?;
         value
@@ -50,14 +72,19 @@ impl RedisCache {
             return Ok(());
         };
         let value = serde_json::to_string(value)?;
+        // Rejects oversized values before sending them over the network to protect both
+        // ElastiCache memory limits and serialization/network latency.
         if value.len() > MAX_CACHE_VALUE_BYTES {
             return Err(CacheError::ValueTooLarge {
                 size: value.len(),
                 max: MAX_CACHE_VALUE_BYTES,
             });
         }
+        // Redis SETEX returns an error if given a 0-second TTL; clamping sub-second durations
+        // to 1 second prevents runtime failures when callers pass millisecond TTLs.
+        let ttl_secs = ttl.as_secs().max(1);
         let mut connection = connection.clone();
-        let _: () = connection.set_ex(key, value, ttl.as_secs()).await?;
+        let _: () = connection.set_ex(key, value, ttl_secs).await?;
         Ok(())
     }
 
@@ -80,6 +107,9 @@ impl RedisCache {
         let mut connection = connection.clone();
         let mut cursor: u64 = 0;
         let mut deleted: u64 = 0;
+
+        // SCAN walks the keyspace without blocking Redis. Delete each page as it
+        // arrives so a large clear does not hold every key in memory first.
         loop {
             let (next, keys): (u64, Vec<String>) = redis::cmd("SCAN")
                 .arg(cursor)
@@ -108,6 +138,7 @@ mod tests {
 
     #[tokio::test]
     async fn disabled_cache_reads_as_miss_and_ignores_writes() {
+        // Verifies that RedisCache::default() acts as a safe no-op when Redis is disabled.
         let cache = RedisCache::default();
         assert!(cache
             .get_json::<serde_json::Value>("test:key")
@@ -123,5 +154,6 @@ mod tests {
             .await
             .unwrap();
         cache.delete("test:key").await.unwrap();
+        assert_eq!(cache.delete_matching("test:*").await.unwrap(), 0);
     }
 }
