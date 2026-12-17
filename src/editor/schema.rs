@@ -376,7 +376,11 @@ pub fn element_with_svg_limit(value: &Value, path: &str, svg_element_max: usize)
     match element_type.as_str() {
         "rectangle" => fill_partition(&mut obj)?,
         "ellipse" | "diamond" => {}
-        "line" => obj.points("points", 2)?,
+        "line" => {
+            obj.points("points", 2)?;
+            obj.nested("startBinding", false, true, binding)?;
+            obj.nested("endBinding", false, true, binding)?;
+        }
         "arrow" => {
             obj.points("points", 2)?;
             obj.one_of("startArrowhead", true, ARROWHEADS)?;
@@ -674,6 +678,10 @@ mod tests {
             base("ellipse"),
             base("diamond"),
             with("line", json!({"points":[{"x":0,"y":0},{"x":1,"y":1}]})),
+            with(
+                "line",
+                json!({"points":[{"x":0,"y":0},{"x":1,"y":1}],"startBinding":null,"endBinding":{"elementId":"box","focus":0.5,"side":"w"}}),
+            ),
             with(
                 "arrow",
                 json!({"points":[{"x":0,"y":0},{"x":1,"y":1}],"startArrowhead":"none","endArrowhead":"arrow","arrowType":"elbow","routing":"elbow","manualRoute":true,"startBinding":{"elementId":"a","focus":0.5,"side":"n"},"endBinding":null}),
