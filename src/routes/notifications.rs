@@ -1138,6 +1138,7 @@ mod tests {
             cache: crate::cache::RedisCache::default(),
             seat_billing: Arc::new(crate::workspaces::testing::RecordingSeatBilling::default()),
             mailer: Arc::new(crate::workspaces::testing::RecordingMailer::default()),
+            yjs_rooms: crate::ws::RoomManager::new(db.clone()),
         };
         let app = crate::routes::dashboard::router()
             .merge(crate::routes::editor::router())

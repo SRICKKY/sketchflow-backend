@@ -88,3 +88,14 @@ pub async fn require_current_user(cookies: &Cookies, state: &AppState) -> Result
         .await?
         .ok_or_else(|| AppError::Unauthorized("Sign in to continue.".to_string()))
 }
+
+/// A session JWT from a query string, for the paid-board WebSocket.
+pub async fn user_for_token(state: &AppState, token: &str) -> Result<User, AppError> {
+    let claims = crate::auth::jwt::verify_token(token, &state.config.jwt_secret)?;
+    sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = $1")
+        .bind(&claims.sub)
+        .fetch_optional(&state.db)
+        .await?
+        .filter(|user| session_still_valid(user, claims.iat))
+        .ok_or_else(|| AppError::Unauthorized("Invalid or expired session.".to_string()))
+}

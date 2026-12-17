@@ -109,6 +109,7 @@ async fn editor_http_flows_and_revision_checks() {
         cache: crate::cache::RedisCache::default(),
         seat_billing: Arc::new(crate::workspaces::testing::RecordingSeatBilling::default()),
         mailer: Arc::new(crate::workspaces::testing::RecordingMailer::default()),
+        yjs_rooms: crate::ws::RoomManager::new(db.clone()),
     };
     let app = router()
         .merge(crate::routes::notifications::router())
