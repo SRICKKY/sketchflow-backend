@@ -294,11 +294,21 @@ fn validate_svg(svg: &str, path: &str) -> Check<()> {
                 return Err(format!("{path} contains unsafe SVG styles"));
             }
         }
+        let image = tag.eq_ignore_ascii_case("image");
         for attribute in node.attributes() {
             let name = attribute.name().to_ascii_lowercase();
             let value = attribute.value().trim().to_ascii_lowercase();
+            let embedded_picture =
+                image && (name == "href" || name == "xlink:href") && is_raster_data_uri(&value);
             if name.starts_with("on")
-                || (name == "href" && !value.is_empty() && !value.starts_with('#'))
+                || (name == "href"
+                    && !value.is_empty()
+                    && !value.starts_with('#')
+                    && !embedded_picture)
+                || (name == "xlink:href"
+                    && !value.is_empty()
+                    && !value.starts_with('#')
+                    && !embedded_picture)
                 || value.contains("javascript:")
                 || value.contains("@import")
                 || value.contains("expression(")
@@ -313,6 +323,21 @@ fn validate_svg(svg: &str, path: &str) -> Check<()> {
         }
     }
     Ok(())
+}
+
+/// A PNG, JPEG, GIF, or WebP inlined in the SVG. SVG data URLs are rejected.
+fn is_raster_data_uri(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix("data:image/") else {
+        return false;
+    };
+    let Some((subtype, payload)) = rest.split_once(";base64,") else {
+        return false;
+    };
+    matches!(subtype, "png" | "jpeg" | "gif" | "webp")
+        && !payload.is_empty()
+        && payload
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
 }
 
 /// Validates one `SketchElement`, returning it without unknown keys.
@@ -433,6 +458,15 @@ pub fn element_with_svg_limit(value: &Value, path: &str, svg_element_max: usize)
                 false,
                 &["default", "neutral", "dark", "forest", "base"],
             )?;
+            obj.string("d2Source", false, 0, Some(MERMAID_SOURCE_MAX))?;
+            obj.one_of("d2Layout", false, &["dagre", "elk", "tala"])?;
+            obj.number(
+                "d2ThemeId",
+                false,
+                |n| is_int(n) && (0.0..=1000.0).contains(&n),
+                "must be a theme id",
+            )?;
+            obj.boolean("d2Sketch", false)?;
             obj.nested("icon", false, false, icon_ref)?;
         }
         _ => {
@@ -705,6 +739,10 @@ mod tests {
                 "svg",
                 json!({"svg":"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><path d=\"M0 0\"/></svg>","mermaidSource":"flowchart LR; A-->B"}),
             ),
+            with(
+                "svg",
+                json!({"svg":"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><path d=\"M0 0\"/></svg>","d2Source":"x -> y","d2Layout":"elk","d2ThemeId":0,"d2Sketch":true}),
+            ),
         ];
         for sample in samples {
             let parsed = element(&sample, "el").unwrap_or_else(|e| panic!("{e}"));
@@ -775,6 +813,20 @@ mod tests {
     }
 
     #[test]
+    fn accepts_an_embedded_raster_image_in_svg() {
+        let sample = with(
+            "svg",
+            json!({"svg":"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><image href=\"data:image/png;base64,iVBORw0KGgo=\"/></svg>"}),
+        );
+        element(&sample, "el").unwrap_or_else(|e| panic!("{e}"));
+        let svg_xml = with(
+            "svg",
+            json!({"svg":"<svg xmlns=\"http://www.w3.org/2000/svg\"><image href=\"data:image/svg+xml;base64,PHN2Zy8+\"/></svg>"}),
+        );
+        assert!(element(&svg_xml, "el").is_err());
+    }
+
+    #[test]
     fn rejects_invalid_elements() {
         let mut missing_group = base("ellipse");
         missing_group.as_object_mut().unwrap().remove("groupId");
@@ -817,6 +869,22 @@ mod tests {
             with(
                 "svg",
                 json!({"svg":"<svg xmlns=\"http://www.w3.org/2000/svg\"/>","mermaidSource":"x".repeat(MERMAID_SOURCE_MAX + 1)}),
+            ),
+            with(
+                "svg",
+                json!({"svg":"<svg xmlns=\"http://www.w3.org/2000/svg\"/>","d2Source":"x".repeat(MERMAID_SOURCE_MAX + 1)}),
+            ),
+            with(
+                "svg",
+                json!({"svg":"<svg xmlns=\"http://www.w3.org/2000/svg\"/>","d2Layout":"graphviz"}),
+            ),
+            with(
+                "svg",
+                json!({"svg":"<svg xmlns=\"http://www.w3.org/2000/svg\"/>","d2ThemeId":-1}),
+            ),
+            with(
+                "svg",
+                json!({"svg":"<svg xmlns=\"http://www.w3.org/2000/svg\"/>","d2Sketch":"yes"}),
             ),
             base("script"),
             json!("not an object"),
