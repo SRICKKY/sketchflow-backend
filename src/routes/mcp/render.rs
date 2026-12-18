@@ -1002,11 +1002,17 @@ fn element_svg(
 
 /// The frame that clips `element`, as in Excalidraw: its contents are cut
 /// off at its edge. An arrow bound to something outside its frame is left
-/// whole, so connectors between frames still reach both ends. The editor's
-/// `clippingFrame`.
+/// whole, so connectors between frames still reach both ends. An arrow's
+/// label follows its arrow, so a label sitting in the gap between two frames
+/// is still drawn. The editor's `clippingFrame`.
 fn clipping_frame<'a>(element: &Value, by_id: &ById<'a>) -> Option<&'a Value> {
     if text(element, "type") == "frame" {
         return None;
+    }
+    if let Some(container) = element["containerId"].as_str().and_then(|id| by_id.get(id)) {
+        if text(container, "type") == "arrow" {
+            return clipping_frame(container, by_id);
+        }
     }
     let frame = *by_id.get(element["frameId"].as_str()?)?;
     if text(frame, "type") != "frame" {
@@ -1524,6 +1530,36 @@ mod tests {
         let svg = board_svg(&elements, &view, &HashMap::new(), false);
         assert_eq!(svg.matches(r#"<clipPath id="frame-clip-f">"#).count(), 1);
         assert_eq!(svg.matches(r#"clip-path="url(#frame-clip-f)""#).count(), 1);
+        assert!(rasterize(&svg, &view).is_ok());
+    }
+
+    #[test]
+    fn a_label_on_an_arrow_leaving_its_frame_is_not_clipped() {
+        let mut frame = shape("f", "frame", 0.0, 0.0, 200.0, 200.0);
+        frame["name"] = json!("Clients");
+        let mut inside = shape("in", "rectangle", 50.0, 20.0, 100.0, 40.0);
+        inside["frameId"] = json!("f");
+        let outside = shape("out", "rectangle", 400.0, 20.0, 100.0, 40.0);
+        let mut leaving = arrow("leaving", (150.0, 40.0), (400.0, 40.0));
+        leaving["frameId"] = json!("f");
+        leaving["startBinding"] = json!({"elementId": "in", "focus": 0.5});
+        leaving["endBinding"] = json!({"elementId": "out", "focus": 0.5});
+        // The label sits in the gap, outside the frame, but carries its id.
+        let mut tag = label("tag", "leaving", "HTTPS", 250.0, 30.0, 80.0);
+        tag["frameId"] = json!("f");
+        let mut kept = label("kept", "in", "Inside", 60.0, 30.0, 80.0);
+        kept["frameId"] = json!("f");
+        let elements = vec![frame, inside, outside, leaving, tag, kept];
+        let view = choose_view(&elements, None, None, Some(1.0)).unwrap();
+        let svg = board_svg(&elements, &view, &HashMap::new(), false);
+        // Only the rectangle inside and its own label are clipped; the
+        // arrow and its label are drawn whole.
+        assert_eq!(svg.matches(r#"clip-path="url(#frame-clip-f)""#).count(), 2);
+        let https = svg.lines().find(|line| line.contains(">HTTPS<"));
+        assert!(
+            https.is_some_and(|line| !line.contains("clip-path")),
+            "{svg}"
+        );
         assert!(rasterize(&svg, &view).is_ok());
     }
 
