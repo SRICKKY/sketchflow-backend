@@ -34,6 +34,14 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/workspaces", get(list).post(create))
         .route(
+            "/api/workspaces/checkout",
+            post(start_new_workspace_checkout),
+        )
+        .route(
+            "/api/workspaces/checkouts/{checkout_id}/confirm",
+            post(confirm_new_workspace_checkout),
+        )
+        .route(
             "/api/workspaces/{id}",
             get(detail).patch(rename).delete(remove),
         )
@@ -52,10 +60,6 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/workspaces/{id}/invitations/{invitation_id}",
             delete(revoke),
-        )
-        .route(
-            "/api/workspaces/{id}/boards/select-active",
-            post(select_active_boards),
         )
         .route("/api/workspaces/{id}/billing/checkout", post(checkout))
         .route("/api/workspaces/{id}/billing/summary", get(billing_summary))
@@ -125,15 +129,23 @@ pub async fn workspace_items(state: &AppState, user_id: &str) -> AppResult<Vec<W
 #[serde(rename_all = "camelCase")]
 struct ListResponse {
     items: Vec<WorkspaceListItem>,
-    active_workspace_id: String,
+    /// `None` when the user isn't in any workspace yet.
+    active_workspace_id: Option<String>,
 }
 
 async fn list(State(state): State<AppState>, cookies: Cookies) -> AppResult<Json<ListResponse>> {
     let user = session::require_current_user(&cookies, &state).await?;
-    let active = onboarding::resolve_active_workspace(&state.db, &user.id).await?;
+    let active = match onboarding::resolve_active_workspace(&state.db, &user.id).await {
+        Ok(workspace) => Some(workspace.id),
+        Err(AppError::Coded {
+            code: "WORKSPACE_REQUIRED",
+            ..
+        }) => None,
+        Err(error) => return Err(error),
+    };
     Ok(Json(ListResponse {
         items: workspace_items(&state, &user.id).await?,
-        active_workspace_id: active.id,
+        active_workspace_id: active,
     }))
 }
 
@@ -170,15 +182,122 @@ struct NameInput {
     name: String,
 }
 
+/// Free workspaces can no longer be created: every workspace is paid from
+/// the start (`POST /api/workspaces/checkout`).
 async fn create(
     State(state): State<AppState>,
     cookies: Cookies,
-    AppJson(input): AppJson<NameInput>,
+    AppJson(_input): AppJson<NameInput>,
 ) -> AppResult<(StatusCode, Json<Workspace>)> {
+    session::require_current_user(&cookies, &state).await?;
+    Err(AppError::Coded {
+        status: 410,
+        code: "WORKSPACE_PAYMENT_REQUIRED",
+        message: "New workspaces start on Pro. Choose a plan and seats to create one.".into(),
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NewWorkspaceInput {
+    name: String,
+    interval: BillingInterval,
+    seats: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NewWorkspaceCheckout {
+    checkout_id: String,
+    #[serde(flatten)]
+    order: workspaces::billing::PaddleCheckout,
+}
+
+/// "Create workspace": saves the name, plan and seats and opens a Paddle
+/// checkout for them. The workspace is created only once the payment is
+/// confirmed, by `confirm_new_workspace_checkout` or Paddle's webhook.
+async fn start_new_workspace_checkout(
+    State(state): State<AppState>,
+    cookies: Cookies,
+    AppJson(input): AppJson<NewWorkspaceInput>,
+) -> AppResult<(StatusCode, Json<NewWorkspaceCheckout>)> {
     let user = session::require_current_user(&cookies, &state).await?;
-    let workspace =
-        onboarding::create_workspace_on_demand(&state.db, &user.id, &input.name).await?;
-    Ok((StatusCode::CREATED, Json(workspace)))
+    let started = onboarding::start_workspace_checkout(
+        &state.db,
+        &user.id,
+        &input.name,
+        input.interval,
+        input.seats,
+    )
+    .await?;
+    let order = state
+        .seat_billing
+        .create_checkout(
+            &started.workspace_id,
+            input.interval,
+            input.seats,
+            &user.email,
+        )
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(NewWorkspaceCheckout {
+            checkout_id: started.checkout_id,
+            order,
+        }),
+    ))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NewWorkspaceStatus {
+    /// The workspace, once the payment is confirmed and it exists.
+    workspace_id: Option<String>,
+}
+
+/// Called right after Paddle's checkout completes for a new workspace. Asks
+/// Paddle whether the payment went through and, once it has, creates the
+/// workspace on Pro. Safe to call repeatedly; until the payment is
+/// confirmed `workspaceId` is `null`.
+async fn confirm_new_workspace_checkout(
+    State(state): State<AppState>,
+    cookies: Cookies,
+    Path(checkout_id): Path<String>,
+    AppJson(input): AppJson<ConfirmInput>,
+) -> AppResult<Json<NewWorkspaceStatus>> {
+    let user = session::require_current_user(&cookies, &state).await?;
+    let (workspace_id, completed) =
+        onboarding::checkout_for_user(&state.db, &user.id, &checkout_id).await?;
+    if completed {
+        return Ok(Json(NewWorkspaceStatus {
+            workspace_id: Some(workspace_id),
+        }));
+    }
+    let Some(paid) = state
+        .seat_billing
+        .checkout_subscription(input.transaction_id.trim())
+        .await?
+    else {
+        return Ok(Json(NewWorkspaceStatus { workspace_id: None }));
+    };
+    let outcome =
+        workspaces::billing::apply_checkout_subscription(&state.db, &workspace_id, paid.clone())
+            .await?;
+    workspaces::notifier::send_in_background(
+        state.db.clone(),
+        state.mailer.clone(),
+        state.config.frontend_base_url.clone(),
+        outcome.emails,
+    );
+    if let Some(owner) =
+        workspaces::billing::record_workspace_invoice(&state.db, &paid.transaction).await?
+    {
+        crate::routes::billing::forget_invoices(&state, &owner).await;
+    }
+    let (_, completed) = onboarding::checkout_for_user(&state.db, &user.id, &checkout_id).await?;
+    Ok(Json(NewWorkspaceStatus {
+        workspace_id: completed.then_some(workspace_id),
+    }))
 }
 
 #[derive(Debug, Serialize, FromRow)]
@@ -566,32 +685,6 @@ async fn accept_invitation(
     tx.commit().await?;
     crate::routes::dashboard::invalidate_dashboard_counts_cache(&state.cache, &user.id).await;
     Ok(Json(workspace))
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct SelectActiveInput {
-    active_board_ids: Vec<String>,
-}
-
-async fn select_active_boards(
-    State(state): State<AppState>,
-    cookies: Cookies,
-    Path(workspace_id): Path<String>,
-    AppJson(input): AppJson<SelectActiveInput>,
-) -> AppResult<Json<Value>> {
-    let user = session::require_current_user(&cookies, &state).await?;
-    let mut tx = state.db.begin().await?;
-    let workspace = lock_workspace(&mut tx, &workspace_id).await?;
-    require_member(&mut *tx, &workspace_id, &user.id, WorkspaceRole::Admin).await?;
-    if workspace.is_pro() {
-        return Err(AppError::BadRequest(
-            "Every board is editable on Pro; there's nothing to choose.".into(),
-        ));
-    }
-    lifecycle::select_active_boards(&mut tx, &workspace_id, &input.active_board_ids).await?;
-    tx.commit().await?;
-    Ok(Json(json!({ "success": true })))
 }
 
 #[derive(Deserialize)]

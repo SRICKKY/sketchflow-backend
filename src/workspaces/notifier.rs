@@ -42,7 +42,6 @@ struct Recipient {
 #[derive(Debug, FromRow)]
 struct NoticeWorkspace {
     name: String,
-    slug: String,
     seat_limit: i32,
     paddle_update_payment_url: Option<String>,
     cancel_at_period_end: bool,
@@ -122,10 +121,10 @@ fn notice(
                     "The Pro plan for {} has ended, so the workspace is on the Free plan.",
                     workspace.name
                 ),
-                "No boards were deleted. Three boards stay editable and the rest are read-only; members' seats are paused, not removed. Upgrading restores everything.".into(),
+                "No boards were deleted. They're read-only for now: everyone can still open and export them, and members' seats are paused, not removed. Upgrading restores everything.".into(),
             ],
-            "Choose your active boards",
-            format!("{frontend}/w/{}/boards?select_active=true", workspace.slug),
+            "Upgrade to Pro",
+            billing_url,
         ),
     }
 }
@@ -154,7 +153,7 @@ pub async fn send_billing_email(
         return Ok(false);
     }
     let workspace = sqlx::query_as::<_, NoticeWorkspace>(
-        "SELECT name,slug,seat_limit,paddle_update_payment_url,cancel_at_period_end FROM workspaces WHERE id=$1",
+        "SELECT name,seat_limit,paddle_update_payment_url,cancel_at_period_end FROM workspaces WHERE id=$1",
     )
     .bind(&queued.workspace_id)
     .fetch_one(db)

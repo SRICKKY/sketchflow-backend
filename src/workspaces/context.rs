@@ -46,9 +46,9 @@ impl WorkspaceContext {
         self.workspace.is_pro()
     }
 
-    /// Members and above can create boards; on Free, only while the
-    /// workspace has fewer than three. Call inside the creating transaction
-    /// after locking the workspace row.
+    /// Members and above can create boards, on Pro only: Free workspaces
+    /// (from before every workspace was paid) are read-only. Call inside the
+    /// creating transaction after locking the workspace row.
     pub async fn check_board_creation_limit(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -62,9 +62,9 @@ impl WorkspaceContext {
             return Ok(());
         }
         if lifecycle::board_count(tx, &self.workspace.id).await? >= FREE_MAX_BOARDS {
-            return Err(AppError::upgrade_required(format!(
-                "Free workspaces include {FREE_MAX_BOARDS} boards. Upgrade to Pro for unlimited boards."
-            )));
+            return Err(AppError::upgrade_required(
+                "This workspace is read-only on the Free plan. Upgrade it to Pro to create boards.",
+            ));
         }
         Ok(())
     }

@@ -150,12 +150,22 @@ impl AppError {
         }
     }
 
-    /// 403: the board is read-only because its workspace is over the Free limit.
+    /// 403: the board is read-only because its workspace is on Free.
     pub fn board_locked() -> Self {
         AppError::Coded {
             status: 403,
             code: "BOARD_LOCKED_BY_PLAN",
-            message: "This board is read-only on the Free plan. Upgrade, or choose it as one of your three active boards.".into(),
+            message: "This board is read-only because its workspace is on the Free plan. Upgrade the workspace to Pro to edit it.".into(),
+        }
+    }
+
+    /// 409: the user isn't in any workspace yet, so there is nowhere to save
+    /// boards. The UI sends them to the free local canvas.
+    pub fn workspace_required() -> Self {
+        AppError::Coded {
+            status: 409,
+            code: "WORKSPACE_REQUIRED",
+            message: "Create a workspace to save boards to your account.".into(),
         }
     }
 }
