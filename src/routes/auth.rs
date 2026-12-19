@@ -1,5 +1,6 @@
 use axum::{
     extract::{Query, State},
+    http::header,
     response::Redirect,
     Json,
 };
@@ -513,16 +514,53 @@ pub async fn login(
     Ok(Json(AuthResponse { user: user.into() }))
 }
 
-/// Sign out and clear the session cookie.
+/// Tells the browser to drop every cookie of this site on sign-out, including
+/// any the API doesn't know by name. Browsers that ignore the header still
+/// get the explicit removals below.
+const CLEAR_SITE_COOKIES: (header::HeaderName, &str) = (
+    header::HeaderName::from_static("clear-site-data"),
+    "\"cookies\"",
+);
+
+/// Removals for the OAuth state cookies. They live under their callback
+/// paths, so the browser doesn't send them to logout and they can't be
+/// removed from the jar: expiring them at the same path replaces them.
+fn expired_oauth_state_cookies(secure: bool) -> [Cookie<'static>; 2] {
+    [
+        (GOOGLE_STATE_COOKIE, "/api/auth/google"),
+        (GITHUB_STATE_COOKIE, "/api/auth/github"),
+    ]
+    .map(|(name, path)| {
+        Cookie::build((name, ""))
+            .path(path)
+            .http_only(true)
+            .same_site(SameSite::Lax)
+            .secure(secure)
+            .max_age(CookieDuration::ZERO)
+            .build()
+    })
+}
+
+/// Sign out: clear the session cookie and any OAuth sign-in in progress.
 #[utoipa::path(
     post,
     path = "/api/auth/logout",
     tag = "auth",
     responses((status = 200, description = "Signed out", body = LogoutResponse))
 )]
-pub async fn logout(State(state): State<AppState>, cookies: Cookies) -> Json<LogoutResponse> {
+pub async fn logout(
+    State(state): State<AppState>,
+    cookies: Cookies,
+) -> (
+    [(header::HeaderName, &'static str); 1],
+    Json<LogoutResponse>,
+) {
     session::clear_session_cookie(&cookies, &state);
-    Json(LogoutResponse { success: true })
+    for cookie in expired_oauth_state_cookies(state.config.public_base_url.starts_with("https://"))
+    {
+        cookies.add(cookie);
+    }
+    ([CLEAR_SITE_COOKIES], Json(LogoutResponse { success: true }))
 }
 
 /// Get the current session, if any.
@@ -1358,6 +1396,24 @@ async fn find_or_create_oauth_user(
 #[cfg(test)]
 mod oauth_tests {
     use super::*;
+
+    #[test]
+    fn logout_expires_oauth_state_cookies_at_their_paths() {
+        let [google, github] = expired_oauth_state_cookies(true);
+        for (cookie, name, path) in [
+            (&google, GOOGLE_STATE_COOKIE, "/api/auth/google"),
+            (&github, GITHUB_STATE_COOKIE, "/api/auth/github"),
+        ] {
+            assert_eq!(cookie.name(), name);
+            assert_eq!(cookie.value(), "");
+            assert_eq!(cookie.path(), Some(path));
+            assert_eq!(cookie.max_age(), Some(CookieDuration::ZERO));
+            assert_eq!(cookie.http_only(), Some(true));
+            assert_eq!(cookie.secure(), Some(true));
+        }
+        assert_eq!(CLEAR_SITE_COOKIES.0.as_str(), "clear-site-data");
+        assert_eq!(CLEAR_SITE_COOKIES.1, "\"cookies\"");
+    }
 
     #[test]
     fn rejects_external_and_malformed_return_paths() {
