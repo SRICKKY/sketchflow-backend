@@ -1,3 +1,4 @@
+mod ai;
 mod assets;
 mod auth;
 mod authz;
@@ -271,6 +272,7 @@ async fn main() {
             get(routes::invoices::download_invoice_pdf),
         )
         .merge(openapi::swagger_ui())
+        .merge(routes::ai::router())
         .merge(routes::cache_flush::router())
         .merge(routes::dashboard::router())
         .merge(routes::editor::router())
