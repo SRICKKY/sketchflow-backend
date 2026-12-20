@@ -86,3 +86,5 @@ aws-sdk-sesv2 = { version = "=1.100.0", default-features = false, features = ["r
 # Server-side board rendering (render_board)
 resvg = { version = "0.51", default-features = false, features = ["text", "fontdb", "raster-images"] }
 ttf-parser = "0.25"
+anthropic = { version = "0.3.0", features = ["schemars"] }
+aes-gcm = "0.11.1"

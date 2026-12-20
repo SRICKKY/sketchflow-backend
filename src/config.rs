@@ -43,6 +43,10 @@ pub struct AppConfig {
     pub ses_secret_access_key: Option<String>,
     pub ses_session_token: Option<String>,
     pub ses_configuration_set: Option<String>,
+    /// Base64 of 32 random bytes: encrypts the Anthropic API keys workspaces
+    /// save for Text to diagram. Without it, keys can only be kept in the
+    /// browser.
+    pub ai_key_encryption_key: Option<String>,
 }
 
 fn env_var(key: &str, default: &str) -> String {
@@ -131,6 +135,7 @@ impl AppConfig {
             ses_secret_access_key: preferred_env("SES_SECRET_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY"),
             ses_session_token: preferred_env("SES_SESSION_TOKEN", "AWS_SESSION_TOKEN"),
             ses_configuration_set: env_option("SES_CONFIGURATION_SET"),
+            ai_key_encryption_key: env_option("AI_KEY_ENCRYPTION_KEY"),
         }
     }
 

@@ -18,6 +18,9 @@ services:
       REDIS_URL: redis://redis:6379
       JWT_SECRET: ${JWT_SECRET:-compose-local-development-only-change-before-deployment}
       JWT_SESSION_DAYS: ${JWT_SESSION_DAYS:-30}
+      # Encrypts workspace AI keys (Settings › BYOK). Without it, only keys
+      # saved in the browser work.
+      AI_KEY_ENCRYPTION_KEY: ${AI_KEY_ENCRYPTION_KEY:-}
       GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
       GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
       GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
