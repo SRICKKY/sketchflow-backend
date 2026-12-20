@@ -24,13 +24,15 @@ use super::{
     load_workspace,
     notifier::{run_billing_notifications, send_billing_email},
     onboarding::{
-        accept_invitation, display_name, handle_post_registration, preview_invitation,
+        accept_invitation, accept_pending_invitation, checkout_for_user, display_name,
+        handle_post_registration, pending_invitations_for, preview_invitation,
+        reissue_pending_invitation, resolve_active_workspace, start_workspace_checkout,
         switch_workspace,
     },
     require_feature,
     seats::invite_member,
     testing::{personal_workspace, RecordingMailer, RecordingSeatBilling},
-    BillingStatus, EmailType, Feature, PlanTier, SeatStatus,
+    BillingInterval, BillingStatus, EmailType, Feature, PlanTier, SeatStatus, WorkspaceRole,
 };
 use crate::{error::AppError, models::user::User, state::AppState};
 
@@ -176,7 +178,10 @@ async fn invited_signup_joins_three_pro_workspaces_without_a_personal_one() {
     let joined = handle_post_registration(&db, "newbie", Some(&first.token))
         .await
         .unwrap();
-    assert_eq!(joined.id, "acme");
+    assert_eq!(
+        joined.map(|workspace| workspace.id).as_deref(),
+        Some("acme")
+    );
     let owned: i64 = sqlx::query_scalar("SELECT count(*) FROM workspaces WHERE owner_id=$1")
         .bind("newbie")
         .fetch_one(&db)
@@ -361,7 +366,8 @@ async fn payment_failure_then_cancellation_downgrades_without_deleting() {
     assert_eq!(workspace.plan_tier, PlanTier::Free);
     assert_eq!(workspace.billing_status, BillingStatus::Canceled);
     assert_eq!(workspace.seat_limit, 1);
-    assert!(workspace.requires_board_selection);
+    // Free workspaces are read-only: every board locks, nothing to choose.
+    assert!(!workspace.requires_board_selection);
 
     let locks: Vec<(String, bool)> =
         sqlx::query_as("SELECT id,is_locked FROM boards WHERE workspace_id='studio' ORDER BY id")
@@ -370,8 +376,7 @@ async fn payment_failure_then_cancellation_downgrades_without_deleting() {
             .unwrap();
     assert_eq!(locks.len(), 5);
     for (id, locked) in &locks {
-        let older = id.ends_with("-1") || id.ends_with("-2");
-        assert_eq!(*locked, older, "{id}");
+        assert!(*locked, "{id}");
     }
     let seats: Vec<(String, SeatStatus)> = sqlx::query_as(
         "SELECT user_id,seat_status FROM workspace_members WHERE workspace_id='studio' ORDER BY user_id",
@@ -853,4 +858,230 @@ async fn an_annual_plan_is_refunded_once_and_ends_now() {
         Some("oli")
     );
     assert_eq!(invoice_status().await, "refunded");
+}
+
+fn first_payment(event_id: &str, event_type: &str, workspace: &str, subscription: &str) -> Value {
+    json!({
+        "event_id": event_id,
+        "event_type": event_type,
+        "occurred_at": Utc::now().to_rfc3339(),
+        "data": {
+            "id": subscription,
+            "status": if event_type == "subscription.canceled" { "canceled" } else { "active" },
+            "customer_id": "ctm_new",
+            "custom_data": { "sketchflow_workspace_id": workspace },
+            "items": [{ "quantity": 4, "price": { "billing_cycle": { "interval": "year" } } }],
+            "current_billing_period": { "ends_at": (Utc::now() + Duration::days(365)).to_rfc3339() }
+        }
+    })
+}
+
+#[tokio::test]
+#[ignore = "requires explicit loopback DASHBOARD_TEST_DATABASE_URL ending in _test"]
+async fn a_new_workspace_exists_only_after_its_payment() {
+    let db = test_db().await;
+    user(&db, "nina").await;
+
+    // A signup without an invite has no workspace: there is nowhere to save.
+    assert!(handle_post_registration(&db, "nina", None)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(matches!(
+        resolve_active_workspace(&db, "nina").await,
+        Err(AppError::Coded {
+            code: "WORKSPACE_REQUIRED",
+            ..
+        })
+    ));
+
+    // Bad input is refused before anything is saved.
+    assert!(matches!(
+        start_workspace_checkout(&db, "nina", "Studio", BillingInterval::Year, 0).await,
+        Err(AppError::BadRequest(_))
+    ));
+    let started = start_workspace_checkout(&db, "nina", "  Studio  ", BillingInterval::Year, 4)
+        .await
+        .unwrap();
+    assert_eq!(started.name, "Studio");
+    let count = |db: PgPool| async move {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM workspaces")
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
+    assert_eq!(
+        count(db.clone()).await,
+        0,
+        "nothing is created before payment"
+    );
+    assert_eq!(
+        checkout_for_user(&db, "nina", &started.checkout_id)
+            .await
+            .unwrap(),
+        (started.workspace_id.clone(), false)
+    );
+    // Someone else can't read it.
+    user(&db, "otto").await;
+    assert!(matches!(
+        checkout_for_user(&db, "otto", &started.checkout_id).await,
+        Err(AppError::NotFound(_))
+    ));
+
+    // A canceled subscription never creates the workspace.
+    handle_webhook_event(
+        &db,
+        &first_payment(
+            "evt_cancel_first",
+            "subscription.canceled",
+            &started.workspace_id,
+            "sub_new",
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(count(db.clone()).await, 0);
+
+    // Paddle confirms the payment: the workspace is created on Pro with the
+    // seats bought, owned by the buyer, and becomes their active workspace.
+    let outcome = handle_webhook_event(
+        &db,
+        &first_payment(
+            "evt_paid",
+            "subscription.activated",
+            &started.workspace_id,
+            "sub_new",
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome.workspace_id.as_deref(),
+        Some(started.workspace_id.as_str())
+    );
+    let workspace = load_workspace(&db, &started.workspace_id).await.unwrap();
+    assert!(workspace.is_pro());
+    assert_eq!(workspace.name, "Studio");
+    assert_eq!(workspace.owner_id, "nina");
+    assert_eq!(workspace.seat_limit, 4);
+    assert_eq!(workspace.billing_interval, Some(BillingInterval::Year));
+    assert!(!workspace.is_personal);
+    let role = super::require_member(&db, &started.workspace_id, "nina", WorkspaceRole::Owner)
+        .await
+        .unwrap();
+    assert_eq!(role, WorkspaceRole::Owner);
+    assert_eq!(
+        resolve_active_workspace(&db, "nina").await.unwrap().id,
+        started.workspace_id
+    );
+    assert_eq!(
+        checkout_for_user(&db, "nina", &started.checkout_id)
+            .await
+            .unwrap(),
+        (started.workspace_id.clone(), true)
+    );
+
+    // Later events for the same subscription don't create it twice.
+    handle_webhook_event(
+        &db,
+        &first_payment(
+            "evt_updated",
+            "subscription.updated",
+            &started.workspace_id,
+            "sub_new",
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(count(db.clone()).await, 1);
+    let owners: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM workspace_members WHERE workspace_id=$1 AND role='OWNER'",
+    )
+    .bind(&started.workspace_id)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(owners, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires explicit loopback DASHBOARD_TEST_DATABASE_URL ending in _test"]
+async fn a_signup_without_the_invite_link_still_takes_its_seat() {
+    let db = test_db().await;
+    let billing = RecordingSeatBilling::default();
+    user(&db, "owner").await;
+    pro_workspace(&db, "acme", "owner", 1, "MONTH").await;
+    user(&db, "newbie").await;
+    user(&db, "stranger").await;
+    let invite = invite_member(
+        &db,
+        &billing,
+        "owner",
+        "acme",
+        "newbie@test.invalid",
+        "MEMBER",
+    )
+    .await
+    .unwrap();
+
+    // Signed up from the home page: no workspace, but the invitation shows.
+    assert!(handle_post_registration(&db, "newbie", None)
+        .await
+        .unwrap()
+        .is_none());
+    let pending = pending_invitations_for(&db, "newbie").await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].workspace_name, "acme");
+    assert!(pending_invitations_for(&db, "stranger")
+        .await
+        .unwrap()
+        .is_empty());
+    let id = pending[0].id.clone();
+
+    // Someone else can't take it, and an unverified email can't either.
+    let mut tx = db.begin().await.unwrap();
+    assert!(matches!(
+        accept_pending_invitation(&mut tx, "stranger", &id).await,
+        Err(AppError::NotFound(_))
+    ));
+    tx.rollback().await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    assert!(matches!(
+        accept_pending_invitation(&mut tx, "newbie", &id).await,
+        Err(AppError::Forbidden(_))
+    ));
+    tx.rollback().await.unwrap();
+
+    // Resending gives a new link and the old one stops working.
+    let reissued = reissue_pending_invitation(&db, "newbie", &id)
+        .await
+        .unwrap();
+    assert_eq!(reissued.email, "newbie@test.invalid");
+    assert!(preview_invitation(&db, &invite.token).await.is_err());
+    assert!(preview_invitation(&db, &reissued.token).await.is_ok());
+
+    // Once the email is verified, they join on the seat already paid for.
+    sqlx::query("UPDATE users SET email_verified=now() WHERE id='newbie'")
+        .execute(&db)
+        .await
+        .unwrap();
+    let mut tx = db.begin().await.unwrap();
+    let workspace = accept_pending_invitation(&mut tx, "newbie", &id)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(workspace.id, "acme");
+    assert_eq!(
+        resolve_active_workspace(&db, "newbie").await.unwrap().id,
+        "acme"
+    );
+    assert!(pending_invitations_for(&db, "newbie")
+        .await
+        .unwrap()
+        .is_empty());
+    // The seat was billed when the invite was sent; joining adds none.
+    assert_eq!(
+        billing.quantities.lock().unwrap().clone(),
+        vec![("sub_acme".to_string(), 2)]
+    );
 }

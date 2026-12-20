@@ -453,11 +453,15 @@ fn member_role(value: &str, workspace: bool) -> AppResult<&str> {
 /// workspaces; personal features (saved templates) follow the
 /// workspace the user is working in.
 async fn is_pro(db: &PgPool, user_id: &str) -> AppResult<bool> {
-    Ok(
-        crate::workspaces::onboarding::resolve_active_workspace(db, user_id)
-            .await?
-            .is_pro(),
-    )
+    match crate::workspaces::onboarding::resolve_active_workspace(db, user_id).await {
+        Ok(workspace) => Ok(workspace.is_pro()),
+        // No workspace yet: nothing Pro to offer.
+        Err(AppError::Coded {
+            code: "WORKSPACE_REQUIRED",
+            ..
+        }) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 pub(crate) async fn workspace_role(

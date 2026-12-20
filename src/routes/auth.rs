@@ -430,9 +430,9 @@ pub async fn register(
     Ok(Json(AuthResponse { user: user.into() }))
 }
 
-/// Gives a new account its first workspace: the invited one, or a free
-/// personal one. A failure is logged rather than failing sign-up, because the
-/// dashboard creates a personal workspace on first load if none exists.
+/// Joins a new account to the workspace it was invited to, if any. Other new
+/// accounts have no workspace until they pay for one. A failure is logged
+/// rather than failing sign-up: the invite link still works afterwards.
 async fn set_up_first_workspace(state: &AppState, user_id: &str, invite_token: Option<&str>) {
     if let Err(error) =
         crate::workspaces::onboarding::handle_post_registration(&state.db, user_id, invite_token)

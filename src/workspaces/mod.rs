@@ -26,8 +26,9 @@ use sqlx::{FromRow, PgPool, Postgres};
 
 use crate::error::{AppError, AppResult};
 
-/// Boards a FREE workspace can keep editable.
-pub const FREE_MAX_BOARDS: i64 = 3;
+/// Boards a FREE workspace can keep editable: none. Every new workspace is
+/// paid, and Free ones from before stay read-only until upgraded.
+pub const FREE_MAX_BOARDS: i64 = 0;
 /// Billable seats on a FREE workspace: the owner alone.
 pub const FREE_SEAT_LIMIT: i32 = 1;
 /// How long an invitation link stays valid.

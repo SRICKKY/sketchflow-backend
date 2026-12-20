@@ -1,15 +1,15 @@
-//! Getting people into a workspace: an organic signup gets a free personal
-//! workspace; a signup from an invite link joins that workspace instead (no
-//! spare personal workspace); an existing user accepting an invite joins and
-//! switches to it.
+//! Getting people into a workspace. Every new workspace is paid: "Create
+//! workspace" saves a checkout, and the workspace is created from it once
+//! Paddle confirms the payment. A signup from an invite link joins that
+//! workspace; any other signup starts with no workspace. An existing user
+//! accepting an invite joins and switches to it.
 
 use chrono::Utc;
 use serde::Serialize;
 use sqlx::{FromRow, PgPool, Postgres, Transaction};
 
 use super::{
-    load_workspace, new_id, seats::hash_invite_token, InviteStatus, PlanTier, Workspace,
-    WorkspaceRole,
+    load_workspace, new_id, seats::hash_invite_token, InviteStatus, Workspace, WorkspaceRole,
 };
 use crate::error::{AppError, AppResult};
 
@@ -38,39 +38,6 @@ pub fn workspace_name(value: &str) -> AppResult<String> {
     Ok(name.to_string())
 }
 
-/// Creates a FREE workspace owned by `user_id`, with the owner as its one
-/// billable member, and makes it the user's active workspace.
-pub async fn insert_free_workspace(
-    tx: &mut Transaction<'_, Postgres>,
-    user_id: &str,
-    name: &str,
-    is_personal: bool,
-) -> AppResult<Workspace> {
-    let workspace_id = new_id();
-    sqlx::query(
-        "INSERT INTO workspaces(id,name,slug,created_by_id,owner_id,is_personal)
-         VALUES($1,$2,$3,$4,$4,$5)",
-    )
-    .bind(&workspace_id)
-    .bind(name)
-    .bind(slug_for(name, &workspace_id))
-    .bind(user_id)
-    .bind(is_personal)
-    .execute(&mut **tx)
-    .await?;
-    sqlx::query(
-        "INSERT INTO workspace_members(id,workspace_id,user_id,role,is_billable,seat_status)
-         VALUES($1,$2,$3,'OWNER',true,'ACTIVE')",
-    )
-    .bind(new_id())
-    .bind(&workspace_id)
-    .bind(user_id)
-    .execute(&mut **tx)
-    .await?;
-    set_last_active(tx, user_id, &workspace_id).await?;
-    load_workspace(&mut **tx, &workspace_id).await
-}
-
 async fn set_last_active(
     tx: &mut Transaction<'_, Postgres>,
     user_id: &str,
@@ -84,44 +51,123 @@ async fn set_last_active(
     Ok(())
 }
 
-async fn owns_free_workspace(tx: &mut Transaction<'_, Postgres>, user_id: &str) -> AppResult<bool> {
-    // Lock the user so two creates at once can't both pass this check.
-    sqlx::query("SELECT id FROM users WHERE id=$1 FOR UPDATE")
-        .bind(user_id)
-        .execute(&mut **tx)
-        .await?;
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM workspaces WHERE owner_id=$1 AND plan_tier=$2)",
-    )
-    .bind(user_id)
-    .bind(PlanTier::Free)
-    .fetch_one(&mut **tx)
-    .await?)
+/// A checkout started from "Create workspace": the workspace's name, plan
+/// and seats, saved until Paddle confirms the payment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartedCheckout {
+    pub checkout_id: String,
+    pub workspace_id: String,
+    pub name: String,
 }
 
-/// "+ Create workspace". A user can own one free workspace; more need the
-/// free one upgraded first.
-pub async fn create_workspace_on_demand(
+/// Saves a checkout for a new workspace. Nothing is created yet: the
+/// workspace exists only once the payment is confirmed
+/// (`provision_from_checkout`).
+pub async fn start_workspace_checkout(
     db: &PgPool,
     user_id: &str,
     name: &str,
-) -> AppResult<Workspace> {
+    interval: super::BillingInterval,
+    seats: i64,
+) -> AppResult<StartedCheckout> {
     let name = workspace_name(name)?;
-    let mut tx = db.begin().await?;
-    if owns_free_workspace(&mut tx, user_id).await? {
-        return Err(AppError::upgrade_required(
-            "You already have a free workspace. Upgrade it to Pro to create another.",
+    if !(1..=1000).contains(&seats) {
+        return Err(AppError::BadRequest(
+            "Choose between 1 and 1000 seats.".into(),
         ));
     }
-    let is_personal = !sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM workspaces WHERE owner_id=$1 AND is_personal)",
+    let checkout_id = new_id();
+    let workspace_id = new_id();
+    sqlx::query(
+        "INSERT INTO workspace_checkouts(id,user_id,workspace_id,name,billing_interval,seats)
+         VALUES($1,$2,$3,$4,$5,$6)",
     )
+    .bind(&checkout_id)
     .bind(user_id)
-    .fetch_one(&mut *tx)
+    .bind(&workspace_id)
+    .bind(&name)
+    .bind(interval)
+    .bind(seats as i32)
+    .execute(db)
     .await?;
-    let workspace = insert_free_workspace(&mut tx, user_id, &name, is_personal).await?;
-    tx.commit().await?;
-    Ok(workspace)
+    Ok(StartedCheckout {
+        checkout_id,
+        workspace_id,
+        name,
+    })
+}
+
+/// Creates the workspace a paid checkout was for, with the buyer as owner,
+/// and makes it their active workspace. Returns whether it was created now;
+/// a checkout that already became a workspace (or none at all) changes
+/// nothing, so a replayed payment event is harmless. The plan itself is
+/// applied by the subscription event that follows in the same transaction.
+pub async fn provision_from_checkout(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: &str,
+) -> AppResult<bool> {
+    let checkout: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT id,user_id,name FROM workspace_checkouts
+         WHERE workspace_id=$1 AND status='PENDING' FOR UPDATE",
+    )
+    .bind(workspace_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some((checkout_id, user_id, name)) = checkout else {
+        return Ok(false);
+    };
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workspaces WHERE id=$1)")
+        .bind(workspace_id)
+        .fetch_one(&mut **tx)
+        .await?;
+    if !exists {
+        sqlx::query(
+            "INSERT INTO workspaces(id,name,slug,created_by_id,owner_id,is_personal)
+             VALUES($1,$2,$3,$4,$4,false)",
+        )
+        .bind(workspace_id)
+        .bind(&name)
+        .bind(slug_for(&name, workspace_id))
+        .bind(&user_id)
+        .execute(&mut **tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO workspace_members(id,workspace_id,user_id,role,is_billable,seat_status)
+             VALUES($1,$2,$3,'OWNER',true,'ACTIVE')",
+        )
+        .bind(new_id())
+        .bind(workspace_id)
+        .bind(&user_id)
+        .execute(&mut **tx)
+        .await?;
+        set_last_active(tx, &user_id, workspace_id).await?;
+    }
+    sqlx::query(
+        "UPDATE workspace_checkouts SET status='COMPLETED', completed_at=now() WHERE id=$1",
+    )
+    .bind(&checkout_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(!exists)
+}
+
+/// The saved checkout `checkout_id` if it belongs to `user_id`:
+/// `(workspace id, completed)`.
+pub async fn checkout_for_user(
+    db: &PgPool,
+    user_id: &str,
+    checkout_id: &str,
+) -> AppResult<(String, bool)> {
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT workspace_id,status FROM workspace_checkouts WHERE id=$1 AND user_id=$2",
+    )
+    .bind(checkout_id)
+    .bind(user_id)
+    .fetch_optional(db)
+    .await?;
+    let (workspace_id, status) =
+        row.ok_or_else(|| AppError::NotFound("Checkout not found.".into()))?;
+    Ok((workspace_id, status == "COMPLETED"))
 }
 
 #[derive(Debug, FromRow)]
@@ -152,6 +198,145 @@ pub async fn accept_invitation(
     .fetch_optional(&mut **tx)
     .await?
     .ok_or_else(|| AppError::NotFound("This invitation link isn't valid.".into()))?;
+    join_from_invitation(tx, user_id, invitation).await
+}
+
+/// Accepts one of the user's own open invitations without its link. The
+/// invitation's email must match theirs and the address must be verified
+/// (by Google, GitHub or a password reset): without the link, nothing else
+/// shows they own that inbox.
+pub async fn accept_pending_invitation(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: &str,
+    invitation_id: &str,
+) -> AppResult<Workspace> {
+    let invitation = own_invitation(tx, user_id, invitation_id).await?;
+    let verified: bool =
+        sqlx::query_scalar("SELECT email_verified IS NOT NULL FROM users WHERE id=$1")
+            .bind(user_id)
+            .fetch_one(&mut **tx)
+            .await?;
+    if !verified {
+        return Err(AppError::Forbidden(format!(
+            "Open the invitation email sent to {} to join this workspace.",
+            invitation.email
+        )));
+    }
+    join_from_invitation(tx, user_id, invitation).await
+}
+
+/// A new link for one of the user's own open invitations, to email again.
+pub struct ReissuedInvitation {
+    pub token: String,
+    pub email: String,
+    pub role: WorkspaceRole,
+    pub workspace_id: String,
+    pub inviter_name: Option<String>,
+}
+
+/// Gives one of the user's own open invitations a new link, so it can be
+/// emailed again. The old link stops working.
+pub async fn reissue_pending_invitation(
+    db: &PgPool,
+    user_id: &str,
+    invitation_id: &str,
+) -> AppResult<ReissuedInvitation> {
+    let mut tx = db.begin().await?;
+    let invitation = own_invitation(&mut tx, user_id, invitation_id).await?;
+    if invitation.status != InviteStatus::Pending || invitation.expires_at <= Utc::now() {
+        return Err(AppError::Conflict(
+            "This invitation can't be sent again. Ask for a new one.".into(),
+        ));
+    }
+    let token = super::seats::new_invite_token();
+    sqlx::query("UPDATE workspace_invitations SET token_hash=$2 WHERE id=$1")
+        .bind(&invitation.id)
+        .bind(hash_invite_token(&token))
+        .execute(&mut *tx)
+        .await?;
+    let inviter_name: Option<String> = match &invitation.invited_by {
+        Some(id) => sqlx::query_scalar("SELECT name FROM users WHERE id=$1")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .flatten(),
+        None => None,
+    };
+    tx.commit().await?;
+    Ok(ReissuedInvitation {
+        token,
+        email: invitation.email,
+        role: invitation.role,
+        workspace_id: invitation.workspace_id,
+        inviter_name,
+    })
+}
+
+/// The invitation `invitation_id`, locked, if it was sent to the user's
+/// email. Anyone else's reads as not found.
+async fn own_invitation(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: &str,
+    invitation_id: &str,
+) -> AppResult<InvitationRow> {
+    sqlx::query_as::<_, InvitationRow>(
+        "SELECT i.id,i.workspace_id,i.email,i.role,i.status,i.expires_at,i.invited_by
+         FROM workspace_invitations i JOIN users u ON lower(u.email)=lower(i.email)
+         WHERE i.id=$1 AND u.id=$2 FOR UPDATE OF i",
+    )
+    .bind(invitation_id)
+    .bind(user_id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Invitation not found.".into()))
+}
+
+/// An open invitation sent to the user's email, shown so they can join
+/// without the link.
+#[derive(Debug, Serialize, FromRow)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingInvitation {
+    pub id: String,
+    pub workspace_name: String,
+    pub inviter_name: Option<String>,
+    pub role: WorkspaceRole,
+    pub expires_at: chrono::DateTime<Utc>,
+}
+
+/// The open invitations sent to the user's email for workspaces they aren't
+/// in yet, newest first.
+pub async fn pending_invitations_for(
+    db: &PgPool,
+    user_id: &str,
+) -> AppResult<Vec<PendingInvitation>> {
+    Ok(sqlx::query_as::<_, PendingInvitation>(
+        "SELECT i.id,
+                CASE WHEN w.is_personal
+                     THEN COALESCE(NULLIF(owner.name,''),owner.email) || '''s workspace'
+                     ELSE w.name END AS workspace_name,
+                inviter.name AS inviter_name, i.role, i.expires_at
+         FROM workspace_invitations i
+         JOIN users me ON me.id=$1 AND lower(me.email)=lower(i.email)
+         JOIN workspaces w ON w.id=i.workspace_id
+         JOIN users owner ON owner.id=w.owner_id
+         LEFT JOIN users inviter ON inviter.id=i.invited_by
+         WHERE i.status='PENDING' AND i.expires_at>now()
+           AND NOT EXISTS (SELECT 1 FROM workspace_members m
+                           WHERE m.workspace_id=i.workspace_id AND m.user_id=$1)
+         ORDER BY i.expires_at DESC, i.id",
+    )
+    .bind(user_id)
+    .fetch_all(db)
+    .await?)
+}
+
+/// Adds the user to the invitation's workspace with the invited role
+/// (taking the seat it holds), marks it accepted and switches to it.
+async fn join_from_invitation(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: &str,
+    invitation: InvitationRow,
+) -> AppResult<Workspace> {
     match invitation.status {
         InviteStatus::Pending if invitation.expires_at > Utc::now() => {}
         InviteStatus::Pending => {
@@ -228,34 +413,33 @@ pub async fn accept_invitation(
 }
 
 /// Runs right after an account is created. With a usable invite token the
-/// user joins that workspace and gets no personal one; otherwise (or if the
-/// token can't be used) they get a free personal workspace.
+/// user joins that workspace. Otherwise they have no workspace yet: every
+/// workspace is paid, so they create one (with payment) or use the free
+/// local canvas.
 pub async fn handle_post_registration(
     db: &PgPool,
     user_id: &str,
     invite_token: Option<&str>,
-) -> AppResult<Workspace> {
-    if let Some(token) = invite_token.filter(|token| !token.trim().is_empty()) {
-        let mut tx = db.begin().await?;
-        match accept_invitation(&mut tx, user_id, token).await {
-            Ok(workspace) => {
-                tx.commit().await?;
-                return Ok(workspace);
-            }
-            Err(error) => {
-                tracing::info!(
-                    subsystem = "workspaces",
-                    event = "signup_invite_not_used",
-                    error = %error,
-                    "Invite token not usable at signup; creating a personal workspace"
-                );
-            }
+) -> AppResult<Option<Workspace>> {
+    let Some(token) = invite_token.filter(|token| !token.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let mut tx = db.begin().await?;
+    match accept_invitation(&mut tx, user_id, token).await {
+        Ok(workspace) => {
+            tx.commit().await?;
+            Ok(Some(workspace))
+        }
+        Err(error) => {
+            tracing::info!(
+                subsystem = "workspaces",
+                event = "signup_invite_not_used",
+                error = %error,
+                "Invite token not usable at signup"
+            );
+            Ok(None)
         }
     }
-    let mut tx = db.begin().await?;
-    let workspace = insert_free_workspace(&mut tx, user_id, "Personal", true).await?;
-    tx.commit().await?;
-    Ok(workspace)
 }
 
 /// What an invite link shows before it is accepted.
@@ -307,7 +491,7 @@ pub async fn display_name(db: &PgPool, workspace_id: &str) -> AppResult<String> 
 
 /// The workspace a request acts in when it doesn't name one: the user's last
 /// active workspace if they still have an active seat there, else their
-/// first such workspace, else a new free personal workspace.
+/// first such workspace. A user with none gets `WORKSPACE_REQUIRED`.
 pub async fn resolve_active_workspace(db: &PgPool, user_id: &str) -> AppResult<Workspace> {
     let candidate: Option<String> = sqlx::query_scalar(
         "SELECT m.workspace_id FROM workspace_members m JOIN users u ON u.id=m.user_id
@@ -318,25 +502,10 @@ pub async fn resolve_active_workspace(db: &PgPool, user_id: &str) -> AppResult<W
     .bind(user_id)
     .fetch_optional(db)
     .await?;
-    if let Some(workspace_id) = candidate {
-        return load_workspace(db, &workspace_id).await;
+    match candidate {
+        Some(workspace_id) => load_workspace(db, &workspace_id).await,
+        None => Err(AppError::workspace_required()),
     }
-    let mut tx = db.begin().await?;
-    if owns_free_workspace(&mut tx, user_id).await? {
-        // Owns a workspace but has no active seat anywhere; can't happen for
-        // owners, whose seat is never suspended. Fall through to their own.
-        let id: String = sqlx::query_scalar(
-            "SELECT id FROM workspaces WHERE owner_id=$1 ORDER BY created_at LIMIT 1",
-        )
-        .bind(user_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        return load_workspace(db, &id).await;
-    }
-    let workspace = insert_free_workspace(&mut tx, user_id, "Personal", true).await?;
-    tx.commit().await?;
-    Ok(workspace)
 }
 
 /// Switches the user's active workspace.

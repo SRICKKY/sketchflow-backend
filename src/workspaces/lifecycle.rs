@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use sqlx::{Postgres, Transaction};
 
 use super::{BillingInterval, BillingStatus, FREE_MAX_BOARDS, FREE_SEAT_LIMIT};
-use crate::error::{AppError, AppResult};
+use crate::error::AppResult;
 
 type Tx<'a> = Transaction<'a, Postgres>;
 
@@ -66,7 +66,7 @@ pub struct Downgrade {
 }
 
 /// Stage 2: the subscription ended. The workspace becomes FREE without
-/// deleting anything: boards past the free three turn read-only, and every
+/// deleting anything: every board turns read-only, and every
 /// billable member except the owner (and every pending billable invitation)
 /// is suspended, so the team comes back as it was on re-subscribing.
 pub async fn downgrade_to_free(tx: &mut Tx<'_>, workspace_id: &str) -> AppResult<Downgrade> {
@@ -74,12 +74,11 @@ pub async fn downgrade_to_free(tx: &mut Tx<'_>, workspace_id: &str) -> AppResult
     sqlx::query(
         "UPDATE workspaces SET plan_tier='FREE', billing_status='CANCELED', seat_limit=$2,
             cancel_at_period_end=false, paddle_update_payment_url=NULL,
-            requires_board_selection=$3, updated_at=now()
+            requires_board_selection=false, updated_at=now()
          WHERE id=$1",
     )
     .bind(workspace_id)
     .bind(FREE_SEAT_LIMIT)
-    .bind(locked_boards > 0)
     .execute(&mut **tx)
     .await?;
     let suspended_members = sqlx::query(
@@ -202,49 +201,6 @@ pub async fn mark_past_due(
     )
     .bind(workspace_id)
     .bind(update_payment_url)
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
-}
-
-/// The owner or an admin picks up to three boards to keep editable on Free;
-/// every other board in the workspace becomes read-only.
-pub async fn select_active_boards(
-    tx: &mut Tx<'_>,
-    workspace_id: &str,
-    board_ids: &[String],
-) -> AppResult<()> {
-    let mut unique = board_ids.to_vec();
-    unique.sort();
-    unique.dedup();
-    if unique.is_empty() || unique.len() as i64 > FREE_MAX_BOARDS {
-        return Err(AppError::BadRequest(format!(
-            "Choose between 1 and {FREE_MAX_BOARDS} boards to keep editable."
-        )));
-    }
-    let found: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM boards WHERE workspace_id=$1 AND deleted_at IS NULL AND id=ANY($2)",
-    )
-    .bind(workspace_id)
-    .bind(&unique)
-    .fetch_one(&mut **tx)
-    .await?;
-    if found != unique.len() as i64 {
-        return Err(AppError::BadRequest(
-            "Choose boards from this workspace.".into(),
-        ));
-    }
-    sqlx::query(
-        "UPDATE boards SET is_locked = NOT (id = ANY($2)) WHERE workspace_id=$1 AND deleted_at IS NULL",
-    )
-    .bind(workspace_id)
-    .bind(&unique)
-    .execute(&mut **tx)
-    .await?;
-    sqlx::query(
-        "UPDATE workspaces SET requires_board_selection=false, updated_at=now() WHERE id=$1",
-    )
-    .bind(workspace_id)
     .execute(&mut **tx)
     .await?;
     Ok(())

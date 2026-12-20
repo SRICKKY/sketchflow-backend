@@ -354,6 +354,23 @@ pub async fn record_workspace_invoice(
     .fetch_optional(db)
     .await?;
     let Some((owner, workspace_id, workspace_name)) = workspace else {
+        // The first payment for a new workspace can arrive before the
+        // subscription event that creates it. Refuse for now so Paddle
+        // sends it again once the workspace exists.
+        if let Some(id) = workspace_id {
+            let pending: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM workspace_checkouts
+                 WHERE workspace_id=$1 AND status='PENDING')",
+            )
+            .bind(id)
+            .fetch_one(db)
+            .await?;
+            if pending {
+                return Err(AppError::ServiceUnavailable(
+                    "The workspace for this payment isn't created yet.".into(),
+                ));
+            }
+        }
         return Ok(None);
     };
     let amount_minor = transaction
@@ -1202,6 +1219,24 @@ pub async fn handle_webhook_event(db: &PgPool, event: &Value) -> AppResult<Webho
 
     let subscription = parse_subscription(&data)
         .ok_or_else(|| AppError::BadRequest("Paddle subscription payload is invalid.".into()))?;
+    // A first payment for a new workspace: create the workspace from its
+    // saved checkout, so the plan below applies to it. A canceled
+    // subscription never creates one.
+    if event_type != "subscription.canceled" && subscription.status != BillingStatus::Canceled {
+        if let Some(id) = data
+            .pointer("/custom_data/sketchflow_workspace_id")
+            .and_then(Value::as_str)
+        {
+            if super::onboarding::provision_from_checkout(&mut tx, id).await? {
+                tracing::info!(
+                    subsystem = "billing",
+                    event = "workspace_provisioned_after_payment",
+                    workspace_id = id,
+                    "Created a paid workspace from its checkout"
+                );
+            }
+        }
+    }
     let Some(workspace_id) =
         find_workspace(&mut tx, &data, Some(&subscription.subscription_id)).await?
     else {
