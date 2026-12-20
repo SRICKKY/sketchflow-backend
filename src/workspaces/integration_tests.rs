@@ -24,8 +24,10 @@ use super::{
     load_workspace,
     notifier::{run_billing_notifications, send_billing_email},
     onboarding::{
-        accept_invitation, checkout_for_user, display_name, handle_post_registration,
-        preview_invitation, resolve_active_workspace, start_workspace_checkout, switch_workspace,
+        accept_invitation, accept_pending_invitation, checkout_for_user, display_name,
+        handle_post_registration, pending_invitations_for, preview_invitation,
+        reissue_pending_invitation, resolve_active_workspace, start_workspace_checkout,
+        switch_workspace,
     },
     require_feature,
     seats::invite_member,
@@ -1000,4 +1002,86 @@ async fn a_new_workspace_exists_only_after_its_payment() {
     .await
     .unwrap();
     assert_eq!(owners, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires explicit loopback DASHBOARD_TEST_DATABASE_URL ending in _test"]
+async fn a_signup_without_the_invite_link_still_takes_its_seat() {
+    let db = test_db().await;
+    let billing = RecordingSeatBilling::default();
+    user(&db, "owner").await;
+    pro_workspace(&db, "acme", "owner", 1, "MONTH").await;
+    user(&db, "newbie").await;
+    user(&db, "stranger").await;
+    let invite = invite_member(
+        &db,
+        &billing,
+        "owner",
+        "acme",
+        "newbie@test.invalid",
+        "MEMBER",
+    )
+    .await
+    .unwrap();
+
+    // Signed up from the home page: no workspace, but the invitation shows.
+    assert!(handle_post_registration(&db, "newbie", None)
+        .await
+        .unwrap()
+        .is_none());
+    let pending = pending_invitations_for(&db, "newbie").await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].workspace_name, "acme");
+    assert!(pending_invitations_for(&db, "stranger")
+        .await
+        .unwrap()
+        .is_empty());
+    let id = pending[0].id.clone();
+
+    // Someone else can't take it, and an unverified email can't either.
+    let mut tx = db.begin().await.unwrap();
+    assert!(matches!(
+        accept_pending_invitation(&mut tx, "stranger", &id).await,
+        Err(AppError::NotFound(_))
+    ));
+    tx.rollback().await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    assert!(matches!(
+        accept_pending_invitation(&mut tx, "newbie", &id).await,
+        Err(AppError::Forbidden(_))
+    ));
+    tx.rollback().await.unwrap();
+
+    // Resending gives a new link and the old one stops working.
+    let reissued = reissue_pending_invitation(&db, "newbie", &id)
+        .await
+        .unwrap();
+    assert_eq!(reissued.email, "newbie@test.invalid");
+    assert!(preview_invitation(&db, &invite.token).await.is_err());
+    assert!(preview_invitation(&db, &reissued.token).await.is_ok());
+
+    // Once the email is verified, they join on the seat already paid for.
+    sqlx::query("UPDATE users SET email_verified=now() WHERE id='newbie'")
+        .execute(&db)
+        .await
+        .unwrap();
+    let mut tx = db.begin().await.unwrap();
+    let workspace = accept_pending_invitation(&mut tx, "newbie", &id)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(workspace.id, "acme");
+    assert_eq!(
+        resolve_active_workspace(&db, "newbie").await.unwrap().id,
+        "acme"
+    );
+    assert!(pending_invitations_for(&db, "newbie")
+        .await
+        .unwrap()
+        .is_empty());
+    // The seat was billed when the invite was sent; joining adds none.
+    assert_eq!(
+        billing.quantities.lock().unwrap().clone(),
+        vec![("sub_acme".to_string(), 2)]
+    );
 }

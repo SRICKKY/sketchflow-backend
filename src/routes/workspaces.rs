@@ -89,6 +89,15 @@ pub fn router() -> Router<AppState> {
         .route("/api/workspaces/{id}/billing/resume", post(resume))
         .route("/api/invitations/{token}", get(preview_invitation))
         .route("/api/invitations/{token}/accept", post(accept_invitation))
+        .route("/api/me/invitations", get(my_invitations))
+        .route(
+            "/api/me/invitations/{invitation_id}/accept",
+            post(accept_my_invitation),
+        )
+        .route(
+            "/api/me/invitations/{invitation_id}/resend",
+            post(resend_my_invitation),
+        )
 }
 
 /// One workspace as the switcher shows it.
@@ -685,6 +694,66 @@ async fn accept_invitation(
     tx.commit().await?;
     crate::routes::dashboard::invalidate_dashboard_counts_cache(&state.cache, &user.id).await;
     Ok(Json(workspace))
+}
+
+/// The open invitations sent to the signed-in user's email, so someone who
+/// signed up without the invite link can still take their seat.
+async fn my_invitations(
+    State(state): State<AppState>,
+    cookies: Cookies,
+) -> AppResult<Json<Vec<onboarding::PendingInvitation>>> {
+    let user = session::require_current_user(&cookies, &state).await?;
+    Ok(Json(
+        onboarding::pending_invitations_for(&state.db, &user.id).await?,
+    ))
+}
+
+async fn accept_my_invitation(
+    State(state): State<AppState>,
+    cookies: Cookies,
+    Path(invitation_id): Path<String>,
+) -> AppResult<Json<Workspace>> {
+    let user = session::require_current_user(&cookies, &state).await?;
+    let mut tx = state.db.begin().await?;
+    let workspace =
+        onboarding::accept_pending_invitation(&mut tx, &user.id, &invitation_id).await?;
+    tx.commit().await?;
+    crate::routes::dashboard::invalidate_dashboard_counts_cache(&state.cache, &user.id).await;
+    Ok(Json(workspace))
+}
+
+/// Emails one of the user's own invitations to them again with a new link:
+/// how someone whose email isn't verified joins without the original email.
+async fn resend_my_invitation(
+    State(state): State<AppState>,
+    cookies: Cookies,
+    Path(invitation_id): Path<String>,
+) -> AppResult<Json<Value>> {
+    let user = session::require_current_user(&cookies, &state).await?;
+    let reissued =
+        onboarding::reissue_pending_invitation(&state.db, &user.id, &invitation_id).await?;
+    let url = invite_url(&state, &reissued.token);
+    let workspace_name = onboarding::display_name(&state.db, &reissued.workspace_id).await?;
+    let message = email::workspace_invitation(
+        &reissued.email,
+        reissued.inviter_name.as_deref(),
+        &workspace_name,
+        reissued.role.as_str(),
+        &url,
+        INVITE_TTL_DAYS,
+    );
+    let mailer = state.mailer.clone();
+    tokio::spawn(async move {
+        if let Err(error) = mailer.send(message).await {
+            tracing::error!(
+                subsystem = "workspaces",
+                event = "invitation_email_failed",
+                error = ?error,
+                "Invitation email could not be sent again"
+            );
+        }
+    });
+    Ok(Json(json!({ "sent": true })))
 }
 
 #[derive(Deserialize)]

@@ -198,6 +198,145 @@ pub async fn accept_invitation(
     .fetch_optional(&mut **tx)
     .await?
     .ok_or_else(|| AppError::NotFound("This invitation link isn't valid.".into()))?;
+    join_from_invitation(tx, user_id, invitation).await
+}
+
+/// Accepts one of the user's own open invitations without its link. The
+/// invitation's email must match theirs and the address must be verified
+/// (by Google, GitHub or a password reset): without the link, nothing else
+/// shows they own that inbox.
+pub async fn accept_pending_invitation(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: &str,
+    invitation_id: &str,
+) -> AppResult<Workspace> {
+    let invitation = own_invitation(tx, user_id, invitation_id).await?;
+    let verified: bool =
+        sqlx::query_scalar("SELECT email_verified IS NOT NULL FROM users WHERE id=$1")
+            .bind(user_id)
+            .fetch_one(&mut **tx)
+            .await?;
+    if !verified {
+        return Err(AppError::Forbidden(format!(
+            "Open the invitation email sent to {} to join this workspace.",
+            invitation.email
+        )));
+    }
+    join_from_invitation(tx, user_id, invitation).await
+}
+
+/// A new link for one of the user's own open invitations, to email again.
+pub struct ReissuedInvitation {
+    pub token: String,
+    pub email: String,
+    pub role: WorkspaceRole,
+    pub workspace_id: String,
+    pub inviter_name: Option<String>,
+}
+
+/// Gives one of the user's own open invitations a new link, so it can be
+/// emailed again. The old link stops working.
+pub async fn reissue_pending_invitation(
+    db: &PgPool,
+    user_id: &str,
+    invitation_id: &str,
+) -> AppResult<ReissuedInvitation> {
+    let mut tx = db.begin().await?;
+    let invitation = own_invitation(&mut tx, user_id, invitation_id).await?;
+    if invitation.status != InviteStatus::Pending || invitation.expires_at <= Utc::now() {
+        return Err(AppError::Conflict(
+            "This invitation can't be sent again. Ask for a new one.".into(),
+        ));
+    }
+    let token = super::seats::new_invite_token();
+    sqlx::query("UPDATE workspace_invitations SET token_hash=$2 WHERE id=$1")
+        .bind(&invitation.id)
+        .bind(hash_invite_token(&token))
+        .execute(&mut *tx)
+        .await?;
+    let inviter_name: Option<String> = match &invitation.invited_by {
+        Some(id) => sqlx::query_scalar("SELECT name FROM users WHERE id=$1")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .flatten(),
+        None => None,
+    };
+    tx.commit().await?;
+    Ok(ReissuedInvitation {
+        token,
+        email: invitation.email,
+        role: invitation.role,
+        workspace_id: invitation.workspace_id,
+        inviter_name,
+    })
+}
+
+/// The invitation `invitation_id`, locked, if it was sent to the user's
+/// email. Anyone else's reads as not found.
+async fn own_invitation(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: &str,
+    invitation_id: &str,
+) -> AppResult<InvitationRow> {
+    sqlx::query_as::<_, InvitationRow>(
+        "SELECT i.id,i.workspace_id,i.email,i.role,i.status,i.expires_at,i.invited_by
+         FROM workspace_invitations i JOIN users u ON lower(u.email)=lower(i.email)
+         WHERE i.id=$1 AND u.id=$2 FOR UPDATE OF i",
+    )
+    .bind(invitation_id)
+    .bind(user_id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Invitation not found.".into()))
+}
+
+/// An open invitation sent to the user's email, shown so they can join
+/// without the link.
+#[derive(Debug, Serialize, FromRow)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingInvitation {
+    pub id: String,
+    pub workspace_name: String,
+    pub inviter_name: Option<String>,
+    pub role: WorkspaceRole,
+    pub expires_at: chrono::DateTime<Utc>,
+}
+
+/// The open invitations sent to the user's email for workspaces they aren't
+/// in yet, newest first.
+pub async fn pending_invitations_for(
+    db: &PgPool,
+    user_id: &str,
+) -> AppResult<Vec<PendingInvitation>> {
+    Ok(sqlx::query_as::<_, PendingInvitation>(
+        "SELECT i.id,
+                CASE WHEN w.is_personal
+                     THEN COALESCE(NULLIF(owner.name,''),owner.email) || '''s workspace'
+                     ELSE w.name END AS workspace_name,
+                inviter.name AS inviter_name, i.role, i.expires_at
+         FROM workspace_invitations i
+         JOIN users me ON me.id=$1 AND lower(me.email)=lower(i.email)
+         JOIN workspaces w ON w.id=i.workspace_id
+         JOIN users owner ON owner.id=w.owner_id
+         LEFT JOIN users inviter ON inviter.id=i.invited_by
+         WHERE i.status='PENDING' AND i.expires_at>now()
+           AND NOT EXISTS (SELECT 1 FROM workspace_members m
+                           WHERE m.workspace_id=i.workspace_id AND m.user_id=$1)
+         ORDER BY i.expires_at DESC, i.id",
+    )
+    .bind(user_id)
+    .fetch_all(db)
+    .await?)
+}
+
+/// Adds the user to the invitation's workspace with the invited role
+/// (taking the seat it holds), marks it accepted and switches to it.
+async fn join_from_invitation(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: &str,
+    invitation: InvitationRow,
+) -> AppResult<Workspace> {
     match invitation.status {
         InviteStatus::Pending if invitation.expires_at > Utc::now() => {}
         InviteStatus::Pending => {
