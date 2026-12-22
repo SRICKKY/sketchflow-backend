@@ -1,10 +1,11 @@
 # Manual EC2 deployment from `main`
 
-This is the current production deployment process for
-`backend.sketchflow.online`. A successful push to `main` starts the
-**Build Linux release** GitHub Actions workflow and uploads an artifact. It does
-not deploy to EC2 automatically; deployment automation through AWS OIDC/SSM is
-deferred. The artifact is retained by GitHub for 14 days.
+Merges to `main` normally deploy on their own; see
+[`ec2-systemd-deployment.md`](./ec2-systemd-deployment.md). Use this procedure
+when that isn't set up yet or isn't working.
+
+A successful push to `main` starts the **Build Linux release** GitHub Actions
+workflow, which uploads the binary as an artifact kept for 14 days.
 
 The steps below assume the existing Ubuntu x86_64 EC2 instance, systemd service,
 Nginx reverse proxy, and production environment file are already configured.
@@ -140,6 +141,3 @@ change that may be destructive or incompatible.
   backend.
 - Retain the previous release until the new one has been verified. Do not
   remove old release directories as part of the deployment itself.
-- The OIDC/SSM setup in
-  [`ec2-systemd-deployment.md`](./ec2-systemd-deployment.md) describes a future
-  automated deployment path; it is not required for this manual procedure.

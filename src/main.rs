@@ -95,20 +95,21 @@ async fn main() {
             panic!("failed to connect to database");
         });
 
-    sqlx::migrate!("./migrations")
-        .run(&pool)
-        .await
-        .unwrap_or_else(|error| {
-            tracing::error!(
-                service = "sketchflow-api",
-                environment = request_logging::app_environment(),
-                subsystem = "database",
-                event = "migration_failed",
-                error = %error,
-                "Database migration failed"
-            );
-            panic!("failed to run database migrations");
-        });
+    let mut migrator = sqlx::migrate!("./migrations");
+    // Start even if a newer release has already migrated the database, so a
+    // failed deployment can go back to this one.
+    migrator.set_ignore_missing(true);
+    migrator.run(&pool).await.unwrap_or_else(|error| {
+        tracing::error!(
+            service = "sketchflow-api",
+            environment = request_logging::app_environment(),
+            subsystem = "database",
+            event = "migration_failed",
+            error = %error,
+            "Database migration failed"
+        );
+        panic!("failed to run database migrations");
+    });
 
     let collaboration = match config.redis_url.as_deref() {
         Some(redis_url) => routes::collaboration::CollaborationHub::with_redis(redis_url)

@@ -21,7 +21,8 @@ cargo clippy
 - Migrations in `migrations/` are embedded with `sqlx::migrate!` and run automatically at startup. Add a new numbered file (`0016_*.sql`); never edit an applied one.
 - DB-backed integration tests are `#[ignore]` and need an explicit loopback Postgres whose database name ends in `_test`: set `DASHBOARD_TEST_DATABASE_URL` (dashboard, editor, auth tests) or `NOTIFICATION_TEST_DATABASE_URL`, then run `cargo test -- --ignored`. Each test creates a throwaway schema.
 - `docker compose down --volumes` deletes the local DB and uploads. Don't run it unless asked.
-- CI (`.github/workflows/build-linux.yml`) runs only `cargo build --release --locked` on PRs and on `main`. It does not run tests or clippy, so run them locally.
+- CI (`.github/workflows/build-linux.yml`) runs `cargo build --release --locked` and the unit tests on PRs and on `main`. It does not run clippy or the `#[ignore]`d DB tests, so run them locally.
+- **Merging to `main` deploys to production** (once set up; see `docs/ec2-systemd-deployment.md`). Migrations must work with the previous release too, because a failed deploy goes back to it. Add new env vars to the server before merging code that needs them.
 
 ## Layout
 
