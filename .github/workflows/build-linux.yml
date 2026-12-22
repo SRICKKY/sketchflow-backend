@@ -1,5 +1,7 @@
 name: Build Linux release
 
+# Builds and tests every pull request. On main it also deploys to production,
+# once the repository variables in docs/ec2-systemd-deployment.md are set.
 on:
   workflow_dispatch:
   pull_request:
@@ -8,9 +10,17 @@ on:
   push:
     branches:
       - main
+    paths-ignore:
+      - "**.md"
 
 permissions:
   contents: read
+
+# One run at a time on main, so an older commit can't be deployed after a newer
+# one. A newer pull request push replaces the run before it.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
@@ -23,8 +33,15 @@ jobs:
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@v2
+
       - name: Build release executable
         run: cargo build --release --locked
+
+      # In release mode, to reuse the dependencies just built.
+      - name: Run unit tests
+        run: cargo test --release --locked
 
       - name: Upload executable
         uses: actions/upload-artifact@v4
@@ -33,3 +50,38 @@ jobs:
           path: target/release/sketchflow-backend
           if-no-files-found: error
           retention-days: 14
+
+  deploy:
+    name: Deploy to production
+    needs: build
+    if: github.ref == 'refs/heads/main' && vars.AWS_DEPLOY_ROLE_ARN != ''
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      DEPLOY_BUCKET: ${{ vars.DEPLOY_BUCKET }}
+      EC2_INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Download executable
+        uses: actions/download-artifact@v4
+        with:
+          name: sketchflow-backend-linux-x86_64
+          path: artifact
+
+      - name: Sign in to AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Install on the server
+        run: deploy/deploy.sh artifact/sketchflow-backend "git-${GITHUB_SHA::12}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+      - name: Check the public address
+        run: curl --fail --silent --show-error --retry 5 --retry-delay 3 --retry-all-errors https://backend.sketchflow.online/health
