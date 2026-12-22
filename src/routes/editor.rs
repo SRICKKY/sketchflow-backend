@@ -887,6 +887,14 @@ async fn create_comment(
     )
     .await?;
     tx.commit().await?;
+    collaboration::broadcast_comments_changed(
+        &state.collaboration,
+        &row.1,
+        &user.id,
+        &row.0,
+        "created",
+    )
+    .await;
     let mut comment = comment_from_row(row, access.role, &user.id, HashMap::new());
     comment.mentions = mention_users;
     Ok(Json(comment))
@@ -1003,6 +1011,14 @@ async fn update_comment(
     .map(|(id, name, image)| MentionUser { id, name, image })
     .collect();
     tx.commit().await?;
+    collaboration::broadcast_comments_changed(
+        &state.collaboration,
+        &board_id,
+        &user.id,
+        &comment_id,
+        "updated",
+    )
+    .await;
     let mut comment = comment_from_row(row, access.role, &user.id, HashMap::new());
     comment.mentions = mentions;
     Ok(Json(comment))
@@ -1185,9 +1201,17 @@ async fn delete_comment(
         ));
     }
     sqlx::query("DELETE FROM board_comments WHERE id = $1")
-        .bind(comment_id)
+        .bind(&comment_id)
         .execute(&state.db)
         .await?;
+    collaboration::broadcast_comments_changed(
+        &state.collaboration,
+        &board_id,
+        &user.id,
+        &comment_id,
+        "deleted",
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1288,6 +1312,14 @@ async fn toggle_reaction(
             .collect(),
     );
     tx.commit().await?;
+    collaboration::broadcast_comments_changed(
+        &state.collaboration,
+        &board_id,
+        &user.id,
+        &comment_id,
+        "reacted",
+    )
+    .await;
     Ok(summary)
 }
 
