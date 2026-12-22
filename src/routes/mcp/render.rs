@@ -431,12 +431,15 @@ fn rough_passes(element: &Value) -> Option<Vec<Vec<rough::Point>>> {
             let roundness = element["roundness"].as_str().unwrap_or("round");
             rough::rounded_rect(x, y, w, h, corner_radius(w, h, roundness))
         }
-        "ellipse" => rough::ellipse(
-            x + w / 2.0,
-            y + h / 2.0,
-            (w / 2.0).max(0.5),
-            (h / 2.0).max(0.5),
-        ),
+        "ellipse" => match ellipse_arc(element) {
+            Some((start, end)) => rough::polygon(&ellipse_wedge(element, start, end)),
+            None => rough::ellipse(
+                x + w / 2.0,
+                y + h / 2.0,
+                (w / 2.0).max(0.5),
+                (h / 2.0).max(0.5),
+            ),
+        },
         "diamond" => rough::polygon(&[
             (x + w / 2.0, y),
             (x + w, y + h / 2.0),
@@ -474,9 +477,55 @@ fn rough_shape(element: &Value, passes: &[Vec<rough::Point>], pattern_id: &str) 
         .collect()
 }
 
+/// An ellipse's arc in radians, clockwise from 3 o'clock, or `None` for a
+/// whole ellipse. The editor's `ellipseArc`.
+fn ellipse_arc(element: &Value) -> Option<(f64, f64)> {
+    let sweep = element.get("sweepAngle")?.as_f64()?;
+    if !sweep.is_finite() || sweep >= 360.0 {
+        return None;
+    }
+    let start = element
+        .get("startAngle")
+        .and_then(Value::as_f64)
+        .filter(|n| n.is_finite())
+        .unwrap_or(0.0)
+        .to_radians();
+    Some((start, start + sweep.max(1.0).to_radians()))
+}
+
+/// The corners of an ellipse's pie slice: its centre, then along the arc.
+fn ellipse_wedge(element: &Value, start: f64, end: f64) -> Vec<(f64, f64)> {
+    let (x, y) = (number(element, "x"), number(element, "y"));
+    let (w, h) = (number(element, "width"), number(element, "height"));
+    let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+    let (rx, ry) = ((w / 2.0).abs(), (h / 2.0).abs());
+    let count = (((end - start).abs() / std::f64::consts::TAU) * 96.0)
+        .ceil()
+        .max(4.0) as usize;
+    let mut points = vec![(cx, cy)];
+    for i in 0..=count {
+        let angle = start + (end - start) * i as f64 / count as f64;
+        points.push((cx + angle.cos() * rx, cy + angle.sin() * ry));
+    }
+    points
+}
+
 fn ellipse(element: &Value, pattern_id: &str) -> String {
     let (x, y) = (number(element, "x"), number(element, "y"));
     let (w, h) = (number(element, "width"), number(element, "height"));
+    if let Some((start, end)) = ellipse_arc(element) {
+        let path = ellipse_wedge(element, start, end)
+            .iter()
+            .enumerate()
+            .map(|(i, (px, py))| format!("{}{px} {py}", if i == 0 { "M" } else { " L" }))
+            .collect::<String>();
+        return format!(
+            r#"<path d="{path} Z" fill="{}" {}{}/>"#,
+            fill(element, pattern_id),
+            stroke(element),
+            rotate(element)
+        );
+    }
     format!(
         r#"<ellipse cx="{}" cy="{}" rx="{}" ry="{}" fill="{}" {}{}/>"#,
         x + w / 2.0,
@@ -1408,6 +1457,29 @@ mod tests {
             (32.0 - view.bounds.y) as u32,
         );
         assert_eq!(centre, [0x19, 0x71, 0xc2, 255]);
+    }
+
+    #[test]
+    fn draws_an_ellipse_arc_as_a_pie_slice() {
+        let whole = shape("e", "ellipse", 0.0, 0.0, 100.0, 100.0);
+        assert!(ellipse(&whole, "p").starts_with("<ellipse"));
+        let mut slice = whole.clone();
+        slice["startAngle"] = json!(0);
+        slice["sweepAngle"] = json!(90);
+        let svg = ellipse(&slice, "p");
+        // Centre, out along a quarter turn clockwise (down on screen), back.
+        assert!(svg.starts_with(r#"<path d="M50 50 L100 50"#), "{svg}");
+        assert!(svg.contains(" Z\""));
+        assert_eq!(
+            ellipse_arc(&slice).map(|(s, e)| e - s),
+            Some(90f64.to_radians())
+        );
+        slice["sweepAngle"] = json!(360);
+        assert!(ellipse_arc(&slice).is_none());
+        // Rough slices follow the same wedge.
+        slice["sweepAngle"] = json!(90);
+        slice["roughness"] = json!(1);
+        assert!(rough_passes(&slice).is_some());
     }
 
     #[test]

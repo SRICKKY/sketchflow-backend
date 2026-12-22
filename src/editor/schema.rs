@@ -375,7 +375,18 @@ pub fn element_with_svg_limit(value: &Value, path: &str, svg_element_max: usize)
 
     match element_type.as_str() {
         "rectangle" => fill_partition(&mut obj)?,
-        "ellipse" | "diamond" => {}
+        "ellipse" => {
+            // An arc (pie slice): where it starts and how far it reaches, in
+            // degrees. Missing sweep draws the whole ellipse.
+            obj.number("startAngle", false, |_| true, "")?;
+            obj.number(
+                "sweepAngle",
+                false,
+                |n| (1.0..=360.0).contains(&n),
+                "must be between 1 and 360",
+            )?;
+        }
+        "diamond" => {}
         "line" => {
             obj.points("points", 2)?;
             obj.nested("startBinding", false, true, binding)?;
@@ -775,6 +786,22 @@ mod tests {
     }
 
     #[test]
+    fn keeps_ellipse_arc_angles() {
+        let parsed = element(
+            &with("ellipse", json!({"startAngle": 180, "sweepAngle": 100})),
+            "el",
+        )
+        .unwrap();
+        assert_eq!(parsed["startAngle"], 180);
+        assert_eq!(parsed["sweepAngle"], 100);
+        let whole = element(&base("ellipse"), "el").unwrap();
+        assert!(whole.get("sweepAngle").is_none());
+        // Only ellipses have an arc.
+        let diamond = element(&with("diamond", json!({"sweepAngle": 90})), "el").unwrap();
+        assert!(diamond.get("sweepAngle").is_none());
+    }
+
+    #[test]
     fn rejects_invalid_elements() {
         let mut missing_group = base("ellipse");
         missing_group.as_object_mut().unwrap().remove("groupId");
@@ -784,6 +811,9 @@ mod tests {
             with("ellipse", json!({"roundness": null})),
             with("ellipse", json!({"frameId": ""})),
             with("ellipse", json!({"fillStyle": "zigzag"})),
+            with("ellipse", json!({"sweepAngle": 0})),
+            with("ellipse", json!({"sweepAngle": 400})),
+            with("ellipse", json!({"startAngle": "north"})),
             with("line", json!({"points":[{"x":0,"y":0}]})),
             with(
                 "arrow",
