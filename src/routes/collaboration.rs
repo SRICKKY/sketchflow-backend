@@ -635,6 +635,12 @@ enum ServerMessage {
     Error { message: String },
     /// Indicates that the client must fetch a fresh snapshot before continuing.
     ResyncRequired,
+    /// Tells clients that a board comment thread changed so they refetch comments.
+    CommentsChanged {
+        actor_id: String,
+        comment_id: String,
+        action: String,
+    },
 }
 
 /// REST response body containing a consistent board snapshot and its revision.
@@ -1691,6 +1697,31 @@ pub async fn broadcast_editor_operation(
     }
 }
 
+/// Tells every live client on a board that its comments changed.
+///
+/// The event carries no comment content: comment payloads are viewer-specific
+/// (edit rights, unread state), so clients refetch the list themselves.
+pub async fn broadcast_comments_changed(
+    hub: &CollaborationHub,
+    board_id: &str,
+    actor_id: &str,
+    comment_id: &str,
+    action: &str,
+) {
+    let room = hub.room(board_id).await;
+    publish_message(
+        hub,
+        board_id,
+        &room,
+        &ServerMessage::CommentsChanged {
+            actor_id: actor_id.to_owned(),
+            comment_id: comment_id.to_owned(),
+            action: action.to_owned(),
+        },
+    )
+    .await;
+}
+
 /// Serializes and sends one protocol-versioned message to a WebSocket.
 async fn send_message(socket: &mut WebSocket, message: &ServerMessage) -> Result<(), axum::Error> {
     let json = serialize_server_message(message);
@@ -1902,6 +1933,21 @@ mod tests {
         let envelope: Value = serde_json::from_str(&message).unwrap();
         assert_eq!(envelope["type"], "pong");
         assert_eq!(envelope["protocolVersion"], PROTOCOL_VERSION);
+    }
+
+    #[test]
+    fn serializes_comments_changed_for_every_viewer() {
+        let message = serialize_server_message(&ServerMessage::CommentsChanged {
+            actor_id: "maya".into(),
+            comment_id: "comment-1".into(),
+            action: "created".into(),
+        });
+        let envelope: Value = serde_json::from_str(&message).unwrap();
+        assert_eq!(envelope["type"], "comments_changed");
+        assert_eq!(envelope["actorId"], "maya");
+        assert_eq!(envelope["commentId"], "comment-1");
+        assert_eq!(envelope["action"], "created");
+        assert!(message_is_for_user(&envelope, "sam"));
     }
 
     #[test]
