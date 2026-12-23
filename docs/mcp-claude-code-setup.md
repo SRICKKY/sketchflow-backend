@@ -112,6 +112,7 @@ its own for up to 30 days. After that, run **Authenticate** again.
 | `create_frame` | Adds a named frame that groups the elements inside it |
 | `group_elements` | Groups elements so they select and move together, such as a box and its label |
 | `ungroup_elements` | Dissolves groups |
+| `apply_operations` | Runs many drawing operations in one atomic write, including `entity` for data-modelling entities (a title and a list of fields) |
 | `add_image` | Places a PNG, JPEG, GIF or WebP image from a public URL or from a local file Claude reads |
 | `get_presentation` | Reads the board's slides, in order, with their settings |
 | `set_presentation` | Adds, reorders, edits and removes slides, and sets auto-play and animation |
@@ -125,6 +126,25 @@ A slide is a rectangle on the board: presenting it shows whatever is drawn
 inside it. To build a deck, ask Claude to draw each slide's content and then
 add a slide over it, for example: "Make a 5-slide deck about our Q1 roadmap
 on this board, with speaker notes."
+
+For a data model, ask for entities, for example: "Draw the data model for
+our shop: Customer, Order, OrderItem and Product with their fields, joined by
+1..n arrows." Claude draws each one with the `entity` operation of
+`apply_operations`:
+
+```json
+{"op": "entity", "ref": "customer", "x": 0, "y": 0, "title": "Customer",
+ "fields": ["id: uuid PK", "email: text UNIQUE", "created_at: timestamptz"],
+ "style": {"strokeColor": "#047857", "backgroundColor": "#ecfdf5"}}
+```
+
+An entity is a box with a bold title, a divider and one `- field` row per
+field, grouped so it moves as one. It's built the same way as an entity drawn
+in the editor, so you can rename it or add fields by double-clicking. The box
+widens to fit its longest row (up to 480) and grows taller to fit every field;
+`w` and `h` set a larger size (at least 200 x 160). Its `ref` names the box, so
+a `connector` op can join two entities. The result returns `elementId` (the
+box) with `titleId`, `dividerId`, `fieldsId` and `groupId`.
 
 Claude reads the board before every change. If someone else edits the board
 at the same moment, Claude gets a conflict instead of overwriting their work.
