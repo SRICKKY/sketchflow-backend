@@ -74,6 +74,9 @@ pub(super) enum Operation {
     Shape(ShapeOp),
     /// A text box.
     Text(TextOp),
+    /// A data-modelling entity: a box with a bold title, a divider and a
+    /// list of fields, grouped so it moves as one.
+    Entity(EntityOp),
     /// A library icon (see search_icons), optionally with a label underneath.
     Icon(IconOp),
     /// A line or arrow, optionally attached to elements at either end.
@@ -100,6 +103,7 @@ impl Operation {
         match self {
             Self::Shape(_) => "shape",
             Self::Text(_) => "text",
+            Self::Entity(_) => "entity",
             Self::Icon(_) => "icon",
             Self::Connector(_) => "connector",
             Self::Freehand(_) => "freehand",
@@ -116,6 +120,7 @@ impl Operation {
         match self {
             Self::Shape(op) => op.reference.as_deref(),
             Self::Text(op) => op.reference.as_deref(),
+            Self::Entity(op) => op.reference.as_deref(),
             Self::Icon(op) => op.reference.as_deref(),
             Self::Connector(op) => op.reference.as_deref(),
             Self::Freehand(op) => op.reference.as_deref(),
@@ -338,6 +343,57 @@ pub(super) struct TextOp {
     #[schemars(description = "left (default), center or right.")]
     pub text_align: Option<TextAlign>,
     #[schemars(description = "Stroke color is the text color.")]
+    pub style: Option<ElementStyle>,
+}
+
+/// Layout of an entity, matching the UI's `entityBox.ts` so the canvas
+/// recognises it (a rectangle, a line and two free texts in one group).
+const ENTITY_MIN_WIDTH: f64 = 200.0;
+const ENTITY_MAX_AUTO_WIDTH: f64 = 480.0;
+const ENTITY_MIN_HEIGHT: f64 = 160.0;
+const ENTITY_HEADER: f64 = 48.0;
+const ENTITY_PADDING: f64 = 16.0;
+const ENTITY_BOTTOM_PADDING: f64 = ENTITY_PADDING / 2.0;
+const ENTITY_MAX_FIELDS: usize = 200;
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct EntityOp {
+    #[serde(rename = "ref")]
+    #[schemars(
+        description = "Name for the entity, unique in this batch. It names the entity's box, so connectors can attach to it."
+    )]
+    pub reference: Option<String>,
+    #[schemars(description = "Left edge in canvas world coordinates.")]
+    pub x: f64,
+    #[schemars(description = "Top edge in canvas world coordinates.")]
+    pub y: f64,
+    #[schemars(description = "Entity name shown bold in the title row, such as \"User\".")]
+    pub title: String,
+    #[schemars(
+        description = "One string per field, top to bottom, such as \"id: uuid PK\" or \"email: text\". Each becomes a \"- \" row. Default [\"id\"]."
+    )]
+    pub fields: Option<Vec<String>>,
+    #[serde(default, alias = "w", deserialize_with = "lenient_f64")]
+    #[schemars(
+        description = "Width (alias w), at least 200. Omit to fit the longest row (up to 480; longer rows wrap)."
+    )]
+    pub width: Option<f64>,
+    #[serde(default, alias = "h", deserialize_with = "lenient_f64")]
+    #[schemars(
+        description = "Height (alias h), at least 160. The box grows anyway when the fields need more room."
+    )]
+    pub height: Option<f64>,
+    #[schemars(description = "Font size of the title and fields (8-200). Default 20.")]
+    #[serde(default, deserialize_with = "lenient_f64")]
+    pub font_size: Option<f64>,
+    #[schemars(
+        description = "sans (default), serif, mono, sketch (handwritten), display or script."
+    )]
+    pub font_family: Option<FontFamily>,
+    #[schemars(
+        description = "Style of the box. Its stroke colour is also the colour of the text and the divider."
+    )]
     pub style: Option<ElementStyle>,
 }
 
@@ -680,6 +736,7 @@ impl<'a> Planner<'a> {
         match op {
             Operation::Shape(op) => self.shape(op),
             Operation::Text(op) => self.text(op),
+            Operation::Entity(op) => self.entity(op),
             Operation::Icon(op) => self.icon(op),
             Operation::Connector(op) => self.connector(op),
             Operation::Freehand(op) => self.freehand(op),
@@ -841,6 +898,173 @@ impl<'a> Planner<'a> {
         fit_text_box(&mut element);
         self.place(element);
         Ok(json!({ "elementId": id }))
+    }
+
+    fn entity(&mut self, op: EntityOp) -> AppResult<Value> {
+        validate_coordinate(op.x)?;
+        validate_coordinate(op.y)?;
+        let title = op.title.trim();
+        if title.is_empty() || title.chars().count() > 200 || title.contains('\n') {
+            return Err(AppError::BadRequest(
+                "An entity's title must be one line of 1 to 200 characters.".into(),
+            ));
+        }
+        let fields = op.fields.unwrap_or_else(|| vec!["id".into()]);
+        if fields.len() > ENTITY_MAX_FIELDS {
+            return Err(AppError::BadRequest(format!(
+                "An entity can have at most {ENTITY_MAX_FIELDS} fields."
+            )));
+        }
+        let mut rows = Vec::with_capacity(fields.len());
+        for field in &fields {
+            let field = field.trim();
+            let field = field.strip_prefix('-').map_or(field, str::trim_start);
+            if field.is_empty() || field.chars().count() > 500 || field.contains('\n') {
+                return Err(AppError::BadRequest(
+                    "Each entity field must be one line of 1 to 500 characters.".into(),
+                ));
+            }
+            rows.push(format!("- {field}"));
+        }
+        let fields_text = if rows.is_empty() {
+            "-".to_owned()
+        } else {
+            rows.join("\n")
+        };
+        if let Some(width) = op.width {
+            if !width.is_finite() || width < ENTITY_MIN_WIDTH {
+                return Err(AppError::BadRequest(format!(
+                    "An entity must be at least {ENTITY_MIN_WIDTH} wide."
+                )));
+            }
+        }
+        if let Some(height) = op.height {
+            if !height.is_finite() || height < ENTITY_MIN_HEIGHT {
+                return Err(AppError::BadRequest(format!(
+                    "An entity must be at least {ENTITY_MIN_HEIGHT} tall."
+                )));
+            }
+        }
+        let font = |weight: &str, align: &str, text: &str, width: f64| -> AppResult<_> {
+            let mut element = base_element("text", 0.0, 0.0, width, 26.0, 0);
+            element.insert("text".into(), json!(text));
+            element.insert("fontSize".into(), json!(20));
+            element.insert("fontFamily".into(), json!("sans"));
+            element.insert("fontWeight".into(), json!(weight));
+            element.insert("fontStyle".into(), json!("normal"));
+            element.insert("textAlign".into(), json!(align));
+            element.insert("verticalAlign".into(), json!("top"));
+            element.insert("autoResize".into(), json!(false));
+            TextFont {
+                font_size: op.font_size,
+                font_family: op.font_family,
+                ..TextFont::default()
+            }
+            .apply(&mut element)?;
+            Ok(element)
+        };
+
+        // Width: as given, or wide enough for the longest row.
+        let width = match op.width {
+            Some(width) => width,
+            None => {
+                let mut widest = 0.0_f64;
+                for (weight, text) in [("bold", title), ("normal", fields_text.as_str())] {
+                    let mut probe = font(weight, "left", text, 0.0)?;
+                    probe.insert("autoResize".into(), json!(true));
+                    fit_text_box(&mut probe);
+                    widest = widest.max(probe["width"].as_f64().unwrap_or(0.0));
+                }
+                (widest + ENTITY_PADDING * 2.0 + 4.0)
+                    .ceil()
+                    .clamp(ENTITY_MIN_WIDTH, ENTITY_MAX_AUTO_WIDTH)
+            }
+        };
+        let inner = width - ENTITY_PADDING * 2.0;
+
+        let mut heading = font("bold", "center", title, inner)?;
+        let line_height = heading["fontSize"].as_f64().unwrap_or(20.0) * 1.3;
+        let mut fields = font("normal", "left", &fields_text, inner)?;
+        fit_text_box(&mut fields);
+        let fields_needed = fields["height"].as_f64().unwrap_or(line_height);
+        // The field list fills the body; the box grows to fit every row.
+        let height = op
+            .height
+            .unwrap_or(ENTITY_MIN_HEIGHT)
+            .max(ENTITY_HEADER + ENTITY_BOTTOM_PADDING + fields_needed + ENTITY_BOTTOM_PADDING)
+            .ceil();
+        validate_geometry(op.x, op.y, width, height)?;
+
+        let group_id = self.next_group_id();
+        let z = self.take_z();
+        let mut entity_box = base_element("rectangle", op.x, op.y, width, height, z);
+        let box_id = self.identify(&mut entity_box);
+        apply_style(&mut entity_box, op.style);
+        entity_box.insert("groupId".into(), json!(group_id));
+        let stroke = entity_box["strokeColor"].clone();
+        let stroke_width = entity_box["strokeWidth"].clone();
+        let roughness = entity_box["roughness"].clone();
+        let opacity = entity_box["opacity"].clone();
+        let part = |planner: &mut Self, element: &mut Map<String, Value>, x: f64, y: f64| {
+            element.insert("x".into(), json!(x));
+            element.insert("y".into(), json!(y));
+            element.insert("zIndex".into(), json!(planner.take_z()));
+            element.insert("strokeColor".into(), stroke.clone());
+            element.insert("opacity".into(), opacity.clone());
+            element.insert("groupId".into(), json!(group_id));
+            planner.identify(element)
+        };
+
+        heading.insert("height".into(), json!(line_height));
+        let title_id = part(
+            self,
+            &mut heading,
+            op.x + ENTITY_PADDING,
+            op.y + (ENTITY_HEADER - line_height) / 2.0,
+        );
+
+        let mut divider = base_element("line", 0.0, 0.0, width, 0.0, 0);
+        divider.insert(
+            "points".into(),
+            json!([{"x": 0, "y": 0}, {"x": width, "y": 0}]),
+        );
+        divider.insert("startBinding".into(), Value::Null);
+        divider.insert("endBinding".into(), Value::Null);
+        divider.insert("strokeWidth".into(), stroke_width);
+        divider.insert("roughness".into(), roughness);
+        let divider_id = part(self, &mut divider, op.x, op.y + ENTITY_HEADER);
+
+        fields.insert(
+            "height".into(),
+            json!(height - ENTITY_HEADER - ENTITY_PADDING),
+        );
+        let fields_id = part(
+            self,
+            &mut fields,
+            op.x + ENTITY_PADDING,
+            op.y + ENTITY_HEADER + ENTITY_BOTTOM_PADDING,
+        );
+
+        for element in [entity_box, heading, divider, fields] {
+            self.place(element);
+        }
+        Ok(json!({
+            "elementId": box_id,
+            "titleId": title_id,
+            "dividerId": divider_id,
+            "fieldsId": fields_id,
+            "groupId": group_id,
+        }))
+    }
+
+    /// A fresh group ID. The first keeps the single-tool ID, so retries match.
+    fn next_group_id(&mut self) -> String {
+        let group_id = match self.groups_made {
+            0 => groups::group_id(self.operation_id),
+            n => groups::group_id(&format!("{}:{n}", self.operation_id)),
+        };
+        self.groups_made += 1;
+        group_id
     }
 
     fn icon(&mut self, op: IconOp) -> AppResult<Value> {
@@ -1238,12 +1462,7 @@ impl<'a> Planner<'a> {
                 "These elements already form one group.".into(),
             ));
         }
-        // The first group keeps the single-tool ID, so retries match.
-        let group_id = match self.groups_made {
-            0 => groups::group_id(self.operation_id),
-            n => groups::group_id(&format!("{}:{n}", self.operation_id)),
-        };
-        self.groups_made += 1;
+        let group_id = self.next_group_id();
         for element in groups::set_group(&self.board, &members, Some(&group_id)) {
             self.upsert(element);
         }
@@ -2023,5 +2242,103 @@ mod tests {
         assert!(unknown.is_err());
         let bad_kind = serde_json::from_value::<Vec<Operation>>(json!([{"op": "circle"}]));
         assert!(bad_kind.is_err());
+    }
+
+    fn entity_members<'a>(plan: &'a Plan, group: &str) -> Vec<&'a Value> {
+        plan.upserts
+            .iter()
+            .filter(|e| e["groupId"].as_str() == Some(group))
+            .collect()
+    }
+
+    #[test]
+    fn entities_are_the_four_grouped_parts_the_canvas_recognises() {
+        let plan = plan(
+            vec![],
+            json!([{"op": "entity", "ref": "user", "x": 100, "y": 50, "title": "User",
+                    "fields": ["id: uuid PK", "- email: text", "created_at"],
+                    "style": {"strokeColor": "#1971c2", "backgroundColor": "#e7f5ff"}}]),
+        )
+        .unwrap();
+        let result = &plan.results[0];
+        let group = result["groupId"].as_str().unwrap();
+        assert_eq!(plan.refs["user"], result["elementId"].as_str().unwrap());
+        let members = entity_members(&plan, group);
+        assert_eq!(members.len(), 4);
+        assert_eq!(plan.upserts.len(), 4);
+
+        let entity_box = upserted(&plan, result["elementId"].as_str().unwrap());
+        let title = upserted(&plan, result["titleId"].as_str().unwrap());
+        let divider = upserted(&plan, result["dividerId"].as_str().unwrap());
+        let fields = upserted(&plan, result["fieldsId"].as_str().unwrap());
+        assert_eq!(entity_box["type"], "rectangle");
+        assert_eq!(entity_box["backgroundColor"], "#e7f5ff");
+        assert_eq!(title["type"], "text");
+        assert_eq!(title["fontWeight"], "bold");
+        assert_eq!(title["textAlign"], "center");
+        assert_eq!(title["strokeColor"], "#1971c2");
+        assert!(title.get("containerId").is_none());
+        assert_eq!(divider["type"], "line");
+        assert_eq!(divider["y"], json!(98.0));
+        assert_eq!(divider["width"], entity_box["width"]);
+        assert_eq!(divider["points"][1]["x"], entity_box["width"]);
+        assert_eq!(fields["text"], "- id: uuid PK\n- email: text\n- created_at");
+        assert_eq!(fields["autoResize"], false);
+        // The title sits above the divider and the fields below it, which is
+        // how the canvas tells them apart.
+        assert!(title["y"].as_f64().unwrap() < 98.0);
+        assert!(fields["y"].as_f64().unwrap() >= 98.0);
+        assert_eq!(fields["x"], json!(116.0));
+        assert_eq!(
+            fields["width"].as_f64().unwrap(),
+            entity_box["width"].as_f64().unwrap() - 32.0
+        );
+        // Every part passes the editor's schema.
+        for member in members {
+            crate::editor::schema::element(member, "element").unwrap();
+        }
+    }
+
+    #[test]
+    fn entities_grow_to_fit_their_fields_and_connectors_attach_to_the_box() {
+        let fields: Vec<String> = (0..12).map(|i| format!("field_{i}: text")).collect();
+        let plan = plan(
+            vec![],
+            json!([
+                {"op": "entity", "ref": "a", "x": 0, "y": 0, "title": "Order", "fields": fields},
+                {"op": "entity", "ref": "b", "x": 600, "y": 0, "title": "Customer", "w": 260, "h": 200},
+                {"op": "connector", "from": "a", "to": "b", "label": "1..n"}
+            ]),
+        )
+        .unwrap();
+        let a = upserted(&plan, &plan.refs["a"]);
+        let fields = upserted(&plan, plan.results[0]["fieldsId"].as_str().unwrap());
+        let height = a["height"].as_f64().unwrap();
+        assert!(height > 160.0, "{height}");
+        let bottom = fields["y"].as_f64().unwrap() + fields["height"].as_f64().unwrap();
+        assert!(bottom + 8.0 <= height + 0.5);
+        let b = upserted(&plan, &plan.refs["b"]);
+        assert_eq!(b["width"], json!(260.0));
+        assert_eq!(b["height"], json!(200.0));
+        let b_fields = upserted(&plan, plan.results[1]["fieldsId"].as_str().unwrap());
+        assert_eq!(b_fields["text"], "- id");
+        // Two entities in one batch get different groups.
+        assert_ne!(plan.results[0]["groupId"], plan.results[1]["groupId"]);
+        let arrow = plan.upserts.iter().find(|e| e["type"] == "arrow").unwrap();
+        assert_eq!(arrow["startBinding"]["elementId"], plan.refs["a"].as_str());
+        assert_eq!(arrow["endBinding"]["elementId"], plan.refs["b"].as_str());
+    }
+
+    #[test]
+    fn entities_reject_bad_titles_fields_and_sizes() {
+        for op in [
+            json!({"op": "entity", "x": 0, "y": 0, "title": "  "}),
+            json!({"op": "entity", "x": 0, "y": 0, "title": "A\nB"}),
+            json!({"op": "entity", "x": 0, "y": 0, "title": "A", "fields": [""]}),
+            json!({"op": "entity", "x": 0, "y": 0, "title": "A", "w": 120}),
+            json!({"op": "entity", "x": 0, "y": 0, "title": "A", "h": 100}),
+        ] {
+            assert!(plan(vec![], json!([op])).is_err(), "{op}");
+        }
     }
 }
