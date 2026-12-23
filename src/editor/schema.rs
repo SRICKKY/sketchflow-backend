@@ -7,6 +7,10 @@ use serde_json::{Map, Value};
 use crate::error::AppError;
 
 pub const EMBED_URL_MAX: usize = 2048;
+/// Longest element `link`: a web address or `#element=<id>`.
+pub const ELEMENT_LINK_MAX: usize = 2048;
+/// An internal link to another element on the same board.
+pub const ELEMENT_LINK_PREFIX: &str = "#element=";
 const MERMAID_SOURCE_MAX: usize = 200_000;
 /// Limits for an icon's library details (`IconRef` in the UI).
 pub const ICON_ID_MAX: usize = 120;
@@ -237,6 +241,50 @@ fn fill_partition(obj: &mut Obj<'_>) -> Check<()> {
     obj.nested("fillClip", false, false, fill_clip)
 }
 
+/// The element id an internal link (`#element=<id>`) points at.
+pub fn linked_element_id(link: &str) -> Option<&str> {
+    link.strip_prefix(ELEMENT_LINK_PREFIX)
+        .filter(|id| !id.is_empty() && !id.chars().any(char::is_whitespace))
+}
+
+/// Whether `link` is something the editor may open: an http(s) or mailto
+/// address, or a link to an element. Anything else (`javascript:`, `data:`)
+/// could run code when clicked, so it is refused.
+fn is_allowed_link(link: &str) -> bool {
+    if link.starts_with('#') {
+        return linked_element_id(link).is_some();
+    }
+    url::Url::parse(link).is_ok_and(|url| match url.scheme() {
+        "http" | "https" => url.host().is_some(),
+        "mailto" => true,
+        _ => false,
+    })
+}
+
+/// Optional, nullable `link`: where clicking the element's link badge goes.
+fn element_link(obj: &mut Obj<'_>) -> Check<()> {
+    match obj.field("link", false)? {
+        None => Ok(()),
+        Some(Value::Null) => {
+            obj.out.insert("link".into(), Value::Null);
+            Ok(())
+        }
+        Some(value) => {
+            let link = value
+                .as_str()
+                .ok_or_else(|| format!("{} must be a string", obj.at("link")))?;
+            if js_len(link) > ELEMENT_LINK_MAX || !is_allowed_link(link) {
+                return Err(format!(
+                    "{} must be a web address or a link to an element",
+                    obj.at("link")
+                ));
+            }
+            obj.out.insert("link".into(), value.clone());
+            Ok(())
+        }
+    }
+}
+
 fn is_note_date(value: &str) -> bool {
     let bytes = value.as_bytes();
     bytes.len() == 10
@@ -372,6 +420,7 @@ pub fn element_with_svg_limit(value: &Value, path: &str, svg_element_max: usize)
     obj.nullable_string("frameId", false, 1)?;
     obj.finite("zIndex")?;
     obj.boolean("locked", true)?;
+    element_link(&mut obj)?;
 
     match element_type.as_str() {
         "rectangle" => fill_partition(&mut obj)?,
@@ -783,6 +832,48 @@ mod tests {
         let parsed = element(&value, "el").unwrap();
         assert!(parsed.get("evil").is_none());
         assert!(parsed["points"][0].get("pressure").is_none());
+    }
+
+    #[test]
+    fn keeps_element_links() {
+        for link in [
+            "https://example.com/a?b=1#c",
+            "http://localhost:3000/x",
+            "mailto:team@example.com",
+            "#element=abc123",
+        ] {
+            let parsed = element(&with("rectangle", json!({ "link": link })), "el").unwrap();
+            assert_eq!(parsed["link"], link);
+        }
+        let cleared = element(&with("text", json!({"link": null, "text": "x", "fontSize": 20, "fontFamily": "sans", "fontWeight": "normal", "fontStyle": "normal", "textAlign": "left"})), "el").unwrap();
+        assert!(cleared["link"].is_null());
+        assert!(element(&base("diamond"), "el")
+            .unwrap()
+            .get("link")
+            .is_none());
+    }
+
+    #[test]
+    fn refuses_links_that_could_run_code() {
+        for link in [
+            "javascript:alert(1)",
+            "JAVASCRIPT:alert(1)",
+            "data:text/html,<script>",
+            "vbscript:x",
+            "file:///etc/passwd",
+            "#element=",
+            "#element=a b",
+            "#somewhere",
+            "example.com",
+            "https://",
+            "",
+        ] {
+            let error = element(&with("rectangle", json!({ "link": link })), "el").unwrap_err();
+            assert!(error.contains("link"), "{link}: {error}");
+        }
+        let long = format!("https://example.com/{}", "a".repeat(ELEMENT_LINK_MAX));
+        assert!(element(&with("rectangle", json!({ "link": long })), "el").is_err());
+        assert!(element(&with("rectangle", json!({ "link": 5 })), "el").is_err());
     }
 
     #[test]
