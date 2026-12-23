@@ -122,8 +122,17 @@ fn starter_elements_remint_ids_and_keep_bindings() {
         json!({"id":"arrow","type":"arrow","groupId":"group","startBinding":{"elementId":"shape"}}),
         json!({"id":"frame","type":"frame"}),
         json!({"id":"label","type":"text","containerId":"shape"}),
+        json!({"id":"note","type":"note","link":"#element=shape"}),
+        json!({"id":"web","type":"note","link":"https://example.com"}),
+        json!({"id":"elsewhere","type":"note","link":"#element=missing"}),
     ])
     .unwrap();
+    assert_eq!(
+        result[4]["link"],
+        json!(format!("#element={}", result[0]["id"].as_str().unwrap()))
+    );
+    assert_eq!(result[5]["link"], "https://example.com");
+    assert_eq!(result[6]["link"], "#element=missing");
     assert_eq!(result[0]["groupId"], result[1]["groupId"]);
     assert_eq!(result[1]["startBinding"]["elementId"], result[0]["id"]);
     assert_eq!(result[3]["containerId"], result[0]["id"]);

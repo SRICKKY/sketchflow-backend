@@ -787,6 +787,22 @@ fn remint_elements(elements: Vec<Value>) -> AppResult<Vec<Value>> {
             let new_id = ids.get(old).cloned();
             object.insert("containerId".into(), json!(new_id));
         }
+        // A link to another copied element points at its copy.
+        if let Some(target) = object
+            .get("link")
+            .and_then(Value::as_str)
+            .and_then(crate::editor::schema::linked_element_id)
+        {
+            if let Some(new_id) = ids.get(target) {
+                object.insert(
+                    "link".into(),
+                    json!(format!(
+                        "{}{new_id}",
+                        crate::editor::schema::ELEMENT_LINK_PREFIX
+                    )),
+                );
+            }
+        }
         if object.get("type").and_then(Value::as_str).is_none() {
             return Err(AppError::BadRequest("Invalid element type.".into()));
         }
