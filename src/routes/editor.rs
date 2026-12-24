@@ -134,9 +134,9 @@ struct BoardDetail {
     presentation: Option<Value>,
     members: Vec<BoardMember>,
     owner_is_pro: bool,
-    /// Whether the editor should open the live connection: the workspace is
-    /// on Pro, someone else is in the workspace, or the board is shared. A
-    /// Free board only its owner can open needs no live updates.
+    /// Whether the editor should open the live connection: the board is
+    /// shared with someone, or someone else is an active workspace member. A
+    /// board only its owner can open needs no live updates, whatever the plan.
     live_collaboration: bool,
     /// Read-only because the workspace went back to Free and this board isn't
     /// one of the ones kept editable.
@@ -245,7 +245,8 @@ async fn board_detail(
     };
     snapshot.commit().await?;
     let owner_is_pro = store::board_is_pro(&state.db, &board_id).await?;
-    let live_collaboration = owner_is_pro || shared_workspace || members.len() > 1;
+    // `members` starts with the owner, so more than one means someone was invited.
+    let live_collaboration = shared_workspace || members.len() > 1;
     Ok(Json(BoardDetail {
         id: row.0,
         name: row.1,
