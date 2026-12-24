@@ -166,12 +166,14 @@ pub struct Workspace {
     pub paddle_update_payment_url: Option<String>,
     pub current_period_end: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
+    /// Email people when they're @mentioned in a comment. Off by default.
+    pub mention_emails: bool,
 }
 
 pub const WORKSPACE_COLUMNS: &str = "w.id,w.name,w.slug,w.owner_id,w.is_personal,w.plan_tier,\
     w.billing_interval,w.billing_status,w.cancel_at_period_end,w.seat_limit,\
     w.requires_board_selection,w.paddle_subscription_id,w.paddle_customer_id,\
-    w.paddle_update_payment_url,w.current_period_end,w.created_at";
+    w.paddle_update_payment_url,w.current_period_end,w.created_at,w.mention_emails";
 
 impl Workspace {
     pub fn is_pro(&self) -> bool {

@@ -22,7 +22,9 @@ use crate::{
     error::{AppError, AppResult},
 };
 
-pub use templates::{billing_notice, password_reset, welcome, workspace_invitation};
+pub use templates::{
+    billing_notice, comment_mention, password_reset, welcome, workspace_invitation,
+};
 
 static SES_CLIENT: OnceCell<Client> = OnceCell::const_new();
 

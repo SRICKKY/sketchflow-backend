@@ -1085,3 +1085,139 @@ async fn a_signup_without_the_invite_link_still_takes_its_seat() {
         vec![("sub_acme".to_string(), 2)]
     );
 }
+
+/// Sends `body` to `path` with `method` as `user_id` through the workspace routes.
+async fn send_json(
+    state: &AppState,
+    user_id: &str,
+    method: &str,
+    path: &str,
+    body: Value,
+) -> (u16, Value) {
+    use tower::ServiceExt;
+    let app = crate::routes::workspaces::router()
+        .layer(tower_cookies::CookieManagerLayer::new())
+        .with_state(state.clone());
+    let token = crate::auth::jwt::issue_token(user_id, &state.config.jwt_secret, 1).unwrap();
+    let response = app
+        .oneshot(
+            axum::http::Request::builder()
+                .method(method)
+                .uri(path)
+                .header("cookie", format!("sketchflow_session={token}"))
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+}
+
+#[tokio::test]
+#[ignore = "requires explicit loopback DASHBOARD_TEST_DATABASE_URL ending in _test"]
+async fn mention_emails_are_off_until_an_admin_turns_them_on_with_someone_to_mention() {
+    let db = test_db().await;
+    for id in ["own", "mem"] {
+        user(&db, id).await;
+    }
+    pro_workspace(&db, "team", "own", 2, "MONTH").await;
+    boards(&db, "team", "own", 1).await;
+    let mailer = RecordingMailer::default();
+    let state = state(&db, &RecordingSeatBilling::default(), &mailer);
+    let settings = "/api/workspaces/team/settings";
+    let mention = |recipients: &[&str]| crate::routes::editor::MentionEmails {
+        board_id: "team-board-1".into(),
+        board_name: "Board 1".into(),
+        comment_id: "c1".into(),
+        comment: "@mem can you check this?".into(),
+        actor_id: "own".into(),
+        actor_name: Some("Own".into()),
+        recipient_ids: recipients.iter().map(|id| id.to_string()).collect(),
+    };
+
+    // Off by default: a mention sends no email.
+    let (_, detail) = get_json(&state, "own", "/api/workspaces/team").await;
+    assert_eq!(detail["workspace"]["mentionEmails"], false);
+    crate::routes::editor::queue_mention_emails(&state, mention(&["mem"]))
+        .await
+        .unwrap();
+    assert!(mailer.sent.lock().unwrap().is_empty());
+
+    // Alone in the workspace, the owner can't turn it on.
+    let (status, body) = send_json(
+        &state,
+        "own",
+        "PATCH",
+        settings,
+        json!({ "mentionEmails": true }),
+    )
+    .await;
+    assert_eq!(status, 409);
+    assert_eq!(
+        body["error"],
+        "Invite someone to this workspace before turning on mention emails."
+    );
+
+    // With a member, only an owner or admin can.
+    add_member(&db, "team", "mem", "MEMBER").await;
+    let (status, _) = send_json(
+        &state,
+        "mem",
+        "PATCH",
+        settings,
+        json!({ "mentionEmails": true }),
+    )
+    .await;
+    assert_eq!(status, 403);
+    let (status, body) = send_json(
+        &state,
+        "own",
+        "PATCH",
+        settings,
+        json!({ "mentionEmails": true }),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(body["mentionEmails"], true);
+
+    // Now the person mentioned gets an email; the author mentioning
+    // themselves doesn't.
+    crate::routes::editor::queue_mention_emails(&state, mention(&["mem", "own"]))
+        .await
+        .unwrap();
+    {
+        let sent = mailer.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].to, "mem@test.invalid");
+        assert_eq!(sent[0].subject, "Own mentioned you on Board 1");
+        assert!(sent[0].text.contains("/board/team-board-1?comment=c1"));
+        assert!(sent[0].text.contains("@mem can you check this?"));
+    }
+
+    // Turning it off always works, and stops the emails.
+    let (status, body) = send_json(
+        &state,
+        "own",
+        "PATCH",
+        settings,
+        json!({ "mentionEmails": false }),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(body["mentionEmails"], false);
+    crate::routes::editor::queue_mention_emails(&state, mention(&["mem"]))
+        .await
+        .unwrap();
+    assert_eq!(mailer.sent.lock().unwrap().len(), 1);
+
+    // Unknown or empty changes are refused.
+    let (status, _) = send_json(&state, "own", "PATCH", settings, json!({ "other": true })).await;
+    assert_eq!(status, 400);
+    let (status, _) = send_json(&state, "own", "PATCH", settings, json!({})).await;
+    assert_eq!(status, 400);
+}

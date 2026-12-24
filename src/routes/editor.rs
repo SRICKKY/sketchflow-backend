@@ -710,6 +710,105 @@ type CommentRow = (
 
 const MAX_MENTIONS: usize = 20;
 
+/// People newly @mentioned in a saved comment, for the mention email.
+pub(crate) struct MentionEmails {
+    pub board_id: String,
+    pub board_name: String,
+    pub comment_id: String,
+    pub comment: String,
+    pub actor_id: String,
+    pub actor_name: Option<String>,
+    pub recipient_ids: Vec<String>,
+}
+
+/// Emails the people a comment newly mentions, when the board's workspace has
+/// mention emails turned on (off by default). It runs after the comment is
+/// saved and never fails the request: problems are logged.
+fn send_mention_emails(state: &AppState, mention: MentionEmails) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        if let Err(error) = queue_mention_emails(&state, mention).await {
+            tracing::warn!(
+                subsystem = "email",
+                event = "mention_emails_failed",
+                error = ?error,
+                "Mention emails could not be prepared"
+            );
+        }
+    });
+}
+
+/// Who gets a mention email: everyone mentioned except the author, and no one
+/// unless the workspace turned the emails on.
+fn mention_email_recipients(enabled: bool, actor_id: &str, mentioned: &[String]) -> Vec<String> {
+    if !enabled {
+        return Vec::new();
+    }
+    mentioned
+        .iter()
+        .filter(|id| id.as_str() != actor_id)
+        .cloned()
+        .collect()
+}
+
+pub(crate) async fn queue_mention_emails(
+    state: &AppState,
+    mention: MentionEmails,
+) -> AppResult<()> {
+    if mention.recipient_ids.is_empty() {
+        return Ok(());
+    }
+    let enabled = sqlx::query_scalar::<_, bool>(
+        "SELECT w.mention_emails FROM boards b JOIN workspaces w ON w.id = b.workspace_id
+         WHERE b.id = $1",
+    )
+    .bind(&mention.board_id)
+    .fetch_optional(&state.db)
+    .await?
+    .unwrap_or(false);
+    let recipients = mention_email_recipients(enabled, &mention.actor_id, &mention.recipient_ids);
+    if recipients.is_empty() {
+        return Ok(());
+    }
+    let people = sqlx::query_as::<_, (String, Option<String>)>(
+        "SELECT email, name FROM users WHERE id = ANY($1)",
+    )
+    .bind(&recipients)
+    .fetch_all(&state.db)
+    .await?;
+    let url = format!(
+        "{}/board/{}?comment={}",
+        state.config.frontend_base_url.trim_end_matches('/'),
+        mention.board_id,
+        mention.comment_id
+    );
+    let actor = mention
+        .actor_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or("A teammate");
+    for (to, name) in people {
+        let email = crate::email::comment_mention(
+            &to,
+            name.as_deref(),
+            actor,
+            &mention.board_name,
+            &mention.comment,
+            &url,
+        );
+        if let Err(error) = state.mailer.send(email).await {
+            tracing::error!(
+                subsystem = "email",
+                event = "mention_email_failed",
+                error = ?error,
+                "Mention email could not be sent"
+            );
+        }
+    }
+    Ok(())
+}
+
 async fn list_comments(
     State(state): State<AppState>,
     cookies: Cookies,
@@ -817,6 +916,7 @@ async fn create_comment(
         .bind(&board_id)
         .fetch_one(&mut *tx)
         .await?;
+    let mention_board_name = board_name.clone();
     let id = cuid2::create_id();
     let row = sqlx::query_as::<_, CommentRow>(
         "WITH inserted AS (
@@ -896,6 +996,18 @@ async fn create_comment(
         "created",
     )
     .await;
+    send_mention_emails(
+        &state,
+        MentionEmails {
+            board_id: row.1.clone(),
+            board_name: mention_board_name,
+            comment_id: row.0.clone(),
+            comment: row.5.clone(),
+            actor_id: user.id.clone(),
+            actor_name: row.3.clone(),
+            recipient_ids: mentioned,
+        },
+    );
     let mut comment = comment_from_row(row, access.role, &user.id, HashMap::new());
     comment.mentions = mention_users;
     Ok(Json(comment))
@@ -964,6 +1076,7 @@ async fn update_comment(
     .bind(input.resolved)
     .fetch_one(&mut *tx)
     .await?;
+    let mut newly_mentioned: Option<(Vec<String>, String)> = None;
     if let Some(next) = input.mentions {
         let mentioned = validate_mentions(&mut tx, &board_id, next).await?;
         let previous: Vec<String> =
@@ -984,6 +1097,7 @@ async fn update_comment(
             .bind(&board_id)
             .fetch_one(&mut *tx)
             .await?;
+        newly_mentioned = Some((added.clone(), board_name.clone()));
         notifications::write(
             &mut tx,
             NewNotification {
@@ -1020,6 +1134,20 @@ async fn update_comment(
         "updated",
     )
     .await;
+    if let Some((recipient_ids, board_name)) = newly_mentioned {
+        send_mention_emails(
+            &state,
+            MentionEmails {
+                board_id: board_id.clone(),
+                board_name,
+                comment_id: comment_id.clone(),
+                comment: row.5.clone(),
+                actor_id: user.id.clone(),
+                actor_name: row.3.clone(),
+                recipient_ids,
+            },
+        );
+    }
     let mut comment = comment_from_row(row, access.role, &user.id, HashMap::new());
     comment.mentions = mentions;
     Ok(Json(comment))
@@ -1382,3 +1510,19 @@ fn role_name(role: BoardRole) -> &'static str {
 #[cfg(test)]
 #[path = "editor_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod mention_email_tests {
+    use super::mention_email_recipients;
+
+    #[test]
+    fn nobody_is_emailed_until_the_workspace_turns_it_on() {
+        let mentioned = vec!["ana".to_owned(), "sam".to_owned()];
+        assert!(mention_email_recipients(false, "ana", &mentioned).is_empty());
+        assert_eq!(
+            mention_email_recipients(true, "ana", &mentioned),
+            vec!["sam"]
+        );
+        assert!(mention_email_recipients(true, "ana", &["ana".to_owned()]).is_empty());
+    }
+}
