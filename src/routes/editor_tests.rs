@@ -151,6 +151,21 @@ async fn editor_http_flows_and_revision_checks() {
     assert_eq!(detail["elements"], json!([]));
     assert_eq!(detail["liveCollaboration"], true);
 
+    // A Pro board only its owner can open stays off the live connection too.
+    sqlx::query("DELETE FROM board_members WHERE id = 'editor-membership'")
+        .execute(&db)
+        .await
+        .unwrap();
+    let (_, detail) = request(&app, Some(&owner), "GET", &format!("{board}/detail"), None).await;
+    assert_eq!(detail["liveCollaboration"], false);
+    sqlx::query(
+        "INSERT INTO board_members (id, board_id, user_id, role)
+         VALUES ('editor-membership', 'editor-board', 'editor_viewer', 'VIEWER')",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+
     // A Free board only its owner can open stays off the live connection...
     sqlx::query(
         "INSERT INTO boards (id, name, owner_id) VALUES ('solo-board', 'Solo', 'editor_viewer')",
