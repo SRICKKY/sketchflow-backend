@@ -45,6 +45,7 @@ pub fn router() -> Router<AppState> {
             "/api/workspaces/{id}",
             get(detail).patch(rename).delete(remove),
         )
+        .route("/api/workspaces/{id}/settings", patch(update_settings))
         .route("/api/workspaces/{id}/activate", post(activate))
         .route("/api/workspaces/{id}/members", get(members))
         .route(
@@ -189,6 +190,53 @@ async fn activity(
 #[serde(deny_unknown_fields)]
 struct NameInput {
     name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SettingsInput {
+    /// Email people when they're @mentioned in a comment.
+    mention_emails: Option<bool>,
+}
+
+/// Members a workspace needs before mention emails can be turned on: with
+/// fewer, there is no one else to mention.
+const MENTION_EMAILS_MIN_MEMBERS: i64 = 2;
+
+/// Workspace settings an owner or admin changes.
+async fn update_settings(
+    State(state): State<AppState>,
+    cookies: Cookies,
+    Path(workspace_id): Path<String>,
+    AppJson(input): AppJson<SettingsInput>,
+) -> AppResult<Json<Workspace>> {
+    let user = session::require_current_user(&cookies, &state).await?;
+    let Some(mention_emails) = input.mention_emails else {
+        return Err(AppError::BadRequest("No settings changes supplied.".into()));
+    };
+    let mut tx = state.db.begin().await?;
+    lock_workspace(&mut tx, &workspace_id).await?;
+    require_member(&mut *tx, &workspace_id, &user.id, WorkspaceRole::Admin).await?;
+    if mention_emails {
+        let members: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM workspace_members WHERE workspace_id=$1")
+                .bind(&workspace_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if members < MENTION_EMAILS_MIN_MEMBERS {
+            return Err(AppError::Conflict(
+                "Invite someone to this workspace before turning on mention emails.".into(),
+            ));
+        }
+    }
+    sqlx::query("UPDATE workspaces SET mention_emails=$2, updated_at=now() WHERE id=$1")
+        .bind(&workspace_id)
+        .bind(mention_emails)
+        .execute(&mut *tx)
+        .await?;
+    let workspace = load_workspace(&mut *tx, &workspace_id).await?;
+    tx.commit().await?;
+    Ok(Json(workspace))
 }
 
 /// Free workspaces can no longer be created: every workspace is paid from

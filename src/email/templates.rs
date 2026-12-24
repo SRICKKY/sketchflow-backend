@@ -209,6 +209,66 @@ pub fn billing_notice(
     }
 }
 
+/// Someone @mentioned the recipient in a comment on a board.
+pub fn comment_mention(
+    to: &str,
+    name: Option<&str>,
+    actor: &str,
+    board: &str,
+    comment: &str,
+    board_url: &str,
+) -> Email {
+    let greeting = greeting(name);
+    let excerpt = comment_excerpt(comment);
+    let text = format!(
+        "{greeting}\n\n\
+         {actor} mentioned you in a comment on {board}:\n\n\
+         \"{excerpt}\"\n\n\
+         Open the comment:\n{board_url}\n\n\
+         The SketchFlow team\n\n\
+         You received this email because {to} was mentioned on a SketchFlow board and \
+         the workspace has mention emails turned on.\n"
+    );
+    let html = layout(
+        &format!("{} mentioned you on {}", escape(actor), escape(board)),
+        &format!("{}: {}", escape(actor), escape(&excerpt)),
+        &format!(
+            "{}{}{}{}",
+            paragraph(&escape(&greeting)),
+            paragraph(&format!(
+                "{} mentioned you in a comment on <strong>{}</strong>:",
+                escape(actor),
+                escape(board)
+            )),
+            note(&escape(&excerpt).replace('\n', "<br>")),
+            button("Open the comment", board_url),
+        ),
+        &format!("Questions? Write to {}.", mail_link(SUPPORT)),
+        &format!(
+            "You received this email because {} was mentioned on a SketchFlow board and the \
+             workspace has mention emails turned on.",
+            escape(to)
+        ),
+    );
+    Email {
+        to: to.to_owned(),
+        subject: format!("{actor} mentioned you on {board}"),
+        html,
+        text,
+    }
+}
+
+/// The comment, cut to a length that reads well in an inbox.
+fn comment_excerpt(comment: &str) -> String {
+    const MAX: usize = 280;
+    let trimmed = comment.trim();
+    if trimmed.chars().count() <= MAX {
+        return trimmed.to_owned();
+    }
+    let cut: String = trimmed.chars().take(MAX).collect();
+    format!("{}…", cut.trim_end())
+}
+
 fn greeting(name: Option<&str>) -> String {
     match name.map(str::trim).filter(|name| !name.is_empty()) {
         Some(name) => format!("Hi {name},"),
@@ -315,6 +375,36 @@ fn escape(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mention_email_quotes_the_comment_and_links_to_it() {
+        let url = "https://sketchflow.online/board/b1?comment=c1";
+        let email = comment_mention(
+            "sam@example.com",
+            Some("Sam"),
+            "Ana <Ruiz>",
+            "Q3 plan",
+            "@Sam can you check the <numbers>?",
+            url,
+        );
+        assert_eq!(email.subject, "Ana <Ruiz> mentioned you on Q3 plan");
+        assert!(email.text.starts_with("Hi Sam,"));
+        assert!(email.text.contains("\"@Sam can you check the <numbers>?\""));
+        assert!(email.text.contains(url));
+        assert!(email.html.contains("Ana &lt;Ruiz&gt; mentioned you"));
+        assert!(email.html.contains("check the &lt;numbers&gt;?"));
+        assert!(!email.html.contains("<numbers>"));
+        assert!(email.html.contains("mention emails turned on"));
+    }
+
+    #[test]
+    fn long_comments_are_cut_in_the_email() {
+        let long = "word ".repeat(100);
+        let excerpt = comment_excerpt(&long);
+        assert!(excerpt.chars().count() <= 281);
+        assert!(excerpt.ends_with('…'));
+        assert_eq!(comment_excerpt("  short  "), "short");
+    }
 
     #[test]
     fn names_are_escaped_in_html_only() {
