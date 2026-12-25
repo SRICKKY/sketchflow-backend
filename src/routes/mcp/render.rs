@@ -797,6 +797,7 @@ struct TextStyle<'a> {
     family: &'a str,
     bold: bool,
     italic: bool,
+    underline: bool,
     size: f64,
     color: &'a str,
     line_height: f64,
@@ -818,11 +819,16 @@ fn text_lines(
         + style.size * (style.line_height - 1.0) / 2.0
         + style.size * fonts::ascent(style.family);
     let mut out = format!(
-        r#"<text x="{x}" y="{baseline}" font-family="{}" font-size="{}" font-weight="{}" font-style="{}" fill="{}" text-anchor="{anchor}" xml:space="preserve"{extra}>"#,
+        r#"<text x="{x}" y="{baseline}" font-family="{}" font-size="{}" font-weight="{}" font-style="{}"{} fill="{}" text-anchor="{anchor}" xml:space="preserve"{extra}>"#,
         esc(fonts::svg_family(style.family)),
         style.size,
         if style.bold { 700 } else { 400 },
         if style.italic { "italic" } else { "normal" },
+        if style.underline {
+            r#" text-decoration="underline""#
+        } else {
+            ""
+        },
         esc(style.color)
     );
     // Each line gets its own `y`: an empty `<tspan>` loses a relative `dy`,
@@ -862,6 +868,7 @@ fn text_element(element: &Value, by_id: &ById<'_>) -> String {
         family,
         bold,
         italic: text(element, "fontStyle") == "italic",
+        underline: text(element, "textDecoration") == "underline",
         size,
         color: text(element, "strokeColor"),
         line_height: fonts::LINE_HEIGHT,
@@ -923,6 +930,7 @@ fn note(element: &Value, pattern_id: &str) -> String {
         family,
         bold,
         italic: text(element, "fontStyle") == "italic",
+        underline: text(element, "textDecoration") == "underline",
         size,
         color: "#1c1917",
         line_height: 1.35,
@@ -1480,6 +1488,18 @@ mod tests {
         slice["sweepAngle"] = json!(90);
         slice["roughness"] = json!(1);
         assert!(rough_passes(&slice).is_some());
+    }
+
+    #[test]
+    fn underlined_text_and_notes_draw_their_underline() {
+        let mut text = label("t", "none", "Read me", 0.0, 0.0, 200.0);
+        text["containerId"] = Value::Null;
+        assert!(!text_element(&text, &HashMap::new()).contains("text-decoration"));
+        text["textDecoration"] = json!("underline");
+        assert!(text_element(&text, &HashMap::new()).contains(r#"text-decoration="underline""#));
+        let mut sticky = text.clone();
+        sticky["type"] = json!("note");
+        assert!(note(&sticky, "p").contains(r#"text-decoration="underline""#));
     }
 
     #[test]
