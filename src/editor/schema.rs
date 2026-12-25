@@ -32,6 +32,7 @@ const FONT_FAMILIES: &[&str] = &[
 ];
 const FONT_WEIGHTS: &[&str] = &["normal", "bold"];
 const FONT_STYLES: &[&str] = &["normal", "italic"];
+const TEXT_DECORATIONS: &[&str] = &["none", "underline"];
 const TEXT_ALIGN: &[&str] = &["left", "center", "right"];
 const VERTICAL_ALIGN: &[&str] = &["top", "middle", "bottom"];
 
@@ -233,6 +234,7 @@ fn text_fields(obj: &mut Obj<'_>) -> Check<()> {
     obj.one_of("fontFamily", true, FONT_FAMILIES)?;
     obj.one_of("fontWeight", true, FONT_WEIGHTS)?;
     obj.one_of("fontStyle", true, FONT_STYLES)?;
+    obj.one_of("textDecoration", false, TEXT_DECORATIONS)?;
     obj.one_of("textAlign", true, TEXT_ALIGN)
 }
 
@@ -724,6 +726,21 @@ mod tests {
 
     fn text_extra() -> Value {
         json!({"text":"hi","fontSize":20,"fontFamily":"sans","fontWeight":"normal","fontStyle":"normal","textAlign":"left"})
+    }
+
+    #[test]
+    fn text_and_notes_keep_an_optional_underline() {
+        let mut text = text_extra();
+        text["textDecoration"] = json!("underline");
+        let parsed = element(&with("text", text.clone()), "el").unwrap();
+        assert_eq!(parsed["textDecoration"], "underline");
+        let parsed = element(&with("note", text.clone()), "el").unwrap();
+        assert_eq!(parsed["textDecoration"], "underline");
+        // Older boards have no textDecoration at all.
+        let parsed = element(&with("text", text_extra()), "el").unwrap();
+        assert!(parsed.get("textDecoration").is_none());
+        text["textDecoration"] = json!("strikethrough");
+        assert!(element(&with("text", text), "el").is_err());
     }
 
     #[test]
