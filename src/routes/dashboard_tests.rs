@@ -1916,3 +1916,252 @@ async fn set_plan(db: &sqlx::PgPool, workspace_id: &str, plan: &str) {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires explicit loopback DASHBOARD_TEST_DATABASE_URL ending in _test"]
+async fn drawing_library_follows_the_board_plan() {
+    let url =
+        std::env::var("DASHBOARD_TEST_DATABASE_URL").expect("set DASHBOARD_TEST_DATABASE_URL");
+    let options = PgConnectOptions::from_str(&url).unwrap();
+    assert!(matches!(
+        options.get_host(),
+        "127.0.0.1" | "localhost" | "::1"
+    ));
+    assert!(options.get_database().unwrap().ends_with("_test"));
+    let admin = PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(options.clone())
+        .await
+        .unwrap();
+    let schema = format!("library_test_{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let db = PgPoolOptions::new()
+        .max_connections(10)
+        .connect_with(options.options([("search_path", schema.as_str())]))
+        .await
+        .unwrap();
+    sqlx::migrate!("./migrations").run(&db).await.unwrap();
+    let config = crate::config::AppConfig::from_env();
+    let secret = config.jwt_secret.clone();
+    let state = AppState {
+        db: db.clone(),
+        config: Arc::new(config),
+        collaboration: super::super::collaboration::CollaborationHub::default(),
+        cache: crate::cache::RedisCache::default(),
+        seat_billing: Arc::new(crate::workspaces::testing::RecordingSeatBilling::default()),
+        mailer: Arc::new(crate::workspaces::testing::RecordingMailer::default()),
+    };
+    let app = router()
+        .merge(super::super::library::router())
+        .layer(CookieManagerLayer::new())
+        .with_state(state);
+    for (user_id, plan) in [("pro", "pro"), ("free", "free"), ("other", "free")] {
+        user(&db, user_id, plan, false).await;
+    }
+    let token = |user_id| crate::auth::jwt::issue_token(user_id, &secret, 1).unwrap();
+    let (pro, free, other) = (token("pro"), token("free"), token("other"));
+    let new_board = |name: &'static str| json!({ "name": name });
+    let pro_board = request(
+        &app,
+        Some(&pro),
+        "POST",
+        "/api/boards",
+        Some(new_board("Pro")),
+        201,
+    )
+    .await;
+    let pro_board = pro_board["id"].as_str().unwrap().to_owned();
+    set_plan(&db, "pwfree", "PRO").await;
+    let free_board = request(
+        &app,
+        Some(&free),
+        "POST",
+        "/api/boards",
+        Some(new_board("Free")),
+        201,
+    )
+    .await;
+    let free_board = free_board["id"].as_str().unwrap().to_owned();
+    set_plan(&db, "pwfree", "FREE").await;
+    let shape = |id: &str| {
+        json!({
+            "id": id, "type": "rectangle", "x": 10, "y": 10, "width": 120, "height": 80,
+            "rotation": 0, "strokeColor": "#1e1e1e", "backgroundColor": "transparent",
+            "strokeWidth": 2, "opacity": 1, "fillStyle": "none", "strokeStyle": "solid",
+            "roughness": 1, "seed": 3, "groupId": null, "zIndex": 1, "locked": false
+        })
+    };
+
+    // Everyone starts empty.
+    let empty = request(&app, Some(&pro), "GET", "/api/library", None, 200).await;
+    assert_eq!(empty["items"], json!([]));
+
+    // On a Pro board the item is saved to the account.
+    let saved = request(
+        &app,
+        Some(&pro),
+        "POST",
+        "/api/library",
+        Some(json!({"boardId": pro_board, "name": " Server rack ", "elements": [shape("a")]})),
+        200,
+    )
+    .await;
+    assert_eq!(saved["name"], "Server rack");
+    let item_id = saved["id"].as_str().unwrap().to_owned();
+
+    // Someone without access to the board can't use it to save.
+    request(
+        &app,
+        Some(&other),
+        "POST",
+        "/api/library",
+        Some(json!({"boardId": pro_board, "name": "Nope", "elements": [shape("a")]})),
+        404,
+    )
+    .await;
+
+    // On a Free board, saving and importing to the account are refused...
+    let refused = request(
+        &app,
+        Some(&free),
+        "POST",
+        "/api/library",
+        Some(json!({"boardId": free_board, "name": "Mine", "elements": [shape("a")]})),
+        403,
+    )
+    .await;
+    assert!(refused["error"].as_str().unwrap().contains("browser"));
+    request(
+        &app,
+        Some(&free),
+        "POST",
+        "/api/library/import",
+        Some(json!({"boardId": free_board, "items": [{"name": "Mine", "elements": [shape("a")]}]})),
+        403,
+    )
+    .await;
+
+    // ...until the workspace moves to Pro: then the browser items upload, all
+    // at once, keeping their order (last one newest).
+    set_plan(&db, "pwfree", "PRO").await;
+    let imported = request(
+        &app,
+        Some(&free),
+        "POST",
+        "/api/library/import",
+        Some(json!({"boardId": free_board, "items": [
+            {"name": "Older", "elements": [shape("a")]},
+            {"name": "Newer", "elements": [shape("b"), shape("c")]}
+        ]})),
+        200,
+    )
+    .await;
+    let names: Vec<_> = imported["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["name"].clone())
+        .collect();
+    assert_eq!(names, vec![json!("Newer"), json!("Older")]);
+
+    // Back on Free, the account items stay listed, renamable and deletable.
+    set_plan(&db, "pwfree", "FREE").await;
+    let listed = request(&app, Some(&free), "GET", "/api/library", None, 200).await;
+    assert_eq!(listed["items"].as_array().unwrap().len(), 2);
+    let older = listed["items"][1]["id"].as_str().unwrap().to_owned();
+    let renamed = request(
+        &app,
+        Some(&free),
+        "PATCH",
+        &format!("/api/library/{older}"),
+        Some(json!({"name": "Renamed"})),
+        200,
+    )
+    .await;
+    assert_eq!(renamed["name"], "Renamed");
+    request(
+        &app,
+        Some(&free),
+        "DELETE",
+        &format!("/api/library/{older}"),
+        None,
+        200,
+    )
+    .await;
+
+    // Items are private: nobody else can see, rename or delete them.
+    let theirs = request(&app, Some(&other), "GET", "/api/library", None, 200).await;
+    assert_eq!(theirs["items"], json!([]));
+    request(
+        &app,
+        Some(&other),
+        "PATCH",
+        &format!("/api/library/{item_id}"),
+        Some(json!({"name": "Mine now"})),
+        404,
+    )
+    .await;
+    request(
+        &app,
+        Some(&other),
+        "DELETE",
+        &format!("/api/library/{item_id}"),
+        None,
+        404,
+    )
+    .await;
+
+    // The library holds MAX_ITEMS; an import that would overflow saves nothing.
+    sqlx::query(
+        "INSERT INTO library_items(id,user_id,name,elements)
+         SELECT 'filler-'||n,'pro','Filler','[]'::jsonb FROM generate_series(2,$1) n",
+    )
+    .bind(super::super::library::MAX_ITEMS as i32)
+    .execute(&db)
+    .await
+    .unwrap();
+    let full = request(
+        &app,
+        Some(&pro),
+        "POST",
+        "/api/library",
+        Some(json!({"boardId": pro_board, "name": "One more", "elements": [shape("a")]})),
+        400,
+    )
+    .await;
+    assert!(full["error"].as_str().unwrap().contains("Delete one"));
+    request(
+        &app,
+        Some(&pro),
+        "DELETE",
+        &format!("/api/library/{item_id}"),
+        None,
+        200,
+    )
+    .await;
+    request(
+        &app,
+        Some(&pro),
+        "POST",
+        "/api/library/import",
+        Some(json!({"boardId": pro_board, "items": [
+            {"name": "One", "elements": [shape("a")]},
+            {"name": "Two", "elements": [shape("a")]}
+        ]})),
+        400,
+    )
+    .await;
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM library_items WHERE user_id='pro'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(count, super::super::library::MAX_ITEMS - 1);
+
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(&admin)
+        .await
+        .unwrap();
+}

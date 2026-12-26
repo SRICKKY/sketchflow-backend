@@ -7,6 +7,7 @@ pub mod dashboard;
 pub mod editor;
 pub mod health;
 pub mod invoices;
+pub mod library;
 pub mod mcp;
 pub mod notifications;
 pub mod password_reset;

@@ -278,6 +278,7 @@ async fn main() {
         .merge(routes::editor::router())
         .merge(routes::notifications::router())
         .merge(routes::public_links::router())
+        .merge(routes::library::router())
         .merge(routes::slide_templates::router())
         .merge(routes::workspaces::router())
         .with_state(state.clone())
