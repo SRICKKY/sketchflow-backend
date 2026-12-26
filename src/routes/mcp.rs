@@ -1765,6 +1765,10 @@ fn connector_target(elements: &[Value], id: Option<&str>) -> AppResult<Option<Co
     }))
 }
 
+/// The ink new elements start with, matching the editor's default
+/// (sketchflow-ui `src/constants/colors.ts`, Open Color palette).
+pub(crate) const DEFAULT_INK: &str = "#1e1e1e";
+
 fn base_element(
     element_type: &str,
     x: f64,
@@ -1781,7 +1785,7 @@ fn base_element(
         "width": width,
         "height": height,
         "rotation": 0,
-        "strokeColor": "#1c1917",
+        "strokeColor": DEFAULT_INK,
         "backgroundColor": "transparent",
         "strokeWidth": 2,
         "opacity": 1,
@@ -2120,7 +2124,7 @@ mod tests {
         );
         assert_eq!(
             element.get("strokeColor").and_then(Value::as_str),
-            Some("#1c1917")
+            Some(DEFAULT_INK)
         );
         assert_eq!(element.get("locked").and_then(Value::as_bool), Some(false));
         assert_eq!(element.get("zIndex").and_then(Value::as_i64), Some(2));

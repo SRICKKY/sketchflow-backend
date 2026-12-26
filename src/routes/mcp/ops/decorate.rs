@@ -11,7 +11,8 @@ use super::super::{
     apply_style, base_element, connector_target, icons,
     labels::{self, IconPosition, LabelStyle},
     routing::{self, End, Rect, Route, Side},
-    validate_geometry, validate_point, ConnectorKind, PointInput, TextFont, MAX_COORDINATE,
+    validate_geometry, validate_point, ConnectorKind, PointInput, TextFont, DEFAULT_INK,
+    MAX_COORDINATE,
 };
 use super::{ArrowheadsInput, ConnectorOp, IconPositionInput, Planner, RoutingInput, ShapeDecor};
 use crate::error::{AppError, AppResult};
@@ -251,14 +252,14 @@ impl Planner<'_> {
         let color = match decor.label_color.as_deref() {
             Some(color) if !valid_hex(color) => {
                 return Err(AppError::BadRequest(
-                    "labelColor must be a hex colour such as \"#1c1917\".".into(),
+                    "labelColor must be a hex colour such as \"#1e1e1e\".".into(),
                 ))
             }
             Some(color) => color.to_owned(),
             None => shape
                 .get("strokeColor")
                 .and_then(Value::as_str)
-                .unwrap_or("#1c1917")
+                .unwrap_or(DEFAULT_INK)
                 .to_owned(),
         };
         Ok(LabelStyle {
@@ -562,7 +563,7 @@ impl Planner<'_> {
                 align: label["textAlign"].as_str().unwrap_or("center").to_owned(),
                 color: label["strokeColor"]
                     .as_str()
-                    .unwrap_or("#1c1917")
+                    .unwrap_or(DEFAULT_INK)
                     .to_owned(),
                 max_size: label["fontSize"]
                     .as_f64()
