@@ -48,6 +48,8 @@ fn pack_name(pack: &str) -> &str {
     match pack {
         "kubernetes" => "Kubernetes",
         "generic" => "Tech",
+        "shapes" => "Shapes",
+        "doodles" => "Doodles",
         "logos" => "Tech logos",
         "stickers" => "Stickers",
         "people" => "People",
@@ -64,7 +66,7 @@ pub(super) struct SearchIconsInput {
     )]
     query: String,
     #[schemars(
-        description = "Only this pack: \"generic\" (tech, flow, business and UI icons), \"logos\" (brand logos such as PostgreSQL, Kafka or GitHub), \"stickers\" (emoji reactions such as thumbs up or party), \"people\" (hand-drawn personas and feelings), \"flags\" (country and region flags) or \"kubernetes\"."
+        description = "Only this pack: \"generic\" (tech, flow, business and UI icons), \"shapes\" (outline shapes: stars, hexagons, flowchart symbols, block arrows, callouts, braces, plus UML, BPMN, ER crow's-foot ends and C4), \"doodles\" (hand-drawn arrows, underlines, circle marks, highlights, sparkles), \"logos\" (brand logos such as PostgreSQL, Kafka or GitHub), \"stickers\" (emoji reactions such as thumbs up or party), \"people\" (hand-drawn personas and feelings), \"flags\" (country and region flags) or \"kubernetes\"."
     )]
     pack: Option<String>,
     #[schemars(description = "Most results to return, 1-50. Defaults to 20.")]
@@ -230,7 +232,7 @@ pub(super) struct AddIconInput {
     )]
     label: Option<String>,
     #[schemars(
-        description = "Colour for icons that follow the stroke colour (tech icons and black logos), e.g. \"#1971c2\". Kubernetes icons, stickers, people, flags and most logos keep their own colours."
+        description = "Colour for icons that follow the stroke colour (tech icons, shapes, doodles and black logos), e.g. \"#1971c2\". Kubernetes icons, stickers, people, flags and most logos keep their own colours."
     )]
     color: Option<String>,
 }
@@ -392,6 +394,35 @@ mod tests {
         assert!(search("happy", Some("people"), 5)
             .iter()
             .all(|icon| icon.pack == "people"));
+    }
+
+    #[test]
+    fn shapes_follow_the_stroke_colour_and_are_searchable() {
+        let icon = ICONS
+            .iter()
+            .find(|icon| icon.id == "shapes/hexagon")
+            .unwrap();
+        let element =
+            &icon_elements(icon, 0.0, 0.0, 64.0, None, Some("#1971c2"), 1, &mut |_| {})[0];
+        assert_eq!(element["icon"]["color"], "stroke");
+        assert_eq!(element["strokeColor"], "#1971c2");
+        assert_eq!(pack_name("shapes"), "Shapes");
+        assert!(search("hexagon", Some("shapes"), 5)
+            .iter()
+            .any(|icon| icon.name == "Hexagon"));
+        assert!(search("document", Some("shapes"), 5)
+            .iter()
+            .any(|icon| icon.id == "shapes/document"));
+        assert!(search("speech bubble", None, 10)
+            .iter()
+            .any(|icon| icon.pack == "shapes"));
+        assert_eq!(pack_name("doodles"), "Doodles");
+        assert!(search("underline", Some("doodles"), 5)
+            .iter()
+            .any(|icon| icon.id == "doodles/underline"));
+        assert!(search("crow's foot", None, 10)
+            .iter()
+            .any(|icon| icon.id == "shapes/er-many"));
     }
 
     #[test]
