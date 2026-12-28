@@ -28,6 +28,7 @@ impl SeatBilling for RecordingSeatBilling {
         _interval: BillingInterval,
         _seats: i64,
         _customer_email: &'a str,
+        _country: Option<&'a str>,
     ) -> BoxFuture<'a, AppResult<PaddleCheckout>> {
         Box::pin(async move {
             Ok(PaddleCheckout {

@@ -260,6 +260,10 @@ struct NewWorkspaceInput {
     name: String,
     interval: BillingInterval,
     seats: i64,
+    /// The buyer's country as the browser sees it ("IN"), so checkout opens
+    /// in the local currency where that unlocks a payment method (UPI).
+    #[serde(default)]
+    country: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -294,6 +298,7 @@ async fn start_new_workspace_checkout(
             input.interval,
             input.seats,
             &user.email,
+            input.country.as_deref(),
         )
         .await?;
     Ok((
@@ -808,6 +813,9 @@ async fn resend_my_invitation(
 #[serde(deny_unknown_fields)]
 struct CheckoutInput {
     interval: BillingInterval,
+    /// See `NewWorkspaceInput::country`.
+    #[serde(default)]
+    country: Option<String>,
 }
 
 async fn checkout(
@@ -839,7 +847,13 @@ async fn checkout(
     Ok(Json(
         state
             .seat_billing
-            .create_checkout(&workspace_id, input.interval, seats, &user.email)
+            .create_checkout(
+                &workspace_id,
+                input.interval,
+                seats,
+                &user.email,
+                input.country.as_deref(),
+            )
             .await?,
     ))
 }

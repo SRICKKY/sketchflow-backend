@@ -243,7 +243,13 @@ pub fn build_invoice_pdf(
         Row {
             label: "Plan",
             value: plan_label(interval).to_string(),
-            sub: Some(plan_usd_label(interval)),
+            // The list price is in USD; an invoice paid in another currency
+            // (INR, say) shows only what was paid.
+            sub: invoice
+                .currency
+                .trim()
+                .eq_ignore_ascii_case("USD")
+                .then(|| plan_usd_label(interval)),
             strong: false,
         },
         Row {

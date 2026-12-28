@@ -32,6 +32,7 @@ pub trait SeatBilling: Send + Sync {
         interval: BillingInterval,
         seats: i64,
         customer_email: &'a str,
+        country: Option<&'a str>,
     ) -> BoxFuture<'a, AppResult<PaddleCheckout>>;
 
     /// Sets the subscription's seat quantity, prorated immediately.
@@ -276,6 +277,26 @@ fn minor(value: Option<&Value>) -> i64 {
         .unwrap_or(0)
 }
 
+/// One seat for one period, in the subscription's currency. The price's
+/// `unit_price` is the base (USD) price, so a subscription billed in another
+/// currency, such as INR, reads it from the recurring line item instead.
+fn price_per_seat(data: &Value) -> i64 {
+    let line = data
+        .pointer("/recurring_transaction_details/line_items/0/unit_totals/subtotal")
+        .or_else(|| data.pointer("/next_transaction/details/line_items/0/unit_totals/subtotal"));
+    if let Some(amount) = line {
+        return minor(Some(amount));
+    }
+    let currency = data.get("currency_code").and_then(Value::as_str);
+    let price_currency = data
+        .pointer("/items/0/price/unit_price/currency_code")
+        .and_then(Value::as_str);
+    match (currency, price_currency) {
+        (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b) => 0,
+        _ => minor(data.pointer("/items/0/price/unit_price/amount")),
+    }
+}
+
 /// Reads a Paddle subscription, or a subscription preview, into seat costs.
 pub fn parse_seat_costs(data: &Value) -> SeatCosts {
     let seats = data
@@ -298,7 +319,7 @@ pub fn parse_seat_costs(data: &Value) -> SeatCosts {
             .unwrap_or("USD")
             .to_string(),
         interval: parse_interval(data),
-        price_per_seat_minor: minor(data.pointer("/items/0/price/unit_price/amount")),
+        price_per_seat_minor: price_per_seat(data),
         seats,
         charge_now_minor: minor(data.pointer("/immediate_transaction/details/totals/grand_total")),
         credit_minor: minor(
@@ -484,6 +505,50 @@ pub struct PaddleSeatBilling {
     pub config: Arc<AppConfig>,
 }
 
+/// The currency a new checkout's transaction is created in. Customers in
+/// India pay in INR, the only currency Paddle offers UPI for; everyone else
+/// keeps paying in USD.
+pub fn checkout_currency(country: Option<&str>) -> &'static str {
+    match country.map(str::trim) {
+        Some(code) if code.eq_ignore_ascii_case("IN") => "INR",
+        _ => "USD",
+    }
+}
+
+/// How a subscription change is billed. A UPI Autopay mandate only covers
+/// its fixed renewal amount, so Paddle declines any charge taken right away;
+/// for UPI the difference is added to the next renewal instead.
+pub fn proration_mode_for(method: &PaymentMethod) -> &'static str {
+    if method
+        .kind
+        .as_deref()
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("upi"))
+    {
+        "prorated_next_billing_period"
+    } else {
+        "prorated_immediately"
+    }
+}
+
+impl PaddleSeatBilling {
+    async fn proration_mode(&self, subscription_id: &str) -> AppResult<&'static str> {
+        subscription_path(subscription_id, "")?; // validates the id
+        let transactions = paddle::paddle_request(
+            &self.config,
+            &format!(
+                "/transactions?subscription_id={subscription_id}&status=paid,completed&per_page=10"
+            ),
+            reqwest::Method::GET,
+            None,
+            None,
+        )
+        .await?;
+        Ok(proration_mode_for(&parse_payment_method(
+            transactions.get("data").unwrap_or(&Value::Null),
+        )))
+    }
+}
+
 impl SeatBilling for PaddleSeatBilling {
     fn create_checkout<'a>(
         &'a self,
@@ -491,6 +556,7 @@ impl SeatBilling for PaddleSeatBilling {
         interval: BillingInterval,
         seats: i64,
         customer_email: &'a str,
+        country: Option<&'a str>,
     ) -> BoxFuture<'a, AppResult<PaddleCheckout>> {
         Box::pin(async move {
             let config = &*self.config;
@@ -525,21 +591,47 @@ impl SeatBilling for PaddleSeatBilling {
                     "Checkout isn't available right now. Please try again later.".into(),
                 ));
             }
-            let body = json!({
-                "collection_mode": "automatic",
-                "currency_code": "USD",
-                "items": [{ "price_id": price_id, "quantity": seats.max(1) }],
-                "custom_data": { "sketchflow_workspace_id": workspace_id },
-            });
             let _ = customer_email; // Paddle checkout asks for the email itself.
-            let value = paddle::paddle_request(
-                config,
-                "/transactions",
-                reqwest::Method::POST,
-                Some(body),
-                Some(&cuid2::create_id()),
-            )
-            .await?;
+            let create = |currency: &'static str| {
+                let body = json!({
+                    "collection_mode": "automatic",
+                    "currency_code": currency,
+                    "items": [{ "price_id": price_id, "quantity": seats.max(1) }],
+                    "custom_data": { "sketchflow_workspace_id": workspace_id },
+                });
+                let key = cuid2::create_id();
+                async move {
+                    paddle::paddle_request(
+                        config,
+                        "/transactions",
+                        reqwest::Method::POST,
+                        Some(body),
+                        Some(&key),
+                    )
+                    .await
+                }
+            };
+            let currency = checkout_currency(country);
+            let value = match create(currency).await {
+                Ok(value) => value,
+                // INR needs an India price on the Paddle price (a country
+                // override, or automatic currency conversion). Without one,
+                // still sell in USD rather than refuse the checkout.
+                Err(error) if currency != "USD" => {
+                    tracing::warn!(
+                        subsystem = "billing",
+                        event = "paddle_local_currency_unavailable",
+                        currency,
+                        price_id,
+                        error = %error,
+                        "Paddle refused a checkout in the local currency; falling back to USD. \
+                         Add an India (INR) price override or turn on automatic currency \
+                         conversion so Indian customers can pay with UPI"
+                    );
+                    create("USD").await?
+                }
+                Err(error) => return Err(error),
+            };
             let transaction_id = value
                 .pointer("/data/id")
                 .and_then(Value::as_str)
@@ -570,7 +662,7 @@ impl SeatBilling for PaddleSeatBilling {
                 reqwest::Method::PATCH,
                 Some(json!({
                     "items": [{ "price_id": price_id, "quantity": seats.max(1) }],
-                    "proration_billing_mode": "prorated_immediately",
+                    "proration_billing_mode": self.proration_mode(subscription_id).await?,
                 })),
                 None,
             )
@@ -594,7 +686,7 @@ impl SeatBilling for PaddleSeatBilling {
                 reqwest::Method::PATCH,
                 Some(json!({
                     "items": [{ "price_id": price_id, "quantity": seats.max(1) }],
-                    "proration_billing_mode": "prorated_immediately",
+                    "proration_billing_mode": self.proration_mode(subscription_id).await?,
                     "on_payment_failure": "prevent_change",
                 })),
                 None,
@@ -619,7 +711,7 @@ impl SeatBilling for PaddleSeatBilling {
                 reqwest::Method::PATCH,
                 Some(json!({
                     "items": [{ "price_id": price_id, "quantity": seats.max(1) }],
-                    "proration_billing_mode": "prorated_immediately",
+                    "proration_billing_mode": self.proration_mode(subscription_id).await?,
                 })),
                 None,
             )
@@ -1353,6 +1445,55 @@ mod tests {
         assert_eq!(summary.charge_now_minor, 0);
         assert_eq!(summary.next_charge_minor, 11800);
         assert_eq!(summary.interval, Some(BillingInterval::Year));
+    }
+
+    #[test]
+    fn reads_the_seat_price_of_a_subscription_billed_in_inr() {
+        // The price's unit_price stays the USD base price; the line item
+        // carries what one seat costs in the subscription's currency.
+        let costs = parse_seat_costs(&json!({
+            "currency_code": "INR",
+            "items": [{ "quantity": 2, "price": { "unit_price": { "amount": "500", "currency_code": "USD" } } }],
+            "recurring_transaction_details": {
+                "line_items": [{ "unit_totals": { "subtotal": "44900" } }],
+                "totals": { "total": "105964", "grand_total": "105964" }
+            }
+        }));
+        assert_eq!(costs.currency, "INR");
+        assert_eq!(costs.price_per_seat_minor, 44900);
+
+        // Without a line item, a price in another currency isn't passed off
+        // as the seat price.
+        let unknown = parse_seat_costs(&json!({
+            "currency_code": "INR",
+            "items": [{ "quantity": 2, "price": { "unit_price": { "amount": "500", "currency_code": "USD" } } }]
+        }));
+        assert_eq!(unknown.price_per_seat_minor, 0);
+    }
+
+    #[test]
+    fn checkouts_in_india_are_in_inr() {
+        assert_eq!(checkout_currency(Some("IN")), "INR");
+        assert_eq!(checkout_currency(Some(" in ")), "INR");
+        assert_eq!(checkout_currency(Some("US")), "USD");
+        assert_eq!(checkout_currency(None), "USD");
+    }
+
+    #[test]
+    fn upi_subscriptions_move_changes_to_the_next_renewal() {
+        let method = |kind: &str| PaymentMethod {
+            kind: Some(kind.into()),
+            ..PaymentMethod::default()
+        };
+        assert_eq!(
+            proration_mode_for(&method("upi")),
+            "prorated_next_billing_period"
+        );
+        assert_eq!(proration_mode_for(&method("card")), "prorated_immediately");
+        assert_eq!(
+            proration_mode_for(&PaymentMethod::default()),
+            "prorated_immediately"
+        );
     }
 
     #[test]
