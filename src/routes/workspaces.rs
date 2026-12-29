@@ -82,10 +82,6 @@ pub fn router() -> Router<AppState> {
             "/api/workspaces/{id}/billing/interval",
             get(interval_preview).post(change_interval),
         )
-        .route(
-            "/api/workspaces/{id}/billing/refund",
-            get(refund_offer).post(cancel_with_refund),
-        )
         .route("/api/billing/workspaces", get(owned_workspaces))
         .route("/api/workspaces/{id}/billing/resume", post(resume))
         .route("/api/invitations/{token}", get(preview_invitation))
@@ -957,37 +953,6 @@ async fn change_interval(
     )
     .await?;
     Ok(Json(load_workspace(&state.db, &workspace_id).await?))
-}
-
-/// What cancelling now would refund: an annual plan's price within 15 days of
-/// buying it, otherwise nothing. Nothing is changed.
-async fn refund_offer(
-    State(state): State<AppState>,
-    cookies: Cookies,
-    Path(workspace_id): Path<String>,
-) -> AppResult<Json<workspaces::billing::RefundOffer>> {
-    let user = session::require_current_user(&cookies, &state).await?;
-    require_member(&state.db, &workspace_id, &user.id, WorkspaceRole::Owner).await?;
-    let workspace = load_workspace(&state.db, &workspace_id).await?;
-    Ok(Json(
-        workspaces::billing::refund_offer(&*state.seat_billing, &workspace).await?,
-    ))
-}
-
-/// Cancels an annual plan now and refunds it.
-async fn cancel_with_refund(
-    State(state): State<AppState>,
-    cookies: Cookies,
-    Path(workspace_id): Path<String>,
-) -> AppResult<Json<workspaces::billing::RefundOffer>> {
-    let user = session::require_current_user(&cookies, &state).await?;
-    require_member(&state.db, &workspace_id, &user.id, WorkspaceRole::Owner).await?;
-    let result =
-        workspaces::billing::cancel_with_refund(&state.db, &*state.seat_billing, &workspace_id)
-            .await;
-    // Even a failure can have refunded a payment first.
-    crate::routes::billing::forget_invoices(&state, &user.id).await;
-    Ok(Json(result?))
 }
 
 #[derive(Serialize)]

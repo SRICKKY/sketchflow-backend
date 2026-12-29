@@ -14,9 +14,6 @@ use crate::{email::Email, error::AppResult};
 pub struct RecordingSeatBilling {
     pub quantities: Arc<Mutex<Vec<(String, i64)>>>,
     pub canceled: Arc<Mutex<Vec<String>>>,
-    /// What `transactions` reports, and which were refunded.
-    pub transactions: Arc<Mutex<Vec<serde_json::Value>>>,
-    pub refunded: Arc<Mutex<Vec<String>>>,
     /// What `checkout_subscription` reports: `None` until a test "pays".
     pub paid_checkout: Arc<Mutex<Option<CheckoutSubscription>>>,
 }
@@ -89,40 +86,6 @@ impl SeatBilling for RecordingSeatBilling {
                 .unwrap()
                 .push(subscription_id.to_string());
             Ok(())
-        })
-    }
-
-    fn cancel_now<'a>(
-        &'a self,
-        subscription_id: &'a str,
-    ) -> BoxFuture<'a, AppResult<serde_json::Value>> {
-        Box::pin(async move {
-            self.cancel_at_period_end(subscription_id).await?;
-            Ok(serde_json::json!({
-                "id": subscription_id,
-                "status": "canceled",
-                "updated_at": chrono::Utc::now().to_rfc3339(),
-            }))
-        })
-    }
-
-    fn transactions<'a>(
-        &'a self,
-        _subscription_id: &'a str,
-    ) -> BoxFuture<'a, AppResult<Vec<serde_json::Value>>> {
-        Box::pin(async move { Ok(self.transactions.lock().unwrap().clone()) })
-    }
-
-    fn refund_transaction<'a>(
-        &'a self,
-        transaction_id: &'a str,
-    ) -> BoxFuture<'a, AppResult<serde_json::Value>> {
-        Box::pin(async move {
-            self.refunded
-                .lock()
-                .unwrap()
-                .push(transaction_id.to_string());
-            Ok(serde_json::json!({ "status": "pending_approval" }))
         })
     }
 
