@@ -32,4 +32,4 @@ jobs:
           name: sketchflow-backend-linux-x86_64
           path: target/release/sketchflow-backend
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 3
