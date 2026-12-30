@@ -1,10 +1,14 @@
+use axum::http::HeaderMap;
 use tower_cookies::{
     cookie::{time::Duration as CookieDuration, SameSite},
     Cookie, Cookies,
 };
 
 use crate::{
-    auth::jwt::{self, SESSION_COOKIE_NAME},
+    auth::{
+        bearer,
+        jwt::{self, SESSION_COOKIE_NAME},
+    },
     error::AppError,
     models::User,
     state::AppState,
@@ -35,6 +39,33 @@ pub fn set_session_cookie(
         .build();
     cookies.add(cookie);
     Ok(())
+}
+
+/// Signs `user_id` in after register, login or an OAuth sign-in. The browser
+/// gets the session cookie; the mobile app (`x-sketchflow-client: mobile`)
+/// gets the same JWT back to keep in secure storage and send as a bearer
+/// token, and no cookie, so signing out in the app (dropping the token)
+/// can't leave a cookie behind that keeps it signed in.
+pub fn start_session(
+    cookies: &Cookies,
+    state: &AppState,
+    headers: &HeaderMap,
+    user_id: &str,
+) -> Result<Option<String>, AppError> {
+    if bearer::is_mobile_client(headers) {
+        return issue_bearer_token(state, user_id).map(Some);
+    }
+    set_session_cookie(cookies, state, user_id)?;
+    Ok(None)
+}
+
+/// A session JWT for the mobile app.
+pub fn issue_bearer_token(state: &AppState, user_id: &str) -> Result<String, AppError> {
+    jwt::issue_token(
+        user_id,
+        &state.config.jwt_secret,
+        state.config.jwt_session_days,
+    )
 }
 
 /// Clears the session cookie (logout).

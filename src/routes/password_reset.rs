@@ -211,7 +211,10 @@ pub async fn confirm_password_reset(
         user_id = %user.id,
         "Password reset completed"
     );
-    Ok(Json(AuthResponse { user: user.into() }))
+    Ok(Json(AuthResponse {
+        user: user.into(),
+        token: None,
+    }))
 }
 
 /// 32 random bytes, URL-safe.

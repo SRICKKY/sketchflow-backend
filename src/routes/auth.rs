@@ -1,6 +1,6 @@
 use axum::{
     extract::{Query, State},
-    http::header,
+    http::{header, HeaderMap},
     response::Redirect,
     Json,
 };
@@ -52,6 +52,11 @@ pub struct LoginRequest {
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct AuthResponse {
     pub user: PublicUser,
+    /// The session token, only for the mobile app (`x-sketchflow-client:
+    /// mobile`), which sends it back as `Authorization: Bearer <token>`.
+    /// Browsers get the session cookie instead.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -386,6 +391,7 @@ fn validate_credentials(email: &str, password: &str) -> AppResult<()> {
 pub async fn register(
     State(state): State<AppState>,
     cookies: Cookies,
+    headers: HeaderMap,
     AppJson(body): AppJson<RegisterRequest>,
 ) -> AppResult<Json<AuthResponse>> {
     let email = normalize_email(&body.email);
@@ -423,11 +429,14 @@ pub async fn register(
     .fetch_one(&state.db)
     .await?;
 
-    session::set_session_cookie(&cookies, &state, &user.id)?;
+    let token = session::start_session(&cookies, &state, &headers, &user.id)?;
     set_up_first_workspace(&state, &user.id, body.invite_token.as_deref()).await;
     send_welcome_email(&state, &user);
 
-    Ok(Json(AuthResponse { user: user.into() }))
+    Ok(Json(AuthResponse {
+        user: user.into(),
+        token,
+    }))
 }
 
 /// Joins a new account to the workspace it was invited to, if any. Other new
@@ -477,6 +486,7 @@ fn send_welcome_email(state: &AppState, user: &User) {
 pub async fn login(
     State(state): State<AppState>,
     cookies: Cookies,
+    headers: HeaderMap,
     AppJson(body): AppJson<LoginRequest>,
 ) -> AppResult<Json<AuthResponse>> {
     let email = normalize_email(&body.email);
@@ -503,7 +513,7 @@ pub async fn login(
         return Err(invalid());
     }
 
-    session::set_session_cookie(&cookies, &state, &user.id)?;
+    let token = session::start_session(&cookies, &state, &headers, &user.id)?;
     tracing::info!(
         subsystem = "auth",
         event = "login_succeeded",
@@ -511,7 +521,10 @@ pub async fn login(
         "Login succeeded"
     );
 
-    Ok(Json(AuthResponse { user: user.into() }))
+    Ok(Json(AuthResponse {
+        user: user.into(),
+        token,
+    }))
 }
 
 /// Tells the browser to drop every cookie of this site on sign-out, including
@@ -1591,3 +1604,7 @@ mod oauth_tests {
             .unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "mobile_auth_tests.rs"]
+mod mobile_auth_tests;

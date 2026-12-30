@@ -287,6 +287,8 @@ async fn main() {
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .layer(CookieManagerLayer::new())
+        // Before the cookie layer: turns the app's bearer token into the session cookie.
+        .layer(middleware::from_fn(auth::bearer::bearer_session))
         .layer(middleware::from_fn(request_logging::log_request_payload));
 
     let listener = tokio::net::TcpListener::bind(&addr)
