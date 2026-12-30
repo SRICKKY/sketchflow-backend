@@ -50,6 +50,7 @@ docs/                  deployment, Redis cache policy, MCP plan/setup, Paddle sa
 
 - **Errors**: return `AppResult<T>` and use `AppError` variants. The UI shows the `error` string to users, so write messages as plain user-facing sentences. Use `RevisionConflict` for stale `baseRevision`.
 - **Auth**: handlers take `Cookies` + `State<AppState>` and call `require_current_user`. Board access always goes through `authz::require_board_role` / `get_board_access`; never check ownership ad hoc.
+- **Mobile app**: the Expo app (`../sketchflow-app`) sends the same session JWT as `Authorization: Bearer`; `auth/bearer.rs` turns it into the session cookie, so handlers don't change. Sign-in returns the token only with `x-sketchflow-client: mobile` (use `session::start_session`, not `set_session_cookie`, in new sign-in paths). Google/GitHub return to the app through a one-time code and `POST /api/auth/mobile/exchange`. See `docs/mobile-app-auth.md`.
 - **Routes**: older modules register routes inline in `main.rs` and carry `#[utoipa::path]`, listed in `openapi.rs` (Swagger at `/docs`). Newer modules (dashboard, editor, public_links, mcp) expose `router()` and are not in the OpenAPI doc. Follow whichever pattern the module you're editing already uses.
 - **Canvas writes**: every mutation (REST editor routes and MCP tools alike) goes through `editor::store` (`lock_revision`, `apply_patch`, `replace_elements`, `save_presentation`) inside a transaction. It validates with `editor::schema`, bumps the board revision, dedupes by `clientOperationId`, then calls `collaboration::broadcast_editor_operation` so live clients update. Keep new write paths on this pipeline.
 - **Element schema**: `editor/schema.rs` is the server-side source of truth. Adding an element type or field means changing this and `sketchflow-ui/src/types/element.ts` (plus the UI renderer), and usually `routes/mcp/render.rs` for server-side PNG rendering.
@@ -75,4 +76,5 @@ Slide templates work the same way: the curated ones live in the UI (`src/feature
 - Compose ignores `DATABASE_URL`/`REDIS_URL` from `.env` and uses its own services. Without Compose, copy `.env.example` to `.env`.
 - `REDIS_URL` is optional. When set, it's required at startup (collaboration pub/sub across instances).
 - Billing is Paddle only, per paid seat (`PADDLE_*` vars, `PADDLE_PRICE_ID_MONTHLY`/`_YEARLY` are per-seat prices). Paddle sends subscription webhooks to `POST /api/webhooks/paddle`.
+- `MOBILE_AUTH_REDIRECT_URIS` lists where Google/GitHub sign-in may return to the mobile app (exact match, default `sketchflow://auth`).
 - `PUBLIC_BASE_URL` builds OAuth callback URLs and must be HTTPS in production for secure cookies. `FRONTEND_BASE_URL` is where the auth flow redirects to.
