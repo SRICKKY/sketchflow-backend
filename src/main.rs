@@ -218,6 +218,10 @@ async fn main() {
         )
         .route("/api/auth/logout", post(routes::auth::logout))
         .route("/api/auth/session", get(routes::auth::get_session))
+        .route(
+            "/api/auth/mobile/exchange",
+            post(routes::auth::mobile_exchange),
+        )
         .route("/api/profile", patch(routes::profile::update_profile_name))
         .route(
             "/api/profile/password",

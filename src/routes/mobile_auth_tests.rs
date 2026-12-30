@@ -78,6 +78,8 @@ fn app(state: AppState) -> Router {
         .route("/api/auth/register", post(register))
         .route("/api/auth/login", post(login))
         .route("/api/auth/session", get(get_session))
+        .route("/api/auth/mobile/exchange", post(mobile_exchange))
+        .route("/api/auth/github/start", get(github_start))
         .with_state(state)
         .layer(CookieManagerLayer::new())
         .layer(middleware::from_fn(crate::auth::bearer::bearer_session))
@@ -181,5 +183,112 @@ async fn mobile_auth_bearer_token_wins_over_a_cookie_and_bad_tokens_sign_no_one_
     let session = send(&app, session_with_bearer(&tampered)).await;
     assert!(session.body["user"].is_null(), "{}", session.body);
 
+    db.drop_schema().await;
+}
+
+const VERIFIER: &str = "a-long-random-pkce-verifier-made-by-the-mobile-app-0123456789";
+
+fn challenge_for(verifier: &str) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+}
+
+/// Runs the end of a Google/GitHub sign-in started by the app and returns
+/// the one-time code from the redirect to sketchflow://auth.
+async fn mobile_oauth_code(state: &AppState, user_id: &str) -> String {
+    let oauth_state = OAuthState {
+        nonce: "nonce".to_owned(),
+        code_verifier: None,
+        mode: "login".to_owned(),
+        return_to: "sketchflow://auth".to_owned(),
+        issued_at: Utc::now().timestamp(),
+        invite_token: None,
+        mobile_code_challenge: Some(challenge_for(VERIFIER)),
+    };
+    let cookies = Cookies::default();
+    let url = finish_oauth_sign_in(state, &cookies, &oauth_state, user_id)
+        .await
+        .unwrap();
+    assert_eq!(url.scheme(), "sketchflow");
+    assert!(cookies.list().is_empty(), "the app gets no cookie");
+    url.query_pairs()
+        .find(|(key, _)| key == "code")
+        .map(|(_, value)| value.into_owned())
+        .expect("code")
+}
+
+fn exchange(code: &str, verifier: &str) -> Request<Body> {
+    post_json(
+        "/api/auth/mobile/exchange",
+        json!({ "code": code, "codeVerifier": verifier }),
+        false,
+    )
+}
+
+#[tokio::test]
+#[ignore = "needs DASHBOARD_TEST_DATABASE_URL"]
+async fn mobile_auth_oauth_code_is_swapped_once_for_a_token() {
+    let db = TestDb::new().await;
+    let app = app(db.state.clone());
+    let registered = send(
+        &app,
+        post_json(
+            "/api/auth/register",
+            json!({ "email": "ada@test.invalid", "password": "correct horse" }),
+            true,
+        ),
+    )
+    .await;
+    let user_id = registered.body["user"]["id"].as_str().unwrap().to_owned();
+
+    let code = mobile_oauth_code(&db.state, &user_id).await;
+    let swapped = send(&app, exchange(&code, VERIFIER)).await;
+    assert_eq!(swapped.status, StatusCode::OK, "{}", swapped.body);
+    let token = swapped.body["token"].as_str().unwrap();
+    let session = send(&app, session_with_bearer(token)).await;
+    assert_eq!(session.body["user"]["id"], user_id.as_str());
+
+    let again = send(&app, exchange(&code, VERIFIER)).await;
+    assert_eq!(again.status, StatusCode::BAD_REQUEST, "a code works once");
+
+    // The wrong verifier fails, and uses the code up.
+    let code = mobile_oauth_code(&db.state, &user_id).await;
+    let wrong = send(&app, exchange(&code, "another-apps-guess")).await;
+    assert_eq!(wrong.status, StatusCode::BAD_REQUEST);
+    let right_after = send(&app, exchange(&code, VERIFIER)).await;
+    assert_eq!(right_after.status, StatusCode::BAD_REQUEST);
+
+    // An expired code fails.
+    let code = mobile_oauth_code(&db.state, &user_id).await;
+    sqlx::query("UPDATE mobile_auth_codes SET expires_at = now() - interval '1 second' WHERE code_hash = $1")
+        .bind(hash_mobile_auth_code(&code))
+        .execute(&db.state.db)
+        .await
+        .unwrap();
+    let expired = send(&app, exchange(&code, VERIFIER)).await;
+    assert_eq!(expired.status, StatusCode::BAD_REQUEST);
+    assert!(expired.body["error"].is_string());
+
+    db.drop_schema().await;
+}
+
+#[tokio::test]
+#[ignore = "needs DASHBOARD_TEST_DATABASE_URL"]
+async fn mobile_auth_start_without_a_pkce_challenge_returns_to_the_app_with_an_error() {
+    let db = TestDb::new().await;
+    let app = app(db.state.clone());
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get("/api/auth/github/start?return_to=sketchflow%3A%2F%2Fauth")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let location = response.headers()[header::LOCATION].to_str().unwrap();
+    assert_eq!(
+        location,
+        "sketchflow://auth?error=invalid_request&provider=github"
+    );
     db.drop_schema().await;
 }

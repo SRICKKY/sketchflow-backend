@@ -16,6 +16,9 @@ pub struct AppConfig {
     pub github_client_secret: Option<String>,
     pub frontend_base_url: String,
     pub cors_allowed_origins: Vec<String>,
+    /// Where Google/GitHub sign-in may hand back to the mobile app, e.g.
+    /// `sketchflow://auth`. Exact matches only.
+    pub mobile_auth_redirect_uris: Vec<String>,
     pub asset_storage_dir: String,
     pub s3_bucket: Option<String>,
     pub s3_region: Option<String>,
@@ -95,6 +98,11 @@ impl AppConfig {
                 .trim_end_matches('/')
                 .to_string(),
             cors_allowed_origins,
+            mobile_auth_redirect_uris: env_var("MOBILE_AUTH_REDIRECT_URIS", "sketchflow://auth")
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
             asset_storage_dir: env_var("ASSET_STORAGE_DIR", "./uploads"),
             s3_bucket: env_option("S3_BUCKET"),
             s3_region: preferred_env("S3_REGION", "AWS_REGION")

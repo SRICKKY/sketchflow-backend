@@ -74,6 +74,9 @@ pub struct GoogleStartQuery {
     mode: Option<String>,
     return_to: Option<String>,
     invite_token: Option<String>,
+    /// The mobile app's PKCE challenge (S256), required when `return_to` is
+    /// the app's redirect URI.
+    code_challenge: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -88,6 +91,9 @@ pub struct GithubStartQuery {
     mode: Option<String>,
     return_to: Option<String>,
     invite_token: Option<String>,
+    /// The mobile app's PKCE challenge (S256), required when `return_to` is
+    /// the app's redirect URI.
+    code_challenge: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -107,6 +113,11 @@ struct OAuthState {
     /// Workspace invite to accept if this sign-in creates the account.
     #[serde(default)]
     invite_token: Option<String>,
+    /// Set when the mobile app started this sign-in: its PKCE challenge, to
+    /// check at POST /api/auth/mobile/exchange. `return_to` is then the
+    /// app's redirect URI.
+    #[serde(default)]
+    mobile_code_challenge: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -211,6 +222,202 @@ fn oauth_success_url(state: &AppState, return_to: &str) -> AppResult<Url> {
     frontend_url(state, return_to)
 }
 
+// --- Google/GitHub sign-in from the mobile app ------------------------------
+//
+// The app opens /api/auth/{google,github}/start in the system browser with
+// return_to set to its redirect URI (sketchflow://auth) and a PKCE
+// code_challenge. When sign-in succeeds the browser is sent to
+// sketchflow://auth?code=<one-time code>, and the app swaps the code and its
+// code_verifier for a session token at POST /api/auth/mobile/exchange. The
+// verifier means a code caught by another app that claims the same URL
+// scheme is useless to it.
+
+/// How long the app has to exchange a code.
+const MOBILE_AUTH_CODE_TTL_SECONDS: i64 = 120;
+
+enum MobileSignIn {
+    No,
+    Yes {
+        redirect_uri: String,
+        code_challenge: String,
+    },
+    MissingChallenge {
+        redirect_uri: String,
+    },
+}
+
+fn is_mobile_redirect_uri(state: &AppState, value: &str) -> bool {
+    state
+        .config
+        .mobile_auth_redirect_uris
+        .iter()
+        .any(|allowed| allowed == value)
+}
+
+/// An S256 PKCE challenge: base64url of a SHA-256 digest, 43 characters.
+fn is_valid_code_challenge(value: &str) -> bool {
+    value.len() == 43
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn mobile_sign_in(
+    state: &AppState,
+    return_to: &Option<String>,
+    code_challenge: &Option<String>,
+) -> MobileSignIn {
+    let Some(redirect_uri) = return_to
+        .as_deref()
+        .filter(|value| is_mobile_redirect_uri(state, value))
+    else {
+        return MobileSignIn::No;
+    };
+    match code_challenge
+        .as_deref()
+        .filter(|value| is_valid_code_challenge(value))
+    {
+        Some(code_challenge) => MobileSignIn::Yes {
+            redirect_uri: redirect_uri.to_owned(),
+            code_challenge: code_challenge.to_owned(),
+        },
+        None => MobileSignIn::MissingChallenge {
+            redirect_uri: redirect_uri.to_owned(),
+        },
+    }
+}
+
+/// The app's redirect URI with `pairs` added to its query.
+fn mobile_redirect(redirect_uri: &str, pairs: &[(&str, &str)]) -> AppResult<Redirect> {
+    let mut url = Url::parse(redirect_uri).map_err(|error| {
+        AppError::Internal(anyhow::anyhow!(
+            "invalid MOBILE_AUTH_REDIRECT_URIS entry: {error}"
+        ))
+    })?;
+    url.query_pairs_mut().extend_pairs(pairs);
+    Ok(Redirect::temporary(url.as_str()))
+}
+
+fn hash_mobile_auth_code(code: &str) -> String {
+    hex::encode(Sha256::digest(code.as_bytes()))
+}
+
+/// Where a successful Google/GitHub sign-in goes next. The browser gets the
+/// session cookie and its page; the mobile app gets a one-time code on its
+/// redirect URI.
+async fn finish_oauth_sign_in(
+    state: &AppState,
+    cookies: &Cookies,
+    oauth_state: &OAuthState,
+    user_id: &str,
+) -> AppResult<Url> {
+    let Some(code_challenge) = oauth_state.mobile_code_challenge.as_deref() else {
+        session::set_session_cookie(cookies, state, user_id)?;
+        return oauth_success_url(state, &oauth_state.return_to);
+    };
+    if !is_mobile_redirect_uri(state, &oauth_state.return_to) {
+        return Err(AppError::Internal(anyhow::anyhow!(
+            "mobile sign-in state without an allowed redirect URI"
+        )));
+    }
+    let code = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    sqlx::query("DELETE FROM mobile_auth_codes WHERE expires_at < now() - interval '1 day'")
+        .execute(&state.db)
+        .await?;
+    sqlx::query(
+        r#"
+        INSERT INTO mobile_auth_codes (code_hash, user_id, code_challenge, expires_at)
+        VALUES ($1, $2, $3, now() + make_interval(secs => $4))
+        "#,
+    )
+    .bind(hash_mobile_auth_code(&code))
+    .bind(user_id)
+    .bind(code_challenge)
+    .bind(MOBILE_AUTH_CODE_TTL_SECONDS as f64)
+    .execute(&state.db)
+    .await?;
+    let mut url = Url::parse(&oauth_state.return_to).map_err(|error| {
+        AppError::Internal(anyhow::anyhow!(
+            "invalid MOBILE_AUTH_REDIRECT_URIS entry: {error}"
+        ))
+    })?;
+    url.query_pairs_mut().append_pair("code", &code);
+    Ok(url)
+}
+
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileExchangeRequest {
+    /// The one-time code from the `sketchflow://auth?code=...` redirect.
+    pub code: String,
+    /// The PKCE verifier whose S256 challenge the app sent to `start`.
+    pub code_verifier: String,
+}
+
+/// Swap a mobile sign-in code for a session token.
+#[utoipa::path(
+    post,
+    path = "/api/auth/mobile/exchange",
+    tag = "auth",
+    request_body = MobileExchangeRequest,
+    responses(
+        (status = 200, description = "Signed in; the body carries the session token", body = AuthResponse),
+        (status = 400, description = "The code is unknown, used, expired or doesn't match the verifier")
+    )
+)]
+pub async fn mobile_exchange(
+    State(state): State<AppState>,
+    AppJson(body): AppJson<MobileExchangeRequest>,
+) -> AppResult<Json<AuthResponse>> {
+    let invalid = || {
+        tracing::warn!(
+            subsystem = "auth",
+            event = "mobile_exchange_failed",
+            "Mobile sign-in code exchange failed"
+        );
+        AppError::BadRequest("This sign-in has expired. Please sign in again.".to_string())
+    };
+    if body.code.len() > 128 || body.code_verifier.len() > 128 {
+        return Err(invalid());
+    }
+    // Used once, whether or not the verifier matches, so a code can't be
+    // retried with guessed verifiers.
+    let claimed = sqlx::query_as::<_, (String, String)>(
+        r#"
+        UPDATE mobile_auth_codes
+        SET used_at = now()
+        WHERE code_hash = $1 AND used_at IS NULL AND expires_at > now()
+        RETURNING user_id, code_challenge
+        "#,
+    )
+    .bind(hash_mobile_auth_code(&body.code))
+    .fetch_optional(&state.db)
+    .await?;
+    let Some((user_id, code_challenge)) = claimed else {
+        return Err(invalid());
+    };
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(body.code_verifier.as_bytes()));
+    if challenge != code_challenge {
+        return Err(invalid());
+    }
+    let user = sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = $1")
+        .bind(&user_id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(invalid)?;
+    let token = session::issue_bearer_token(&state, &user.id)?;
+    tracing::info!(
+        subsystem = "auth",
+        event = "mobile_exchange_succeeded",
+        user_id = %user.id,
+        "Mobile sign-in completed"
+    );
+    Ok(Json(AuthResponse {
+        user: user.into(),
+        token: Some(token),
+    }))
+}
+
 fn safe_auth_mode(value: Option<&str>) -> &str {
     if value == Some("register") {
         "register"
@@ -287,6 +494,9 @@ fn oauth_error_redirect(
         reason = error,
         "OAuth authentication failed"
     );
+    if is_mobile_redirect_uri(state, return_to) {
+        return mobile_redirect(return_to, &[("error", error), ("provider", provider)]);
+    }
     let path = if mode == "register" {
         "/register"
     } else {
@@ -615,7 +825,20 @@ pub async fn google_start(
     Query(query): Query<GoogleStartQuery>,
 ) -> AppResult<Redirect> {
     let mode = safe_auth_mode(query.mode.as_deref()).to_string();
-    let return_to = safe_auth_return_to(&state.config.public_base_url, query.return_to.as_deref());
+    let (return_to, mobile_code_challenge) =
+        match mobile_sign_in(&state, &query.return_to, &query.code_challenge) {
+            MobileSignIn::No => (
+                safe_auth_return_to(&state.config.public_base_url, query.return_to.as_deref()),
+                None,
+            ),
+            MobileSignIn::Yes {
+                redirect_uri,
+                code_challenge,
+            } => (redirect_uri, Some(code_challenge)),
+            MobileSignIn::MissingChallenge { redirect_uri } => {
+                return google_error_redirect(&state, &mode, &redirect_uri, "invalid_request");
+            }
+        };
     let (Some(client_id), Some(_)) = (
         state.config.google_client_id.as_deref(),
         state.config.google_client_secret.as_deref(),
@@ -634,6 +857,7 @@ pub async fn google_start(
         invite_token: query
             .invite_token
             .filter(|token| !token.trim().is_empty() && token.len() <= 128),
+        mobile_code_challenge,
     };
     let cookie_value = sign_oauth_state(&oauth_state, &state.config.jwt_secret)?;
     let cookie = Cookie::build((GOOGLE_STATE_COOKIE, cookie_value))
@@ -776,7 +1000,7 @@ pub async fn google_callback(
         }
     };
     let OAuthUser { user, created } = oauth_user;
-    session::set_session_cookie(&cookies, &state, &user.id)?;
+    let destination = finish_oauth_sign_in(&state, &cookies, &oauth_state, &user.id).await?;
     if created {
         set_up_first_workspace(&state, &user.id, oauth_state.invite_token.as_deref()).await;
         send_welcome_email(&state, &user);
@@ -788,7 +1012,6 @@ pub async fn google_callback(
         user_id = %user.id,
         "OAuth login succeeded"
     );
-    let destination = oauth_success_url(&state, &oauth_state.return_to)?;
     Ok(Redirect::temporary(destination.as_str()))
 }
 
@@ -809,7 +1032,20 @@ pub async fn github_start(
     Query(query): Query<GithubStartQuery>,
 ) -> AppResult<Redirect> {
     let mode = safe_auth_mode(query.mode.as_deref()).to_string();
-    let return_to = safe_auth_return_to(&state.config.public_base_url, query.return_to.as_deref());
+    let (return_to, mobile_code_challenge) =
+        match mobile_sign_in(&state, &query.return_to, &query.code_challenge) {
+            MobileSignIn::No => (
+                safe_auth_return_to(&state.config.public_base_url, query.return_to.as_deref()),
+                None,
+            ),
+            MobileSignIn::Yes {
+                redirect_uri,
+                code_challenge,
+            } => (redirect_uri, Some(code_challenge)),
+            MobileSignIn::MissingChallenge { redirect_uri } => {
+                return github_error_redirect(&state, &mode, &redirect_uri, "invalid_request");
+            }
+        };
     let (Some(client_id), Some(_)) = (
         state.config.github_client_id.as_deref(),
         state.config.github_client_secret.as_deref(),
@@ -826,6 +1062,7 @@ pub async fn github_start(
         invite_token: query
             .invite_token
             .filter(|token| !token.trim().is_empty() && token.len() <= 128),
+        mobile_code_challenge,
     };
     let cookie_value = sign_oauth_state(&oauth_state, &state.config.jwt_secret)?;
     let cookie = Cookie::build((GITHUB_STATE_COOKIE, cookie_value))
@@ -956,7 +1193,7 @@ pub async fn github_callback(
         }
     };
     let OAuthUser { user, created } = oauth_user;
-    session::set_session_cookie(&cookies, &state, &user.id)?;
+    let destination = finish_oauth_sign_in(&state, &cookies, &oauth_state, &user.id).await?;
     if created {
         set_up_first_workspace(&state, &user.id, oauth_state.invite_token.as_deref()).await;
         send_welcome_email(&state, &user);
@@ -968,7 +1205,6 @@ pub async fn github_callback(
         user_id = %user.id,
         "OAuth login succeeded"
     );
-    let destination = oauth_success_url(&state, &oauth_state.return_to)?;
     Ok(Redirect::temporary(destination.as_str()))
 }
 
@@ -1474,6 +1710,24 @@ mod oauth_tests {
     }
 
     #[test]
+    fn accepts_only_s256_shaped_pkce_challenges() {
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(b"verifier"));
+        assert!(is_valid_code_challenge(&challenge));
+        assert!(!is_valid_code_challenge("plain-verifier"));
+        assert!(!is_valid_code_challenge(&format!("{}=", &challenge[..42])));
+    }
+
+    #[test]
+    fn mobile_redirect_adds_the_query_to_the_app_uri() {
+        let redirect = mobile_redirect("sketchflow://auth", &[("error", "cancelled")]).unwrap();
+        let response = axum::response::IntoResponse::into_response(redirect);
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            "sketchflow://auth?error=cancelled"
+        );
+    }
+
+    #[test]
     fn signed_oauth_state_round_trips_and_rejects_tampering() {
         let state = OAuthState {
             nonce: "random-oauth-state".to_string(),
@@ -1482,6 +1736,7 @@ mod oauth_tests {
             return_to: "/dashboard?tab=recent".to_string(),
             issued_at: Utc::now().timestamp(),
             invite_token: Some("invite-token".to_string()),
+            mobile_code_challenge: None,
         };
         let cookie = sign_oauth_state(&state, "test-secret").unwrap();
 
