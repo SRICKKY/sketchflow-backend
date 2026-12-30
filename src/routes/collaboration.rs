@@ -21,7 +21,7 @@ use tokio::time::{Duration, Instant};
 use tower_cookies::Cookies;
 
 use crate::{
-    auth::session,
+    auth::{bearer::BearerSession, session},
     authz::{self, BoardRole},
     error::{AppError, AppResult},
     models::User,
@@ -791,9 +791,10 @@ pub async fn websocket(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
     request_id: Option<Extension<RequestId>>,
+    bearer: Option<Extension<BearerSession>>,
 ) -> AppResult<Response> {
     // WebSockets do not receive browser CORS enforcement, so validate Origin explicitly.
-    validate_origin(&state, &headers)?;
+    validate_origin(&state, &headers, bearer.is_some())?;
     let user = session::require_current_user(&cookies, &state).await?;
     let access =
         authz::require_board_role(&state.db, &board_id, &user.id, BoardRole::Viewer).await?;
@@ -818,22 +819,26 @@ pub async fn websocket(
 }
 
 /// Rejects browser WebSocket handshakes from origins outside the configured allowlist.
-fn validate_origin(state: &AppState, headers: &HeaderMap) -> AppResult<()> {
-    let origin = headers
-        .get(ORIGIN)
-        .and_then(|value| value.to_str().ok())
-        .ok_or_else(|| AppError::Forbidden("WebSocket origin is not allowed.".to_string()))?;
-    if state
-        .config
-        .cors_allowed_origins
-        .iter()
-        .any(|allowed| allowed == origin)
-    {
+fn validate_origin(state: &AppState, headers: &HeaderMap, bearer: bool) -> AppResult<()> {
+    if origin_allowed(&state.config.cors_allowed_origins, headers, bearer) {
         Ok(())
     } else {
         Err(AppError::Forbidden(
             "WebSocket origin is not allowed.".to_string(),
         ))
+    }
+}
+
+/// A browser always sends Origin on a WebSocket, and it must be one of ours,
+/// so another site can't open the socket with a visitor's cookie. The mobile
+/// app sends no Origin; it is let in only when it signed in with a bearer
+/// token, which a browser can't attach to a WebSocket.
+fn origin_allowed(allowed_origins: &[String], headers: &HeaderMap, bearer: bool) -> bool {
+    match headers.get(ORIGIN) {
+        None => bearer,
+        Some(origin) => origin
+            .to_str()
+            .is_ok_and(|origin| allowed_origins.iter().any(|allowed| allowed == origin)),
     }
 }
 
@@ -1797,6 +1802,27 @@ impl BoardRole {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn websocket_origin_must_be_ours_and_only_bearer_sessions_may_omit_it() {
+        let allowed = vec!["https://sketchflow.online".to_string()];
+        let with_origin = |origin: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(ORIGIN, origin.parse().unwrap());
+            headers
+        };
+        let ours = with_origin("https://sketchflow.online");
+        let other = with_origin("https://evil.example");
+        let none = HeaderMap::new();
+
+        assert!(origin_allowed(&allowed, &ours, false));
+        assert!(!origin_allowed(&allowed, &other, false));
+        // A bearer token doesn't excuse a foreign Origin.
+        assert!(!origin_allowed(&allowed, &other, true));
+        // No Origin: the mobile app with its bearer token, never a cookie.
+        assert!(origin_allowed(&allowed, &none, true));
+        assert!(!origin_allowed(&allowed, &none, false));
+    }
 
     fn element(id: &str, element_type: &str) -> Value {
         json!({"id": id, "type": element_type})
