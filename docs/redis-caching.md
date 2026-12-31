@@ -13,7 +13,7 @@ for credentials; never commit the connection URL.
 | Saved-template list | User and workspace context | 24 hours | The cache is deleted after save, import, and delete operations. Built-in templates ship with the UI and are not cached here. |
 | Billing overview | User | Up to 5 hours | Successful payments invalidate it. Active billing entries expire from cache no later than their subscription expiry. |
 | Invoice list | User | 5 hours | Successful payments, and renaming or deleting a workspace, invalidate it. The per-workspace invoice list is not cached. |
-| Collaboration snapshot elements | Board and current revision | 5 hours | Authorization and current revision are checked before a cache hit is used; revision changes make older entries unreachable, and they expire by TTL. |
+| Collaboration snapshot elements | Board (one entry per board) | 14 days | Authorization and the board's current revision are checked before a cache hit is used. The entry holds the revision it was read at; after an edit the next read finds it out of date, loads the board from PostgreSQL and overwrites the entry. Boards nobody edits stay cached until the TTL. |
 | Dashboard board thumbnails (PNG) | Board (one entry per board) | 14 days | `GET /api/boards/{id}/thumbnail`. Authorization is checked on every request; the entry stores the revision it was drawn at, so an edit makes it stale and the next request draws it again. The browser keeps a thumbnail for 30 days only when the URL carries `?v=` (the board's `updatedAt`). |
 
 ## Clearing a user's cached data
@@ -32,7 +32,11 @@ overview and invoices. Board snapshots are per board and checked against the
 board's revision, so they are left alone. Per-user keys must end with the user
 id, or continue with `:` after it, so that a clear finds them.
 
-Values larger than 1 MiB are not cached. If Redis cache reads or writes fail
+Values larger than 1 MiB are not cached. Board snapshots are the largest
+entries and live for 14 days, so give the cache an eviction policy that drops
+the least recently used keys with a TTL when memory is full (`volatile-lru`,
+the ElastiCache default); an evicted snapshot is simply read from PostgreSQL
+again. If Redis cache reads or writes fail
 after startup, the handler logs a warning and continues with PostgreSQL. With
 `REDIS_URL` configured, Redis initialization at startup remains required by
 the existing collaboration Pub/Sub setup.
