@@ -14,6 +14,7 @@ for credentials; never commit the connection URL.
 | Billing overview | User | Up to 5 hours | Successful payments invalidate it. Active billing entries expire from cache no later than their subscription expiry. |
 | Invoice list | User | 5 hours | Successful payments, and renaming or deleting a workspace, invalidate it. The per-workspace invoice list is not cached. |
 | Collaboration snapshot elements | Board (one entry per board) | 14 days | Authorization and the board's current revision are checked before a cache hit is used. The entry holds the revision it was read at; after an edit the next read finds it out of date, loads the board from PostgreSQL and overwrites the entry. Boards nobody edits stay cached until the TTL. |
+| Dashboard board thumbnails (PNG) | Board (one entry per board) | 14 days | `GET /api/boards/{id}/thumbnail`. Authorization is checked on every request; the entry stores the revision it was drawn at, so an edit makes it stale and the next request draws it again. The browser keeps a thumbnail for 30 days only when the URL carries `?v=` (the board's `updatedAt`). |
 
 ## Clearing a user's cached data
 

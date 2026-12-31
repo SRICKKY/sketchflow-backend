@@ -1141,6 +1141,17 @@ pub(super) fn board_svg(
     images: &HashMap<String, String>,
     debug: bool,
 ) -> String {
+    board_svg_with_background(elements, view, images, debug, Some(BACKGROUND))
+}
+
+/// [`board_svg`] with a chosen paper colour, or none for a transparent image.
+fn board_svg_with_background(
+    elements: &[Value],
+    view: &View,
+    images: &HashMap<String, String>,
+    debug: bool,
+    background: Option<&str>,
+) -> String {
     let b = view.bounds;
     let mut visible: Vec<&Value> = elements
         .iter()
@@ -1188,9 +1199,17 @@ pub(super) fn board_svg(
     } else {
         String::new()
     };
+    let paper = background
+        .map(|fill| {
+            format!(
+                r#"<rect x="{}" y="{}" width="{}" height="{}" fill="{fill}"/>"#,
+                b.x, b.y, b.width, b.height
+            )
+        })
+        .unwrap_or_default();
     format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="{} {} {} {}" width="{}" height="{}"><rect x="{}" y="{}" width="{}" height="{}" fill="{BACKGROUND}"/><defs>{defs}</defs>{body}{overlay}</svg>"#,
-        b.x, b.y, b.width, b.height, view.width, view.height, b.x, b.y, b.width, b.height
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="{} {} {} {}" width="{}" height="{}">{paper}<defs>{defs}</defs>{body}{overlay}</svg>"#,
+        b.x, b.y, b.width, b.height, view.width, view.height
     )
 }
 
@@ -1257,6 +1276,61 @@ async fn load_images(
     images
 }
 
+/// Dashboard thumbnail size in pixels: twice the 320x145 card, for sharp
+/// previews on high-density screens.
+pub(crate) const THUMBNAIL_WIDTH: u32 = 640;
+pub(crate) const THUMBNAIL_HEIGHT: u32 = 290;
+/// Space kept clear around the drawing, in thumbnail pixels.
+const THUMBNAIL_PADDING: f64 = 36.0;
+
+/// Fits every element into the thumbnail, centred, without enlarging a small
+/// drawing past 2x. `None` when the board has nothing to draw.
+fn thumbnail_view(elements: &[Value]) -> Option<View> {
+    let content = union_all(elements)?;
+    let width = f64::from(THUMBNAIL_WIDTH);
+    let height = f64::from(THUMBNAIL_HEIGHT);
+    let scale = ((width - THUMBNAIL_PADDING * 2.0) / content.width.max(1.0))
+        .min((height - THUMBNAIL_PADDING * 2.0) / content.height.max(1.0))
+        .min(MAX_AUTO_SCALE);
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let world_width = width / scale;
+    let world_height = height / scale;
+    Some(View {
+        bounds: Bounds {
+            x: content.x + content.width / 2.0 - world_width / 2.0,
+            y: content.y + content.height / 2.0 - world_height / 2.0,
+            width: world_width,
+            height: world_height,
+        },
+        scale,
+        width: THUMBNAIL_WIDTH,
+        height: THUMBNAIL_HEIGHT,
+    })
+}
+
+/// Renders a board's dashboard thumbnail as a PNG with a transparent
+/// background, so the card's own paper colour shows through. `None` for an
+/// empty board. The caller checks the user's access first.
+pub(crate) async fn render_thumbnail(
+    app: &AppState,
+    board_id: &str,
+    elements: Vec<Value>,
+) -> AppResult<Option<Vec<u8>>> {
+    let Some(view) = thumbnail_view(&elements) else {
+        return Ok(None);
+    };
+    let images = load_images(app, board_id, &elements, &view).await;
+    let png = tokio::task::spawn_blocking(move || {
+        let svg = board_svg_with_background(&elements, &view, &images, false, None);
+        rasterize(&svg, &view)
+    })
+    .await
+    .map_err(|error| AppError::Internal(anyhow::anyhow!(error)))??;
+    Ok(Some(png))
+}
+
 pub(super) struct Rendered {
     pub png: Vec<u8>,
     pub summary: Value,
@@ -1320,6 +1394,35 @@ mod tests {
             "roundness": "round", "roughness": 0, "seed": 1, "groupId": null,
             "zIndex": 1, "locked": false,
         })
+    }
+
+    #[test]
+    fn thumbnail_fits_and_centres_the_drawing() {
+        assert!(thumbnail_view(&[]).is_none());
+        // Wide drawing: limited by width.
+        let elements = vec![shape("a", "rectangle", 0.0, 0.0, 1136.0, 100.0)];
+        let view = thumbnail_view(&elements).unwrap();
+        assert_eq!(
+            (view.width, view.height),
+            (THUMBNAIL_WIDTH, THUMBNAIL_HEIGHT)
+        );
+        assert!((view.scale - 0.5).abs() < 1e-9);
+        assert!((view.bounds.x + 72.0).abs() < 1e-9);
+        assert!((view.bounds.y + view.bounds.height / 2.0 - 50.0).abs() < 1e-9);
+        // A tiny drawing is enlarged at most 2x.
+        let small = vec![shape("b", "rectangle", 10.0, 10.0, 20.0, 20.0)];
+        assert!((thumbnail_view(&small).unwrap().scale - MAX_AUTO_SCALE).abs() < 1e-9);
+    }
+
+    #[test]
+    fn thumbnail_svg_has_no_paper() {
+        let elements = vec![shape("a", "rectangle", 0.0, 0.0, 100.0, 100.0)];
+        let view = thumbnail_view(&elements).unwrap();
+        let svg = board_svg_with_background(&elements, &view, &HashMap::new(), false, None);
+        assert!(!svg.contains(BACKGROUND));
+        assert!(board_svg(&elements, &view, &HashMap::new(), false).contains(BACKGROUND));
+        let png = rasterize(&svg, &view).unwrap();
+        assert!(png.starts_with(b"\x89PNG"));
     }
 
     fn label(id: &str, container: &str, text: &str, x: f64, y: f64, w: f64) -> Value {

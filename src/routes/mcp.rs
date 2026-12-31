@@ -8,6 +8,7 @@ pub mod oauth;
 mod ops;
 mod presentation;
 mod render;
+pub(crate) use render::render_thumbnail;
 mod rough;
 mod routing;
 pub(crate) mod workspaces;
