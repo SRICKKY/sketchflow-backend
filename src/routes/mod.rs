@@ -14,5 +14,6 @@ pub mod password_reset;
 pub mod profile;
 pub mod public_links;
 pub mod slide_templates;
+pub mod thumbnails;
 pub mod uploads;
 pub mod workspaces;

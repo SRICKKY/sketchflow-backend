@@ -280,6 +280,7 @@ async fn main() {
         .merge(routes::public_links::router())
         .merge(routes::library::router())
         .merge(routes::slide_templates::router())
+        .merge(routes::thumbnails::router())
         .merge(routes::workspaces::router())
         .with_state(state.clone())
         .merge(routes::mcp::oauth::router(state.clone()))
