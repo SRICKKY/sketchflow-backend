@@ -256,7 +256,7 @@ mod tests {
 
         // Board snapshots are shared by everyone on a board, never per user.
         let board = "b7n2fq0zx3k9ma5tc8wdlr1e";
-        let snapshot = collaboration::snapshot_cache_key(board, 42);
+        let snapshot = collaboration::snapshot_cache_key(board);
         assert!(
             !cleared_by(user, &snapshot),
             "clear would delete {snapshot}"

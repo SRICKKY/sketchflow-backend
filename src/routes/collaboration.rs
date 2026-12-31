@@ -35,7 +35,11 @@ const MAX_BATCH_ELEMENTS: usize = 500;
 const MAX_SELECTION_SIZE: usize = 100;
 const ROOM_CAPACITY: usize = 256;
 const MAX_MESSAGES_PER_SECOND: usize = 60;
-const SNAPSHOT_CACHE_TTL_SECONDS: u64 = 5 * 60 * 60;
+/// Board snapshots stay cached for two weeks. Each board has one entry, holding
+/// the revision it was read at: an edit bumps the board's revision, so the next
+/// read sees the entry is out of date and replaces it. Boards nobody edits keep
+/// being served from the cache until the entry expires.
+const SNAPSHOT_CACHE_TTL_SECONDS: u64 = 14 * 24 * 60 * 60;
 
 // Version the JSON protocol and shared Redis channel independently of the HTTP API.
 const PROTOCOL_VERSION: u64 = 1;
@@ -699,7 +703,7 @@ pub async fn snapshot(
     let mut snapshot_cache_hit = false;
     let mut cached_snapshot = None;
     if let Some(revision) = revision {
-        let cache_key = snapshot_cache_key(&board_id, revision);
+        let cache_key = snapshot_cache_key(&board_id);
         let cache_read_started = Instant::now();
         match state.cache.get_json::<SnapshotResponse>(&cache_key).await {
             Ok(Some(snapshot))
@@ -707,11 +711,14 @@ pub async fn snapshot(
             {
                 cached_snapshot = Some(snapshot);
             }
+            // The board was edited since this entry was cached: load it again
+            // below, which replaces the entry.
+            Ok(Some(snapshot)) if snapshot.board_id == board_id => {}
             Ok(Some(_)) => tracing::warn!(
                 subsystem = "cache",
                 event = "redis_cache_value_mismatch",
                 cache = "board_snapshot",
-                "Ignoring snapshot cache entry with mismatched revision"
+                "Ignoring snapshot cache entry for another board"
             ),
             Ok(None) => {}
             Err(error) => tracing::warn!(
@@ -735,7 +742,7 @@ pub async fn snapshot(
         let result = load_snapshot(&state, &board_id).await?;
         snapshot_load_ms = snapshot_load_started.elapsed().as_secs_f64() * 1000.0;
 
-        let cache_key = snapshot_cache_key(&board_id, result.revision);
+        let cache_key = snapshot_cache_key(&board_id);
         let cache_write_started = Instant::now();
         if let Err(error) = state
             .cache
@@ -776,9 +783,11 @@ pub async fn snapshot(
     Ok(Json(result))
 }
 
-pub(crate) fn snapshot_cache_key(board_id: &str, revision: i64) -> String {
+/// One cache entry per board. The revision lives in the cached value, so a
+/// newer read overwrites the board's entry instead of adding another one.
+pub(crate) fn snapshot_cache_key(board_id: &str) -> String {
     format!(
-        "sketchflow:api-cache:v1:{}:board-snapshot:{board_id}:{revision}",
+        "sketchflow:api-cache:v1:{}:board-snapshot:{board_id}",
         crate::request_logging::app_environment()
     )
 }
@@ -1797,6 +1806,14 @@ impl BoardRole {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_cache_has_one_entry_per_board() {
+        let key = snapshot_cache_key("b7n2fq0zx3k9ma5tc8wdlr1e");
+        assert!(key.ends_with(":board-snapshot:b7n2fq0zx3k9ma5tc8wdlr1e"));
+        assert_ne!(key, snapshot_cache_key("c8p3gr1ay4l0nb6ud9xems2f"));
+        assert_eq!(SNAPSHOT_CACHE_TTL_SECONDS, 14 * 24 * 60 * 60);
+    }
 
     fn element(id: &str, element_type: &str) -> Value {
         json!({"id": id, "type": element_type})
