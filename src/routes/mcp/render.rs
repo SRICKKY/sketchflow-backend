@@ -956,6 +956,300 @@ fn note(element: &Value, pattern_id: &str) -> String {
     out
 }
 
+/// The strip across a code block's top that names its language, and the
+/// spacing around its code, as the UI draws them (`CODE_HEADER`...).
+const CODE_HEADER: f64 = 28.0;
+const CODE_PADDING: f64 = 16.0;
+const CODE_LINE_HEIGHT: f64 = 1.5;
+const CODE_TAB: &str = "    ";
+
+/// Background, header, border, label and text colours of a code block.
+fn code_palette(theme: &str) -> [&'static str; 5] {
+    if theme == "light" {
+        ["#f6faf8", "#e9f2ee", "#cfe2d9", "#5b756b", "#1c2b25"]
+    } else {
+        ["#11201b", "#0c1814", "#1f3a31", "#7fa396", "#e3ede8"]
+    }
+}
+
+fn code_language_name(language: &str) -> &'static str {
+    match language {
+        "javascript" => "JavaScript",
+        "typescript" => "TypeScript",
+        "json" => "JSON",
+        "python" => "Python",
+        "sql" => "SQL",
+        "bash" => "Shell",
+        "yaml" => "YAML",
+        "rust" => "Rust",
+        "go" => "Go",
+        "java" => "Java",
+        "html" => "HTML",
+        "css" => "CSS",
+        _ => "Plain text",
+    }
+}
+
+/// The code as the board lays it out: tabs as four spaces, and long lines
+/// wrapped at the character that no longer fits.
+fn code_rows(code: &str, columns: usize) -> Vec<String> {
+    let columns = columns.max(1);
+    let mut rows = Vec::new();
+    for line in code.replace('\t', CODE_TAB).split('\n') {
+        let chars: Vec<char> = line.chars().collect();
+        if chars.is_empty() {
+            rows.push(String::new());
+            continue;
+        }
+        for chunk in chars.chunks(columns) {
+            rows.push(chunk.iter().collect());
+        }
+    }
+    rows
+}
+
+/// The width of one character of a code block's monospaced font.
+fn code_char_width(font_size: f64) -> f64 {
+    fonts::Measure::new("mono", false, font_size).width(&"M".repeat(40)) / 40.0
+}
+
+fn code_columns(width: f64, font_size: f64) -> usize {
+    ((width - CODE_PADDING * 2.0).max(8.0) / code_char_width(font_size).max(0.1)).floor() as usize
+}
+
+/// The height that shows every line of a code block, as the board fits it.
+pub(super) fn code_block_height(code: &str, width: f64, font_size: f64) -> f64 {
+    let rows = code_rows(code, code_columns(width, font_size)).len().max(1);
+    CODE_HEADER + CODE_PADDING * 1.75 + rows as f64 * font_size * CODE_LINE_HEIGHT
+}
+
+/// A code block in its own colours. The server image draws the code in one
+/// colour; the board also colours it by language.
+fn code_block(element: &Value) -> String {
+    let (x, y) = (number(element, "x"), number(element, "y"));
+    let (w, h) = (
+        number(element, "width").max(0.0),
+        number(element, "height").max(0.0),
+    );
+    let size = element["fontSize"]
+        .as_f64()
+        .filter(|s| *s > 0.0)
+        .unwrap_or(14.0);
+    let [background, header, border, label, ink] = code_palette(text(element, "codeTheme"));
+    let radius = panel_radius(element);
+    let columns = code_columns(w, size);
+    let line_height = size * CODE_LINE_HEIGHT;
+    let top = y + CODE_HEADER + CODE_PADDING * 0.75;
+    let clip = format!(
+        "code-{}",
+        text(element, "id")
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect::<String>()
+    );
+    let mut out = format!(
+        r#"<g opacity="{}"{}><clipPath id="{clip}"><rect x="{x}" y="{y}" width="{w}" height="{h}" rx="{radius}"/></clipPath><rect x="{x}" y="{y}" width="{w}" height="{h}" rx="{radius}" fill="{background}"/><g clip-path="url(#{clip})"><rect x="{x}" y="{y}" width="{w}" height="{CODE_HEADER}" fill="{header}"/><rect x="{x}" y="{}" width="{w}" height="1" fill="{border}"/><text x="{}" y="{}" font-family="Geist" font-size="11" font-weight="500" fill="{label}">{}</text>"#,
+        element["opacity"].as_f64().unwrap_or(1.0),
+        rotate(element),
+        y + CODE_HEADER - 1.0,
+        x + CODE_PADDING,
+        y + CODE_HEADER / 2.0 + 4.0,
+        code_language_name(text(element, "language")),
+    );
+    for (index, row) in code_rows(text(element, "text"), columns).iter().enumerate() {
+        if row.trim().is_empty() {
+            continue;
+        }
+        let baseline = top + index as f64 * line_height + (line_height - size) / 2.0 + size * 0.8;
+        if baseline - size > y + h {
+            break;
+        }
+        let _ = write!(
+            out,
+            r#"<text x="{}" y="{baseline}" font-family="Geist Mono" font-size="{size}" fill="{ink}" xml:space="preserve">{}</text>"#,
+            x + CODE_PADDING,
+            esc(row)
+        );
+    }
+    let _ = write!(
+        out,
+        r#"</g><rect x="{}" y="{}" width="{}" height="{}" rx="{radius}" fill="none" stroke="{border}" stroke-width="1"/></g>"#,
+        x + 0.5,
+        y + 0.5,
+        (w - 1.0).max(0.0),
+        (h - 1.0).max(0.0),
+    );
+    out
+}
+
+/// Spacing in a table cell and its line height, as the UI's
+/// `TABLE_CELL_PADDING` and `TABLE_LINE_HEIGHT`.
+const TABLE_CELL_PADDING: f64 = 8.0;
+const TABLE_LINE_HEIGHT: f64 = 1.4;
+
+/// A table's rows and columns as the board lays them out.
+pub(super) struct TableLayout {
+    /// Left edge of each column, then the right edge of the last.
+    pub column_edges: Vec<f64>,
+    /// Top edge of each row, then the bottom edge of the last.
+    pub row_edges: Vec<f64>,
+    /// Each cell's text, wrapped to its column.
+    pub lines: Vec<Vec<Vec<String>>>,
+}
+
+fn table_has_header(element: &Value) -> bool {
+    element["headerRow"].as_bool() != Some(false)
+        && element["cells"]
+            .as_array()
+            .is_some_and(|rows| rows.len() > 1)
+}
+
+/// Lays out a table from its cells, column widths and font size. A row is
+/// as tall as its tallest cell.
+pub(super) fn table_layout(element: &Value) -> TableLayout {
+    let (x, y) = (number(element, "x"), number(element, "y"));
+    let size = element["fontSize"]
+        .as_f64()
+        .filter(|s| *s > 0.0)
+        .unwrap_or(16.0);
+    let widths: Vec<f64> = element["columnWidths"]
+        .as_array()
+        .map(|w| w.iter().filter_map(Value::as_f64).collect())
+        .unwrap_or_default();
+    let header = table_has_header(element);
+    let line_height = size * TABLE_LINE_HEIGHT;
+    let mut column_edges = vec![x];
+    for width in &widths {
+        column_edges.push(column_edges.last().copied().unwrap_or(x) + width);
+    }
+    let mut row_edges = vec![y];
+    let mut lines = Vec::new();
+    for (row_index, row) in element["cells"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+    {
+        let bold = header && row_index == 0;
+        let row_lines: Vec<Vec<String>> = widths
+            .iter()
+            .enumerate()
+            .map(|(col, width)| {
+                let cell = row[col].as_str().unwrap_or("");
+                let max = (width - TABLE_CELL_PADDING * 2.0).max(1.0);
+                let wrapped = fonts::layout(cell, "sans", bold, size, Some(max)).lines;
+                if wrapped.is_empty() {
+                    vec![String::new()]
+                } else {
+                    wrapped
+                }
+            })
+            .collect();
+        let tallest = row_lines.iter().map(Vec::len).max().unwrap_or(1).max(1);
+        row_edges.push(
+            row_edges.last().copied().unwrap_or(y)
+                + tallest as f64 * line_height
+                + TABLE_CELL_PADDING * 2.0,
+        );
+        lines.push(row_lines);
+    }
+    TableLayout {
+        column_edges,
+        row_edges,
+        lines,
+    }
+}
+
+/// A table: a shaded header band, the grid, and each cell's wrapped text.
+fn table_element(element: &Value) -> String {
+    let layout = table_layout(element);
+    let (x, y) = (number(element, "x"), number(element, "y"));
+    let (w, h) = (
+        number(element, "width").max(0.0),
+        number(element, "height").max(0.0),
+    );
+    let size = element["fontSize"]
+        .as_f64()
+        .filter(|s| *s > 0.0)
+        .unwrap_or(16.0);
+    let line_height = size * TABLE_LINE_HEIGHT;
+    let header = table_has_header(element);
+    let ink = esc(text(element, "strokeColor"));
+    let background = match text(element, "backgroundColor") {
+        "" | "transparent" => "none".to_owned(),
+        color => esc(color),
+    };
+    let radius = if text(element, "roundness") == "sharp" {
+        0.0
+    } else {
+        6.0
+    };
+    let clip = format!(
+        "table-{}",
+        text(element, "id")
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect::<String>()
+    );
+    let mut out = format!(
+        r#"<g opacity="{}"{}><clipPath id="{clip}"><rect x="{x}" y="{y}" width="{w}" height="{h}" rx="{radius}"/></clipPath><rect x="{x}" y="{y}" width="{w}" height="{h}" rx="{radius}" fill="{background}"/><g clip-path="url(#{clip})">"#,
+        element["opacity"].as_f64().unwrap_or(1.0),
+        rotate(element),
+    );
+    if header {
+        if let Some(bottom) = layout.row_edges.get(1) {
+            let _ = write!(
+                out,
+                r#"<rect x="{x}" y="{y}" width="{w}" height="{}" fill="{ink}" fill-opacity="0.08"/>"#,
+                bottom - y
+            );
+        }
+    }
+    let mut grid = String::new();
+    let inner = |edges: &[f64]| edges[1..edges.len().saturating_sub(1).max(1)].to_vec();
+    for edge in inner(&layout.column_edges) {
+        let _ = write!(grid, "M{edge} {y}V{}", y + h);
+    }
+    for edge in inner(&layout.row_edges) {
+        let _ = write!(grid, "M{x} {edge}H{}", x + w);
+    }
+    if !grid.is_empty() {
+        let _ = write!(
+            out,
+            r#"<path d="{grid}" fill="none" stroke="{ink}" stroke-opacity="0.35" stroke-width="1"/>"#
+        );
+    }
+    let baseline = (line_height - size) / 2.0 + size * 0.8;
+    for (row_index, row) in layout.lines.iter().enumerate() {
+        let weight = if header && row_index == 0 { 700 } else { 400 };
+        for (col, cell_lines) in row.iter().enumerate() {
+            let left = layout.column_edges[col] + TABLE_CELL_PADDING;
+            let top = layout.row_edges[row_index] + TABLE_CELL_PADDING;
+            for (index, line) in cell_lines.iter().enumerate() {
+                if line.is_empty() {
+                    continue;
+                }
+                let _ = write!(
+                    out,
+                    r#"<text x="{left}" y="{}" font-family="Geist" font-size="{size}" font-weight="{weight}" fill="{ink}">{}</text>"#,
+                    top + baseline + index as f64 * line_height,
+                    esc(line)
+                );
+            }
+        }
+    }
+    let _ = write!(
+        out,
+        r#"</g><rect x="{}" y="{}" width="{}" height="{}" rx="{radius}" fill="none" stroke="{ink}" stroke-opacity="0.6" stroke-width="1"/></g>"#,
+        x + 0.5,
+        y + 0.5,
+        (w - 1.0).max(0.0),
+        (h - 1.0).max(0.0),
+    );
+    out
+}
+
 fn frame(element: &Value, pattern_id: &str) -> String {
     format!(
         r#"{}<text x="{}" y="{}" font-family="Geist" font-size="{FRAME_LABEL_SIZE}" font-weight="500" fill="{}" opacity="{}"{}>{}</text>"#,
@@ -1027,6 +1321,8 @@ fn element_svg(
         "freehand" => freehand(element, pattern_id),
         "text" => text_element(element, by_id),
         "note" => note(element, pattern_id),
+        "code" => code_block(element),
+        "table" => table_element(element),
         "frame" => frame(element, pattern_id),
         "embed" => format!(
             r#"{}<text x="{}" y="{}" font-family="Geist" font-size="12" font-weight="500" fill="{}"{}>{}</text>"#,
@@ -1394,6 +1690,53 @@ mod tests {
             "roundness": "round", "roughness": 0, "seed": 1, "groupId": null,
             "zIndex": 1, "locked": false,
         })
+    }
+
+    #[test]
+    fn tables_draw_their_header_grid_and_cells() {
+        let mut table = shape("t1", "table", 0.0, 0.0, 240.0, 60.0);
+        table["cells"] = json!([["Service", "RPS"], ["API <v2>", "12 000"]]);
+        table["columnWidths"] = json!([140, 100]);
+        table["fontSize"] = json!(16);
+        let layout = table_layout(&table);
+        assert_eq!(layout.column_edges, vec![0.0, 140.0, 240.0]);
+        // One line per row: 16 * 1.4 + 2 * 8.
+        let row = 16.0 * 1.4 + 16.0;
+        assert_eq!(layout.row_edges, vec![0.0, row, row * 2.0]);
+        let svg = table_element(&table);
+        assert!(svg.contains(r##"font-weight="700" fill="#1c1917">Service</text>"##));
+        assert!(svg.contains(">API &lt;v2&gt;</text>"));
+        assert!(svg.contains(r#"fill-opacity="0.08""#));
+        let view = thumbnail_view(std::slice::from_ref(&table)).unwrap();
+        let board = board_svg(&[table], &view, &HashMap::new(), false);
+        assert!(!rasterize(&board, &view).unwrap().is_empty());
+    }
+
+    #[test]
+    fn code_rows_wrap_like_the_board() {
+        assert_eq!(
+            code_rows("const answer = 42;\n\n\tok", 10),
+            vec!["const answ", "er = 42;", "", "    ok"]
+        );
+    }
+
+    #[test]
+    fn code_blocks_draw_their_header_and_code() {
+        let mut block = shape("c1", "code", 0.0, 0.0, 420.0, 100.0);
+        block["text"] = json!("let x = <1>;\nfn main() {\n    println!(\"hi\");\n}");
+        block["language"] = json!("rust");
+        block["fontSize"] = json!(14);
+        block["codeTheme"] = json!("light");
+        let svg = code_block(&block);
+        assert!(svg.contains(">Rust</text>"));
+        assert!(svg.contains("fill=\"#f6faf8\""));
+        assert!(svg.contains(r#"font-family="Geist Mono""#));
+        assert!(svg.contains("let x = &lt;1&gt;;"));
+        // The whole board renders it too.
+        let view = thumbnail_view(std::slice::from_ref(&block)).unwrap();
+        let svg = board_svg(&[block], &view, &HashMap::new(), false);
+        assert!(svg.contains(">Rust</text>"));
+        assert!(!rasterize(&svg, &view).unwrap().is_empty());
     }
 
     #[test]
