@@ -46,7 +46,7 @@ const PROTOCOL_VERSION: u64 = 1;
 const REDIS_CHANNEL: &str = "sketchflow:collaboration:v1";
 
 // Canvas element types accepted from clients; unknown types cannot be persisted.
-const ALLOWED_ELEMENT_TYPES: [&str; 12] = [
+const ALLOWED_ELEMENT_TYPES: [&str; 14] = [
     "rectangle",
     "ellipse",
     "diamond",
@@ -59,6 +59,8 @@ const ALLOWED_ELEMENT_TYPES: [&str; 12] = [
     "frame",
     "embed",
     "svg",
+    "code",
+    "table",
 ];
 
 #[derive(Clone, Default)]
@@ -1854,6 +1856,17 @@ mod tests {
             deleted_ids: vec!["el-2".to_string()],
         };
         assert!(validate_operation("client-1", batch).is_ok());
+    }
+
+    #[test]
+    fn accepts_code_blocks_and_tables() {
+        for kind in ["code", "table"] {
+            let batch = ElementBatch {
+                upserts: vec![element("el-1", kind)],
+                deleted_ids: vec![],
+            };
+            assert!(validate_operation("client-1", batch).is_ok(), "{kind}");
+        }
     }
 
     #[test]
