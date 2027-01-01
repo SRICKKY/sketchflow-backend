@@ -23,7 +23,12 @@ use super::{
 };
 use crate::{
     authz::BoardRole,
-    editor::store,
+    editor::{
+        schema::{
+            CODE_LANGUAGES, CODE_TEXT_MAX, TABLE_CELL_MAX, TABLE_MAX_COLUMNS, TABLE_MAX_ROWS,
+        },
+        store,
+    },
     error::{AppError, AppResult},
     routes::collaboration,
     state::AppState,
@@ -74,6 +79,10 @@ pub(super) enum Operation {
     Shape(ShapeOp),
     /// A text box.
     Text(TextOp),
+    /// A block of code in a monospaced font, coloured by its language.
+    Code(CodeOp),
+    /// Rows and columns of text, with an optional header row.
+    Table(TableOp),
     /// A data-modelling entity: a box with a bold title, a divider and a
     /// list of fields, grouped so it moves as one.
     Entity(EntityOp),
@@ -103,6 +112,8 @@ impl Operation {
         match self {
             Self::Shape(_) => "shape",
             Self::Text(_) => "text",
+            Self::Code(_) => "code",
+            Self::Table(_) => "table",
             Self::Entity(_) => "entity",
             Self::Icon(_) => "icon",
             Self::Connector(_) => "connector",
@@ -120,6 +131,8 @@ impl Operation {
         match self {
             Self::Shape(op) => op.reference.as_deref(),
             Self::Text(op) => op.reference.as_deref(),
+            Self::Code(op) => op.reference.as_deref(),
+            Self::Table(op) => op.reference.as_deref(),
             Self::Entity(op) => op.reference.as_deref(),
             Self::Icon(op) => op.reference.as_deref(),
             Self::Connector(op) => op.reference.as_deref(),
@@ -343,6 +356,72 @@ pub(super) struct TextOp {
     #[schemars(description = "left (default), center or right.")]
     pub text_align: Option<TextAlign>,
     #[schemars(description = "Stroke color is the text color.")]
+    pub style: Option<ElementStyle>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct CodeOp {
+    #[serde(rename = "ref")]
+    #[schemars(description = REF_DESCRIPTION)]
+    pub reference: Option<String>,
+    #[schemars(description = "Left edge in canvas world coordinates.")]
+    pub x: f64,
+    #[schemars(description = "Top edge in canvas world coordinates.")]
+    pub y: f64,
+    #[schemars(
+        description = "The code, with \\n between lines. Indentation is kept; long lines wrap to the width. Up to 50000 characters."
+    )]
+    pub code: String,
+    #[schemars(
+        description = "Colours the code: plain (default), javascript, typescript, json, python, sql, bash, yaml, rust, go, java, html or css."
+    )]
+    pub language: Option<String>,
+    #[serde(default, alias = "w", deserialize_with = "lenient_f64")]
+    #[schemars(
+        description = "Width (alias w), 120-4000. Default 420. The height always fits the code."
+    )]
+    pub width: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_f64")]
+    #[schemars(description = "Font size, 8-48. Default 14.")]
+    pub font_size: Option<f64>,
+    #[schemars(description = "dark (default) or light.")]
+    pub theme: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct TableOp {
+    #[serde(rename = "ref")]
+    #[schemars(description = REF_DESCRIPTION)]
+    pub reference: Option<String>,
+    #[schemars(description = "Left edge in canvas world coordinates.")]
+    pub x: f64,
+    #[schemars(description = "Top edge in canvas world coordinates.")]
+    pub y: f64,
+    #[schemars(
+        description = "The cells, row by row, such as [[\"Service\", \"RPS\"], [\"API\", \"12k\"]]. Shorter rows are padded with empty cells. Up to 100 rows, 20 columns and 2000 characters a cell; text wraps inside its column."
+    )]
+    pub rows: Vec<Vec<String>>,
+    #[schemars(
+        description = "Width of each column, 40-2000, one per column. Default 140 each, or `width` shared equally."
+    )]
+    pub column_widths: Option<Vec<f64>>,
+    #[serde(default, alias = "w", deserialize_with = "lenient_f64")]
+    #[schemars(
+        description = "Total width (alias w), shared equally by the columns. Ignored with columnWidths."
+    )]
+    pub width: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_f64")]
+    #[schemars(description = "Font size, 8-48. Default 16.")]
+    pub font_size: Option<f64>,
+    #[schemars(
+        description = "Show the first row as a bold header on a shaded band. Default true."
+    )]
+    pub header_row: Option<bool>,
+    #[schemars(
+        description = "Stroke color is the text and grid colour; backgroundColor fills the table."
+    )]
     pub style: Option<ElementStyle>,
 }
 
@@ -736,6 +815,8 @@ impl<'a> Planner<'a> {
         match op {
             Operation::Shape(op) => self.shape(op),
             Operation::Text(op) => self.text(op),
+            Operation::Code(op) => self.code(op),
+            Operation::Table(op) => self.table(op),
             Operation::Entity(op) => self.entity(op),
             Operation::Icon(op) => self.icon(op),
             Operation::Connector(op) => self.connector(op),
@@ -896,6 +977,133 @@ impl<'a> Planner<'a> {
         .apply(&mut element)?;
         apply_style(&mut element, op.style);
         fit_text_box(&mut element);
+        self.place(element);
+        Ok(json!({ "elementId": id }))
+    }
+
+    fn code(&mut self, op: CodeOp) -> AppResult<Value> {
+        validate_coordinate(op.x)?;
+        validate_coordinate(op.y)?;
+        if op.code.trim().is_empty() || op.code.chars().count() > CODE_TEXT_MAX {
+            return Err(AppError::BadRequest(format!(
+                "Code must contain 1 to {CODE_TEXT_MAX} characters."
+            )));
+        }
+        let language = op.language.as_deref().unwrap_or("plain");
+        if !CODE_LANGUAGES.contains(&language) {
+            return Err(AppError::BadRequest(format!(
+                "language must be one of {}.",
+                CODE_LANGUAGES.join(", ")
+            )));
+        }
+        let width = op.width.unwrap_or(420.0);
+        if !width.is_finite() || !(120.0..=4000.0).contains(&width) {
+            return Err(AppError::BadRequest(
+                "Code block width must be between 120 and 4000.".into(),
+            ));
+        }
+        let font_size = op.font_size.unwrap_or(14.0);
+        if !font_size.is_finite() || !(8.0..=48.0).contains(&font_size) {
+            return Err(AppError::BadRequest(
+                "Code block fontSize must be between 8 and 48.".into(),
+            ));
+        }
+        let theme = op.theme.as_deref().unwrap_or("dark");
+        if !matches!(theme, "dark" | "light") {
+            return Err(AppError::BadRequest(
+                "Code block theme must be dark or light.".into(),
+            ));
+        }
+        let height = super::render::code_block_height(&op.code, width, font_size);
+        let z = self.take_z();
+        let mut element = base_element("code", op.x, op.y, width, height, z);
+        let id = self.identify(&mut element);
+        element.insert("text".into(), json!(op.code));
+        element.insert("language".into(), json!(language));
+        element.insert("fontSize".into(), json!(font_size));
+        if theme == "light" {
+            element.insert("codeTheme".into(), json!("light"));
+        }
+        element.insert("strokeWidth".into(), json!(1));
+        element.insert("roundness".into(), json!("round"));
+        self.place(element);
+        Ok(json!({ "elementId": id }))
+    }
+
+    fn table(&mut self, op: TableOp) -> AppResult<Value> {
+        validate_coordinate(op.x)?;
+        validate_coordinate(op.y)?;
+        let columns = op.rows.iter().map(Vec::len).max().unwrap_or(0);
+        if op.rows.is_empty()
+            || op.rows.len() > TABLE_MAX_ROWS
+            || columns == 0
+            || columns > TABLE_MAX_COLUMNS
+        {
+            return Err(AppError::BadRequest(format!(
+                "A table needs 1 to {TABLE_MAX_ROWS} rows and 1 to {TABLE_MAX_COLUMNS} columns."
+            )));
+        }
+        if op
+            .rows
+            .iter()
+            .flatten()
+            .any(|cell| cell.encode_utf16().count() > TABLE_CELL_MAX)
+        {
+            return Err(AppError::BadRequest(format!(
+                "Table cells hold at most {TABLE_CELL_MAX} characters."
+            )));
+        }
+        let column_widths = match (&op.column_widths, op.width) {
+            (Some(widths), _) => {
+                if widths.len() != columns {
+                    return Err(AppError::BadRequest(format!(
+                        "columnWidths needs one width per column ({columns})."
+                    )));
+                }
+                widths.clone()
+            }
+            (None, Some(width)) => vec![width / columns as f64; columns],
+            (None, None) => vec![140.0; columns],
+        };
+        if column_widths
+            .iter()
+            .any(|w| !w.is_finite() || !(40.0..=2000.0).contains(w))
+        {
+            return Err(AppError::BadRequest(
+                "Each column must be 40 to 2000 wide.".into(),
+            ));
+        }
+        let font_size = op.font_size.unwrap_or(16.0);
+        if !font_size.is_finite() || !(8.0..=48.0).contains(&font_size) {
+            return Err(AppError::BadRequest(
+                "Table fontSize must be between 8 and 48.".into(),
+            ));
+        }
+        let cells: Vec<Vec<String>> = op
+            .rows
+            .into_iter()
+            .map(|mut row| {
+                row.resize(columns, String::new());
+                row
+            })
+            .collect();
+        let width: f64 = column_widths.iter().sum();
+        let z = self.take_z();
+        let mut element = base_element("table", op.x, op.y, width, 0.0, z);
+        let id = self.identify(&mut element);
+        element.insert("cells".into(), json!(cells));
+        element.insert("columnWidths".into(), json!(column_widths));
+        element.insert("fontSize".into(), json!(font_size));
+        if op.header_row == Some(false) {
+            element.insert("headerRow".into(), json!(false));
+        }
+        element.insert("backgroundColor".into(), json!("#ffffff"));
+        element.insert("strokeWidth".into(), json!(1));
+        element.insert("roundness".into(), json!("round"));
+        apply_style(&mut element, op.style);
+        let layout = super::render::table_layout(&Value::Object(element.clone()));
+        let height = layout.row_edges.last().copied().unwrap_or(op.y) - op.y;
+        element.insert("height".into(), json!(height));
         self.place(element);
         Ok(json!({ "elementId": id }))
     }
@@ -1316,20 +1524,27 @@ impl<'a> Planner<'a> {
         set_optional_string(&mut element, "roundness", update.roundness);
         set_optional(&mut element, "roughness", update.roughness);
         let kind = element.get("type").and_then(Value::as_str).unwrap_or("");
+        let is_code = kind == "code";
         let is_text = matches!(kind, "text" | "note");
         let text_changed = update.text.is_some();
         if let Some(text) = update.text {
-            if !is_text {
+            if !is_text && !is_code {
                 return Err(AppError::BadRequest(
-                    "Only text and note elements can have their text changed; use label for shapes, arrows and icons.".into(),
+                    "Only text, note and code elements can have their text changed; use label for shapes, arrows and icons.".into(),
                 ));
             }
-            if text.chars().count() > 20_000 {
-                return Err(AppError::BadRequest(
-                    "Text must contain at most 20000 characters.".into(),
-                ));
+            let max = if is_code { CODE_TEXT_MAX } else { 20_000 };
+            if text.chars().count() > max {
+                return Err(AppError::BadRequest(format!(
+                    "Text must contain at most {max} characters."
+                )));
             }
             element.insert("text".into(), json!(text));
+        }
+        if is_code && !font.is_empty() {
+            return Err(AppError::BadRequest(
+                "A code block keeps its own font. Change its text, position or width here.".into(),
+            ));
         }
         // On a shape, arrow or icon, font fields style its label.
         let label_font = (!font.is_empty() && !is_text).then_some(font);
@@ -1358,6 +1573,16 @@ impl<'a> Planner<'a> {
                 element.insert("autoResize".into(), json!(false));
             }
             fit_text_box(&mut element);
+        }
+        // A code block's height always fits its code, as on the board.
+        if is_code && (text_changed || update.width.is_some()) {
+            let value = Value::Object(element.clone());
+            let height = super::render::code_block_height(
+                value["text"].as_str().unwrap_or(""),
+                value["width"].as_f64().unwrap_or(420.0),
+                value["fontSize"].as_f64().unwrap_or(14.0),
+            );
+            element.insert("height".into(), json!(height));
         }
         let mut updates = vec![Value::Object(element)];
         let moved_ids: HashSet<String> = moved.then(|| id.clone()).into_iter().collect();
@@ -1800,6 +2025,89 @@ mod tests {
         assert_eq!(box_["fillStyle"], "hachure");
         assert_eq!(box_["strokeStyle"], "dashed");
         assert_eq!(box_["roundness"], "sharp");
+    }
+
+    #[test]
+    fn code_ops_draw_a_fitted_code_block_the_schema_accepts() {
+        let plan = plan(
+            vec![],
+            json!([
+                {"op": "code", "ref": "api", "x": 10, "y": 20,
+                 "code": "GET /api/boards\nAuthorization: Bearer <token>",
+                 "language": "bash", "theme": "light"},
+                {"op": "update", "id": "api", "text": "a\nb\nc\nd", "width": 300}
+            ]),
+        )
+        .unwrap();
+        let block = upserted(&plan, &plan.refs["api"]);
+        assert_eq!(block["type"], "code");
+        assert_eq!(block["language"], "bash");
+        assert_eq!(block["codeTheme"], "light");
+        assert_eq!(block["text"], "a\nb\nc\nd");
+        // The update refits the height to four lines at the new width.
+        assert_eq!(
+            block["height"].as_f64().unwrap(),
+            super::super::render::code_block_height("a\nb\nc\nd", 300.0, 14.0)
+        );
+        crate::editor::schema::element(block, "block").expect("valid element");
+    }
+
+    #[test]
+    fn table_ops_draw_a_fitted_table_the_schema_accepts() {
+        let created = plan(
+            vec![],
+            json!([
+                {"op": "table", "ref": "caps", "x": 0, "y": 0, "width": 300,
+                 "rows": [["Tier", "RPS", "Notes"], ["API", "12k"], ["DB", "3k", "primary + 2 replicas"]]}
+            ]),
+        )
+        .unwrap();
+        let table = upserted(&created, &created.refs["caps"]);
+        assert_eq!(table["type"], "table");
+        assert_eq!(table["cells"][1], json!(["API", "12k", ""]));
+        assert_eq!(table["columnWidths"], json!([100.0, 100.0, 100.0]));
+        assert_eq!(table["width"], 300.0);
+        let bottom = *super::super::render::table_layout(table)
+            .row_edges
+            .last()
+            .unwrap();
+        assert_eq!(table["height"].as_f64().unwrap(), bottom);
+        crate::editor::schema::element(table, "table").expect("valid element");
+
+        let failure = plan(
+            vec![],
+            json!([{"op": "table", "x": 0, "y": 0, "rows": [["a", "b"]], "columnWidths": [100]}]),
+        )
+        .err()
+        .expect("width count");
+        assert!(failure.error.to_string().contains("one width per column"));
+    }
+
+    #[test]
+    fn code_ops_refuse_unknown_languages_and_font_changes() {
+        let failure = plan(
+            vec![],
+            json!([{"op": "code", "x": 0, "y": 0, "code": "x", "language": "cobol"}]),
+        )
+        .err()
+        .expect("unknown language");
+        assert_eq!(failure.op, "code");
+        assert!(failure
+            .error
+            .to_string()
+            .contains("language must be one of"));
+
+        let failure = plan(
+            vec![],
+            json!([
+                {"op": "code", "ref": "c", "x": 0, "y": 0, "code": "x"},
+                {"op": "update", "id": "c", "fontFamily": "serif"}
+            ]),
+        )
+        .err()
+        .expect("font change");
+        assert_eq!(failure.index, 1);
+        assert!(failure.error.to_string().contains("keeps its own font"));
     }
 
     #[test]

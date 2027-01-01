@@ -12,6 +12,29 @@ pub const ELEMENT_LINK_MAX: usize = 2048;
 /// An internal link to another element on the same board.
 pub const ELEMENT_LINK_PREFIX: &str = "#element=";
 const MERMAID_SOURCE_MAX: usize = 200_000;
+/// Characters in a code block, as in the UI's `CODE_TEXT_MAX`.
+pub const CODE_TEXT_MAX: usize = 50_000;
+/// Languages a code block can be coloured as; the UI's `CODE_LANGUAGES`.
+pub const CODE_LANGUAGES: &[&str] = &[
+    "plain",
+    "javascript",
+    "typescript",
+    "json",
+    "python",
+    "sql",
+    "bash",
+    "yaml",
+    "rust",
+    "go",
+    "java",
+    "html",
+    "css",
+];
+const CODE_THEMES: &[&str] = &["dark", "light"];
+/// A table's limits, as in the UI's `TABLE_MAX_ROWS`...
+pub const TABLE_MAX_ROWS: usize = 100;
+pub const TABLE_MAX_COLUMNS: usize = 20;
+pub const TABLE_CELL_MAX: usize = 2_000;
 /// Limits for an icon's library details (`IconRef` in the UI).
 pub const ICON_ID_MAX: usize = 120;
 pub const ICON_PACK_MAX: usize = 40;
@@ -192,6 +215,61 @@ impl<'a> Obj<'a> {
 
     fn finish(self) -> Value {
         Value::Object(self.out)
+    }
+
+    /// A table's `columnWidths` and `cells`: one cell per column in every
+    /// row, within the size limits.
+    fn table(&mut self) -> Check<()> {
+        let widths = self
+            .field("columnWidths", true)?
+            .and_then(Value::as_array)
+            .ok_or_else(|| format!("{} must be an array", self.at("columnWidths")))?;
+        if widths.is_empty() || widths.len() > TABLE_MAX_COLUMNS {
+            return Err(format!(
+                "{} needs 1 to {TABLE_MAX_COLUMNS} columns",
+                self.at("columnWidths")
+            ));
+        }
+        if !widths
+            .iter()
+            .all(|w| w.as_f64().is_some_and(|w| w.is_finite() && w > 0.0))
+        {
+            return Err(format!(
+                "{} must be positive numbers",
+                self.at("columnWidths")
+            ));
+        }
+        let rows = self
+            .field("cells", true)?
+            .and_then(Value::as_array)
+            .ok_or_else(|| format!("{} must be an array", self.at("cells")))?;
+        if rows.is_empty() || rows.len() > TABLE_MAX_ROWS {
+            return Err(format!(
+                "{} needs 1 to {TABLE_MAX_ROWS} rows",
+                self.at("cells")
+            ));
+        }
+        for (index, row) in rows.iter().enumerate() {
+            let path = format!("{}[{index}]", self.at("cells"));
+            let cells = row
+                .as_array()
+                .ok_or_else(|| format!("{path} must be an array"))?;
+            if cells.len() != widths.len() {
+                return Err(format!("{path} needs one cell per column"));
+            }
+            if !cells
+                .iter()
+                .all(|cell| cell.as_str().is_some_and(|c| js_len(c) <= TABLE_CELL_MAX))
+            {
+                return Err(format!(
+                    "{path} cells must be text of at most {TABLE_CELL_MAX} characters"
+                ));
+            }
+        }
+        let (widths, rows) = (widths.clone(), rows.clone());
+        self.out.insert("columnWidths".into(), Value::Array(widths));
+        self.out.insert("cells".into(), Value::Array(rows));
+        Ok(())
     }
 }
 
@@ -482,6 +560,27 @@ pub fn element_with_svg_limit(value: &Value, path: &str, svg_element_max: usize)
                 obj.out.insert("createdAt".into(), date.clone());
             }
         }
+        "code" => {
+            obj.string("text", true, 0, Some(CODE_TEXT_MAX))?;
+            obj.one_of("language", true, CODE_LANGUAGES)?;
+            obj.number(
+                "fontSize",
+                true,
+                |n| (1.0..=128.0).contains(&n),
+                "must be between 1 and 128",
+            )?;
+            obj.one_of("codeTheme", false, CODE_THEMES)?;
+        }
+        "table" => {
+            obj.table()?;
+            obj.number(
+                "fontSize",
+                true,
+                |n| (1.0..=128.0).contains(&n),
+                "must be between 1 and 128",
+            )?;
+            obj.boolean("headerRow", false)?;
+        }
         "frame" => obj.string("name", true, 1, Some(80))?,
         "embed" => obj.string("url", true, 0, Some(EMBED_URL_MAX))?,
         "svg" => {
@@ -726,6 +825,66 @@ mod tests {
 
     fn text_extra() -> Value {
         json!({"text":"hi","fontSize":20,"fontFamily":"sans","fontWeight":"normal","fontStyle":"normal","textAlign":"left"})
+    }
+
+    #[test]
+    fn code_blocks_keep_their_language_theme_and_size() {
+        let code = json!({"text":"let x = 1;\n","language":"rust","fontSize":14,"codeTheme":"light","fontFamily":"sans"});
+        let parsed = element(&with("code", code.clone()), "el").unwrap();
+        assert_eq!(parsed["text"], "let x = 1;\n");
+        assert_eq!(parsed["language"], "rust");
+        assert_eq!(parsed["fontSize"], 14);
+        assert_eq!(parsed["codeTheme"], "light");
+        // Text styling belongs to text elements; a code block drops it.
+        assert!(parsed.get("fontFamily").is_none());
+        // The theme is optional: dark.
+        let mut plain = code.clone();
+        plain.as_object_mut().unwrap().remove("codeTheme");
+        assert!(element(&with("code", plain), "el")
+            .unwrap()
+            .get("codeTheme")
+            .is_none());
+
+        for (key, bad) in [
+            ("language", json!("cobol")),
+            ("codeTheme", json!("sepia")),
+            ("fontSize", json!(0)),
+            ("text", json!("x".repeat(CODE_TEXT_MAX + 1))),
+        ] {
+            let mut invalid = code.clone();
+            invalid[key] = bad;
+            assert!(element(&with("code", invalid), "el").is_err(), "{key}");
+        }
+    }
+
+    #[test]
+    fn tables_keep_their_cells_column_widths_and_header() {
+        let table = json!({
+            "cells": [["Service", "RPS"], ["API", "12 000"]],
+            "columnWidths": [140, 100],
+            "fontSize": 16,
+            "headerRow": false,
+        });
+        let parsed = element(&with("table", table.clone()), "el").unwrap();
+        assert_eq!(parsed["cells"], table["cells"]);
+        assert_eq!(parsed["columnWidths"], table["columnWidths"]);
+        assert_eq!(parsed["headerRow"], false);
+
+        let too_many_rows: Vec<Value> = (0..=TABLE_MAX_ROWS).map(|_| json!(["a", "b"])).collect();
+        for (key, bad) in [
+            ("cells", json!([["a", "b"], ["c"]])),
+            ("cells", json!([])),
+            ("cells", Value::Array(too_many_rows)),
+            ("cells", json!([["a", 1]])),
+            ("cells", json!([["x".repeat(TABLE_CELL_MAX + 1), "b"]])),
+            ("columnWidths", json!([140])),
+            ("columnWidths", json!([140, -1])),
+            ("fontSize", json!(0)),
+        ] {
+            let mut invalid = table.clone();
+            invalid[key] = bad;
+            assert!(element(&with("table", invalid), "el").is_err(), "{key}");
+        }
     }
 
     #[test]
