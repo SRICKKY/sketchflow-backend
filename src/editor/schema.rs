@@ -316,6 +316,35 @@ fn text_fields(obj: &mut Obj<'_>) -> Check<()> {
     obj.one_of("textAlign", true, TEXT_ALIGN)
 }
 
+/// Optional `pressures` of a pen stroke: one value from 0 to 1 per point.
+/// A list that no longer matches the points (an edit changed them) is
+/// dropped rather than refused: the stroke then simulates pressure.
+fn pen_pressures(obj: &mut Obj<'_>) -> Check<()> {
+    let Some(value) = obj.field("pressures", false)? else {
+        return Ok(());
+    };
+    let items = value
+        .as_array()
+        .ok_or_else(|| format!("{} must be an array", obj.at("pressures")))?;
+    for (index, item) in items.iter().enumerate() {
+        if !item.as_f64().is_some_and(|n| (0.0..=1.0).contains(&n)) {
+            return Err(format!(
+                "{}[{index}] must be a number from 0 to 1",
+                obj.at("pressures")
+            ));
+        }
+    }
+    let points = obj
+        .out
+        .get("points")
+        .and_then(Value::as_array)
+        .map(Vec::len);
+    if points == Some(items.len()) {
+        obj.out.insert("pressures".into(), value.clone());
+    }
+    Ok(())
+}
+
 fn fill_partition(obj: &mut Obj<'_>) -> Check<()> {
     obj.string("fillParentId", false, 1, None)?;
     obj.nested("fillClip", false, false, fill_clip)
@@ -535,6 +564,7 @@ pub fn element_with_svg_limit(value: &Value, path: &str, svg_element_max: usize)
         }
         "freehand" => {
             obj.points("points", 1)?;
+            pen_pressures(&mut obj)?;
             fill_partition(&mut obj)?;
         }
         "text" => {
@@ -945,6 +975,30 @@ mod tests {
         for sample in samples {
             let parsed = element(&sample, "el").unwrap_or_else(|e| panic!("{e}"));
             assert_eq!(parsed, sample);
+        }
+    }
+
+    #[test]
+    fn keeps_pen_pressures_that_match_the_points() {
+        let stroke = with(
+            "freehand",
+            json!({"points":[{"x":0,"y":0},{"x":4,"y":2}],"pressures":[0.25,1]}),
+        );
+        assert_eq!(element(&stroke, "el").unwrap(), stroke);
+
+        let mismatched = with(
+            "freehand",
+            json!({"points":[{"x":0,"y":0},{"x":4,"y":2}],"pressures":[0.5]}),
+        );
+        let parsed = element(&mismatched, "el").unwrap();
+        assert!(parsed.get("pressures").is_none());
+
+        for bad in [json!([0.5, 1.5]), json!([0.5, "hard"]), json!("0.5")] {
+            let sample = with(
+                "freehand",
+                json!({"points":[{"x":0,"y":0},{"x":4,"y":2}],"pressures":bad}),
+            );
+            assert!(element(&sample, "el").is_err(), "{bad} should be refused");
         }
     }
 
